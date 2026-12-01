@@ -243,6 +243,8 @@ export interface ExportTarget {
 
 export type Tool = "pan" | "probe" | "line" | "rect" | "ellipse" | "polygon";
 
+export type PlaneData = Uint8Array | Uint16Array | Float32Array;
+
 export interface PackedPlane {
   width: number;
   height: number;
@@ -252,7 +254,7 @@ export interface PackedPlane {
     color: number[];
     suggestedMin: number;
     suggestedMax: number;
-    data: Float32Array;
+    data: PlaneData;
   }[];
 }
 
@@ -315,6 +317,7 @@ export interface PerformanceValues {
   server_tile_quality: number;
   max_open_files: number;
   prepare_workers: number;
+  analysis_workers: number;
   export_workers: number;
   raster_max_mpx: number;
   local_cache: boolean;
@@ -338,5 +341,7 @@ export interface PerformanceView {
     open_slides: number;
     exports_running: number;
     exports_waiting: number;
+    analyses_running?: number;
+    recommended?: PerformanceValues;
   };
 }

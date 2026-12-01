@@ -717,14 +717,22 @@ export function Workspace() {
     });
   }, [channelVisible, composite, cropping, localPreview, scaleBar, selected]);
 
-  const selectedIds = files.filter((file) => checked[file.id]).map((file) => file.id);
-  const pickedCount = selectedIds.length + Object.values(checkedFolders).filter(Boolean).length;
+  const filesById = useMemo(() => new Map(files.map((file) => [file.id, file])), [files]);
+  const selectedIds = useMemo(() => files.filter((file) => checked[file.id]).map((file) => file.id), [checked, files]);
+  const pickedCount = useMemo(
+    () => selectedIds.length + Object.values(checkedFolders).filter(Boolean).length,
+    [checkedFolders, selectedIds.length],
+  );
   const barButton =
     "inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-sm text-[var(--text)] transition-colors hover:bg-[var(--bg-elev)]";
-  const exportIds = (selectedIds.length ? selectedIds : selected ? [selected.id] : []).filter(
-    (id) => !isSlide(files.find((file) => file.id === id)),
+  const exportIds = useMemo(
+    () =>
+      (selectedIds.length ? selectedIds : selected ? [selected.id] : []).filter(
+        (id) => !isSlide(filesById.get(id)),
+      ),
+    [filesById, selected, selectedIds],
   );
-  const allChecked = files.length > 0 && files.every((file) => checked[file.id]);
+  const allChecked = useMemo(() => files.length > 0 && files.every((file) => checked[file.id]), [checked, files]);
 
   const metaBlob = useMemo(() => {
     if (!detail) return "";

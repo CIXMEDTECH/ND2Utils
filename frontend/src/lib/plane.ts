@@ -1,5 +1,5 @@
 import { autoScaleUm, type Optics } from "./scalebar";
-import type { LutSetting, PackedPlane } from "./types";
+import type { LutSetting, PackedPlane, PlaneData } from "./types";
 
 export interface PreviewLayer {
   canvas: HTMLCanvasElement;
@@ -7,6 +7,7 @@ export interface PreviewLayer {
 }
 
 const MAX_PREVIEW_EDGE = 2048;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 export function unpackPlane(buf: ArrayBuffer): PackedPlane {
   const view = new DataView(buf);
@@ -34,15 +35,13 @@ export function unpackPlane(buf: ArrayBuffer): PackedPlane {
     const suggestedMax = view.getFloat32(offset + 4, true);
     offset += 8;
     const count = width * height;
-    const data = new Float32Array(count);
+    let data: PlaneData;
     if (dtype === "u8") {
-      const src = new Uint8Array(buf, offset, count);
-      for (let p = 0; p < count; p++) data[p] = src[p];
+      data = new Uint8Array(buf, offset, count);
     } else if (dtype === "f32") {
-      data.set(new Float32Array(buf, offset, count));
+      data = offset % 4 === 0 ? new Float32Array(buf, offset, count) : new Float32Array(buf.slice(offset, offset + count * 4));
     } else {
-      const src = new Uint16Array(buf, offset, count);
-      for (let p = 0; p < count; p++) data[p] = src[p];
+      data = offset % 2 === 0 ? new Uint16Array(buf, offset, count) : new Uint16Array(buf.slice(offset, offset + count * 2));
     }
     offset += count * item;
     channels.push({
@@ -109,7 +108,7 @@ export function renderComposite(
   for (let i = 3; i < out.length; i += 4) out[i] = 255;
 }
 
-/** Per-value RGB for one channel (integer planes): one lookup per pixel instead of a pow. */
+/** Per-value RGB (and packed RGBA32 on little-endian) for one integer channel. */
 function colorTables(size: number, min: number, max: number, gamma: number, brightness: number, color: number[]) {
   const [red, green, blue] = color;
   const span = Math.max(max - min, 1e-6);
@@ -118,21 +117,23 @@ function colorTables(size: number, min: number, max: number, gamma: number, brig
   const r = new Uint8ClampedArray(size);
   const g = new Uint8ClampedArray(size);
   const b = new Uint8ClampedArray(size);
+  const rgba32 = new Uint32Array(size);
   for (let v = 0; v < size; v++) {
     let level = (v - min) / span;
     if (level <= 0) level = 0;
     else if (level >= 1) level = 1;
     else if (!linear) level = Math.pow(level, inverseGamma);
     if (brightness !== 1 && level > 0) level = Math.min(1, level * brightness);
-    r[v] = level * red;
-    g[v] = level * green;
-    b[v] = level * blue;
+    const rv = (r[v] = level * red);
+    const gv = (g[v] = level * green);
+    const bv = (b[v] = level * blue);
+    rgba32[v] = (255 << 24) | (bv << 16) | (gv << 8) | rv;
   }
-  return { r, g, b };
+  return { r, g, b, rgba32 };
 }
 
-export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[]): PreviewLayer[] {
-  const previewScale = Math.min(1, MAX_PREVIEW_EDGE / Math.max(packed.width, packed.height));
+export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[], maxEdge: number = MAX_PREVIEW_EDGE): PreviewLayer[] {
+  const previewScale = Math.min(1, maxEdge / Math.max(packed.width, packed.height));
   const previewWidth = Math.max(1, Math.round(packed.width * previewScale));
   const previewHeight = Math.max(1, Math.round(packed.height * previewScale));
   const tableSize = packed.dtype === "u8" ? 256 : packed.dtype === "u16" ? 65536 : 0;
@@ -155,18 +156,35 @@ export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[]): Pr
     const color = lut?.color ?? channel.color;
     const data = channel.data;
     if (tableSize) {
-      const { r, g, b } = colorTables(tableSize, min, max, gamma, brightness, color);
+      const { r, g, b, rgba32 } = colorTables(tableSize, min, max, gamma, brightness, color);
       const same = previewWidth === packed.width && previewHeight === packed.height;
-      for (let y = 0; y < previewHeight; y++) {
-        const rowStart = (same ? y : Math.min(packed.height - 1, Math.floor(y / previewScale))) * packed.width;
-        let offset = y * previewWidth * 4;
-        for (let x = 0; x < previewWidth; x++) {
-          const v = data[rowStart + (same ? x : sourceX[x])];
-          output[offset] = r[v];
-          output[offset + 1] = g[v];
-          output[offset + 2] = b[v];
-          output[offset + 3] = 255;
-          offset += 4;
+      if (IS_LITTLE_ENDIAN) {
+        const out32 = new Uint32Array(output.buffer);
+        for (let y = 0; y < previewHeight; y++) {
+          const rowStart = (same ? y : Math.min(packed.height - 1, Math.floor(y / previewScale))) * packed.width;
+          const outRow = y * previewWidth;
+          if (same) {
+            for (let x = 0; x < previewWidth; x++) {
+              out32[outRow + x] = rgba32[data[rowStart + x]];
+            }
+          } else {
+            for (let x = 0; x < previewWidth; x++) {
+              out32[outRow + x] = rgba32[data[rowStart + sourceX[x]]];
+            }
+          }
+        }
+      } else {
+        for (let y = 0; y < previewHeight; y++) {
+          const rowStart = (same ? y : Math.min(packed.height - 1, Math.floor(y / previewScale))) * packed.width;
+          let offset = y * previewWidth * 4;
+          for (let x = 0; x < previewWidth; x++) {
+            const v = data[rowStart + (same ? x : sourceX[x])];
+            output[offset] = r[v];
+            output[offset + 1] = g[v];
+            output[offset + 2] = b[v];
+            output[offset + 3] = 255;
+            offset += 4;
+          }
         }
       }
       context.putImageData(image, 0, 0);
@@ -357,8 +375,14 @@ export function drawCroppedPreview(
   }
 }
 
-export function histogram(data: Float32Array, bins = 128, hi?: number): number[] {
-  const max = hi ?? Math.max(1, data.reduce((a, b) => (b > a ? b : a), 0));
+export function histogram(data: PlaneData, bins = 128, hi?: number): number[] {
+  let max = hi ?? 1;
+  if (hi === undefined) {
+    max = 1;
+    for (let i = 0; i < data.length; i++) {
+      if (data[i] > max) max = data[i];
+    }
+  }
   const counts = new Array(bins).fill(0);
   const scale = (bins - 1) / max;
   for (let i = 0; i < data.length; i++) {

@@ -21,14 +21,16 @@ import csv
 import io
 import json
 import logging
+import multiprocessing
+import os
 import shutil
 import time
 import uuid
 import zipfile
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, RLock
 from typing import Any
 
 import numpy as np
@@ -45,11 +47,74 @@ MAX_PIXELS = 80_000_000
 TYPES = ("comet", "edu")
 DEFAULT_NAMES = {"comet": "Comet assay", "edu": "EdU assay"}
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis")
+_ANALYSES_LOCK = RLock()
+_EXECUTOR: ThreadPoolExecutor | None = None
+_PROC_POOL: ProcessPoolExecutor | None = None
+_POOL_LOCK = Lock()
+_WORKERS = 2
 _GUARD = Lock()
 _RUNNING: dict[str, set[str]] = {}  # analysis id -> files queued or running
-# Previews run on request threads; at most two at a time (each may hold a full image).
-_PREVIEW = BoundedSemaphore(2)
+# Previews run on request threads; scaled to avoid queuing on multi-user servers.
+_PREVIEW = BoundedSemaphore(max(4, min(8, (os.cpu_count() or 4) // 2)))
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    with _POOL_LOCK:
+        if _EXECUTOR is None:
+            _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="analysis")
+        return _EXECUTOR
+
+
+def _init_pool_worker() -> None:
+    """Keep BLAS/OpenMP single-threaded inside each analysis worker process."""
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[var] = "1"
+
+
+def worker_count() -> int:
+    return _WORKERS
+
+
+def running_count() -> int:
+    with _GUARD:
+        return sum(len(s) for s in _RUNNING.values())
+
+
+def set_workers(count: int) -> None:
+    global _WORKERS, _PROC_POOL
+    count = max(1, min(32, int(count)))
+    with _POOL_LOCK:
+        if count == _WORKERS:
+            return
+        _WORKERS = count
+        old, _PROC_POOL = _PROC_POOL, None
+    if old:
+        old.shutdown(wait=False)
+
+
+def _process_pool() -> ProcessPoolExecutor:
+    global _PROC_POOL
+    with _POOL_LOCK:
+        if _PROC_POOL is None:
+            ctx = multiprocessing.get_context("spawn")
+            _PROC_POOL = ProcessPoolExecutor(
+                max_workers=_WORKERS,
+                mp_context=ctx,
+                initializer=_init_pool_worker,
+            )
+        return _PROC_POOL
+
+
+def shutdown() -> None:
+    global _EXECUTOR, _PROC_POOL
+    with _POOL_LOCK:
+        pool, _PROC_POOL = _PROC_POOL, None
+        exec_pool, _EXECUTOR = _EXECUTOR, None
+    if pool:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if exec_pool:
+        exec_pool.shutdown(wait=False, cancel_futures=True)
 
 
 class NoFields(ValueError):
@@ -121,7 +186,7 @@ def get_owned(analysis_id: str, owner_id: str) -> dict[str, Any] | None:
 
 
 def _patch(analysis_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
-    with store._LOCK:  # noqa: SLF001
+    with _ANALYSES_LOCK:
         data = _load()
         rec = data.get(analysis_id)
         if rec is None:
@@ -190,7 +255,7 @@ def create(owner_id: str, *, name: str, file_ids: list[str], params: dict[str, A
         **extra,
         store.OWNER_FIELD: owner_id,
     }
-    with store._LOCK:  # noqa: SLF001
+    with _ANALYSES_LOCK:
         data = _load()
         data[rec["id"]] = rec
         _save(data)
@@ -251,7 +316,7 @@ def _repair(rec: dict[str, Any], owner_id: str, edu_kind: str) -> dict[str, Any]
 
 
 def delete(analysis_id: str, owner_id: str) -> bool:
-    with store._LOCK:  # noqa: SLF001
+    with _ANALYSES_LOCK:
         data = _load()
         if not store._owned(data.get(analysis_id), owner_id):  # noqa: SLF001
             return False
@@ -381,26 +446,30 @@ def um_per_px(file_rec: dict[str, Any]) -> float:
     return float((file_rec.get("voxel_um") or [0])[0] or 0) if file_rec.get("calibrated") is not False else 0.0
 
 
-def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
-    rec = get_owned(analysis_id, owner_id)
-    file_rec = store.get_owned_file(file_id, owner_id)
-    if rec is None or file_rec is None:
-        return
-    if rec_type(rec) == "edu":
-        from nd2utils import edu_results
-
-        edu_results.run_one(rec, owner_id, file_id, file_rec)
-        return
-    params = file_params(rec, file_id)
-    previous = read_result(analysis_id, file_id)
-    um = um_per_px(file_rec)
+def _compute_comet_worker(
+    data_dir_str: str,
+    file_id: str,
+    file_rec: dict[str, Any],
+    params_dict: dict[str, Any],
+    um: float | None,
+) -> dict[str, Any]:
+    """Pure-compute comet entrypoint safe for spawned worker processes."""
+    data_dir = Path(data_dir_str)
+    if settings.data_dir != data_dir:
+        settings.data_dir = data_dir
+    params = comet.CometParams.from_dict(params_dict)
     try:
         planes = load_planes(file_id, file_rec)
-        res = comet.analyze(planes, params, um or None)
+        res = comet.analyze(planes, params, um)
         res["error"] = None
+        return res
     except Exception as exc:  # unreadable image, nothing found to threshold, …
         log.warning("Comet analysis of %s failed: %s", file_id, exc)
-        res = {"comets": [], "error": str(exc)}
+        return {"comets": [], "error": str(exc)}
+
+
+def _finish_comet(analysis_id: str, file_id: str, file_rec: dict[str, Any], params: comet.CometParams, um: float, res: dict[str, Any]) -> None:
+    previous = read_result(analysis_id, file_id)
     res.update(
         {
             "file_id": file_id,
@@ -419,20 +488,102 @@ def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
     image_cache(analysis_id, file_id).unlink(missing_ok=True)
 
 
+def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
+    rec = get_owned(analysis_id, owner_id)
+    file_rec = store.get_owned_file(file_id, owner_id)
+    if rec is None or file_rec is None:
+        return
+    if rec_type(rec) == "edu":
+        from nd2utils import edu_results
+
+        edu_results.run_one(rec, owner_id, file_id, file_rec)
+        return
+    params = file_params(rec, file_id)
+    um = um_per_px(file_rec)
+    res = _compute_comet_worker(str(settings.data_dir), file_id, file_rec, params.to_dict(), um or None)
+    _finish_comet(analysis_id, file_id, file_rec, params, um, res)
+
+
 def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
-    total = len(file_ids)
+    from nd2utils import edu_results
+
+    total = max(len(file_ids), 1)
     _patch(analysis_id, {"status": "running", "progress": 0.0})
-    for i, file_id in enumerate(file_ids):
-        if get_owned(analysis_id, owner_id) is None:
-            break  # deleted meanwhile
-        try:
-            _run_one(analysis_id, owner_id, file_id)
-        finally:
-            with _GUARD:
-                _RUNNING.get(analysis_id, set()).discard(file_id)
-        _patch(analysis_id, {"progress": round((i + 1) / max(total, 1), 4)})
-    with _GUARD:
-        busy = bool(_RUNNING.get(analysis_id))
+    last_patch = time.monotonic()
+    done_count = 0
+
+    def record_progress() -> None:
+        nonlocal last_patch
+        now = time.monotonic()
+        if now - last_patch >= 0.3 or done_count >= total:
+            _patch(analysis_id, {"progress": round(done_count / total, 4)})
+            last_patch = now
+
+    try:
+        rec = get_owned(analysis_id, owner_id)
+        if rec is None:
+            return
+        use_pool = len(file_ids) > 1 and _WORKERS > 1
+        if not use_pool:
+            for file_id in file_ids:
+                if get_owned(analysis_id, owner_id) is None:
+                    break
+                try:
+                    _run_one(analysis_id, owner_id, file_id)
+                finally:
+                    with _GUARD:
+                        _RUNNING.get(analysis_id, set()).discard(file_id)
+                done_count += 1
+                record_progress()
+        else:
+            is_edu = rec_type(rec) == "edu"
+            data_dir_str = str(settings.data_dir)
+            pool = _process_pool()
+            future_map: dict[Any, tuple[str, Any]] = {}
+            for file_id in file_ids:
+                file_rec = store.get_owned_file(file_id, owner_id)
+                if file_rec is None:
+                    with _GUARD:
+                        _RUNNING.get(analysis_id, set()).discard(file_id)
+                    done_count += 1
+                    continue
+                if is_edu:
+                    job = edu_results.prepare_job(rec, owner_id, file_id, file_rec)
+                    fut = pool.submit(edu_results.compute_job, data_dir_str, job)
+                    future_map[fut] = (file_id, job)
+                else:
+                    params = file_params(rec, file_id)
+                    um = um_per_px(file_rec)
+                    fut = pool.submit(_compute_comet_worker, data_dir_str, file_id, file_rec, params.to_dict(), um or None)
+                    future_map[fut] = (file_id, (file_rec, params, um))
+            for fut in as_completed(future_map):
+                file_id, ctx = future_map[fut]
+                try:
+                    if get_owned(analysis_id, owner_id) is None:
+                        for pending in future_map:
+                            pending.cancel()
+                        break
+                    res = fut.result()
+                    if is_edu:
+                        edu_results.finish_job(analysis_id, ctx, res)
+                    else:
+                        file_rec, params, um = ctx
+                        _finish_comet(analysis_id, file_id, file_rec, params, um, res)
+                except Exception as exc:
+                    log.warning("Analysis task for %s failed: %s", file_id, exc)
+                finally:
+                    with _GUARD:
+                        _RUNNING.get(analysis_id, set()).discard(file_id)
+                done_count += 1
+                record_progress()
+    finally:
+        with _GUARD:
+            left = _RUNNING.get(analysis_id)
+            if left is not None:
+                left.difference_update(file_ids)
+                if not left:
+                    _RUNNING.pop(analysis_id, None)
+            busy = bool(_RUNNING.get(analysis_id))
     if not busy and get_owned(analysis_id, owner_id) is not None:
         _patch(analysis_id, {"status": "done", "progress": 1.0})
 
@@ -448,7 +599,7 @@ def run(analysis_id: str, owner_id: str, file_ids: list[str] | None = None) -> i
         running.update(ids)
     if ids:
         _patch(analysis_id, {"status": "queued", "progress": 0.0})
-        _EXECUTOR.submit(_worker, analysis_id, owner_id, ids)
+        _executor().submit(_worker, analysis_id, owner_id, ids)
     return len(ids)
 
 
@@ -477,7 +628,7 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
 
 def reset_interrupted() -> None:
     """At startup: analyses that were running when the server stopped."""
-    with store._LOCK:  # noqa: SLF001
+    with _ANALYSES_LOCK:
         data = _load()
         changed = False
         for rec in data.values():
@@ -648,11 +799,14 @@ def export_archive(analysis_id: str, owner_id: str, dest: Path, progress=None) -
         zf.writestr("summary.csv", _csv_bytes(summary_rows))
         params = {"params": rec.get("params"), "overrides": rec.get("overrides"), "groups": groups}
         zf.writestr("parameters.json", json.dumps(params, ensure_ascii=False, indent=2))
-        for i, (fid, res) in enumerate(results):
-            png = overlay_png(analysis_id, owner_id, fid)
-            if png:
-                stem = Path(str(res.get("name") or fid)).stem
-                folder = groups.get(fid, "/").strip("/").replace("/", "_") or "root"
-                zf.writestr(f"overlays/{folder}/{stem}_comets.png", png)
-            if progress:
-                progress((i + 1) / max(len(results), 1))
+        if results:
+            workers = min(len(results), max(2, _WORKERS))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="comet-overlay") as pool:
+                rendered = pool.map(lambda item: (item[0], item[1], overlay_png(analysis_id, owner_id, item[0])), results)
+                for i, (fid, res, png) in enumerate(rendered):
+                    if png:
+                        stem = Path(str(res.get("name") or fid)).stem
+                        folder = groups.get(fid, "/").strip("/").replace("/", "_") or "root"
+                        zf.writestr(f"overlays/{folder}/{stem}_comets.png", png, compress_type=zipfile.ZIP_STORED)
+                    if progress:
+                        progress((i + 1) / max(len(results), 1))

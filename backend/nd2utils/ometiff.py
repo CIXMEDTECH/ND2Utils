@@ -316,6 +316,7 @@ class Slide:
     real_levels: int
     ome: dict[str, Any]
     lock: RLock = field(default_factory=RLock, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     @property
     def width(self) -> int:
@@ -345,6 +346,7 @@ class Slide:
 
     def close(self) -> None:
         with self.lock:
+            self._closed = True
             try:
                 self.tif.close()
             except Exception:
@@ -450,19 +452,45 @@ def _open(path: Path, cache_key: str | None) -> Slide:
 _OPEN: OrderedDict[str, Slide] = OrderedDict()
 _MAX_OPEN = 6
 _OPEN_LOCK = RLock()
+_PATH_LOCKS: dict[str, Lock] = {}
+
+
+def _path_lock(key: str) -> Lock:
+    with _OPEN_LOCK:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = _PATH_LOCKS[key] = Lock()
+        return lock
+
+
+def _close_slides(handles: list[Slide]) -> None:
+    for handle in handles:
+        handle.close()
 
 
 def open_slide(path: Path, cache_key: str | None = None) -> Slide:
     key = f"{path.resolve()}|{cache_key or ''}"
     with _OPEN_LOCK:
-        if key in _OPEN:
+        hit = _OPEN.get(key)
+        if hit is not None and not hit._closed:
             _OPEN.move_to_end(key)
-            return _OPEN[key]
+            return hit
+        if hit is not None:
+            _OPEN.pop(key, None)
+    with _path_lock(key):
+        with _OPEN_LOCK:
+            hit = _OPEN.get(key)
+            if hit is not None and not hit._closed:
+                _OPEN.move_to_end(key)
+                return hit
         slide = _open(path, cache_key)
-        _OPEN[key] = slide
-        while len(_OPEN) > _MAX_OPEN:
-            _, old = _OPEN.popitem(last=False)
-            old.close()
+        evicted: list[Slide] = []
+        with _OPEN_LOCK:
+            _OPEN[key] = slide
+            while len(_OPEN) > _MAX_OPEN:
+                _, old = _OPEN.popitem(last=False)
+                evicted.append(old)
+        _close_slides(evicted)
         return slide
 
 
@@ -475,10 +503,12 @@ def set_limits(*, segment_bytes: int | None = None, max_open: int | None = None)
     global _SEG_LIMIT, _MAX_OPEN, _SEG_BYTES
     if max_open is not None:
         _MAX_OPEN = max(1, int(max_open))
+        evicted: list[Slide] = []
         with _OPEN_LOCK:
             while len(_OPEN) > _MAX_OPEN:
                 _, old = _OPEN.popitem(last=False)
-                old.close()
+                evicted.append(old)
+        _close_slides(evicted)
     if segment_bytes is not None:
         _SEG_LIMIT = max(0, int(segment_bytes))
         with _SEG_LOCK:
@@ -496,8 +526,9 @@ def close_slide(path: Path) -> None:
     with _OPEN_LOCK:
         keys = [key for key in _OPEN if key.startswith(prefix)]
         handles = [_OPEN.pop(key) for key in keys]
-    for handle in handles:
-        handle.close()
+        for key in keys:
+            _PATH_LOCKS.pop(key, None)
+    _close_slides(handles)
     _drop_segments(str(path.resolve()))
 
 
@@ -505,10 +536,12 @@ def close_all() -> None:
     with _OPEN_LOCK:
         handles = list(_OPEN.values())
         _OPEN.clear()
-    for handle in handles:
-        handle.close()
+        _PATH_LOCKS.clear()
+    _close_slides(handles)
+    global _SEG_BYTES
     with _SEG_LOCK:
         _SEGMENTS.clear()
+        _SEG_BYTES = 0
 
 
 # --- decoded segment cache ----------------------------------------------------
@@ -540,9 +573,14 @@ def _segment(slide: Slide, page: Any, index: int) -> np.ndarray | None:
     if count <= 0 or offset <= 0:
         return None
     with slide.lock:
-        fh = slide.tif.filehandle
-        fh.seek(offset)
-        data = fh.read(count)
+        fh = getattr(slide.tif, "filehandle", None)
+        if not slide._closed and fh is not None and getattr(fh, "_fh", None) is not None:
+            fh.seek(offset)
+            data = fh.read(count)
+        else:
+            with slide.path.open("rb") as raw_fh:
+                raw_fh.seek(offset)
+                data = raw_fh.read(count)
     decoded, _, _ = page.keyframe.decode(data, index)
     if decoded is None:
         return None

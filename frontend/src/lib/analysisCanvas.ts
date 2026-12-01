@@ -98,33 +98,33 @@ export function drawLayers(canvas: HTMLCanvasElement, layers: Layer[]): void {
   if (!ctx) return;
   const out = ctx.createImageData(w, h);
   const px = out.data;
-  const r = new Float32Array(w * h);
-  const g = new Float32Array(w * h);
-  const b = new Float32Array(w * h);
+  const len = w * h;
+  for (let j = 3; j < px.length; j += 4) px[j] = 255;
   for (const layer of shown) {
     if (layer.gray.w !== w || layer.gray.h !== h) continue;
     const [lo, hi] = levelRange(layer.gray, layer.levels);
     const inv = 1 / (layer.levels.gamma || 1);
-    const lut = new Float32Array(256);
-    for (let v = 0; v < 256; v++) {
-      const level = (v - lo) / (hi - lo);
-      lut[v] = level <= 0 ? 0 : level >= 1 ? 1 : Math.pow(level, inv);
-    }
+    const span = Math.max(1, hi - lo);
     const [cr, cg, cb] = layer.color;
-    const data = layer.gray.data;
-    for (let i = 0; i < data.length; i++) {
-      const level = lut[data[i]];
-      if (level === 0) continue;
-      r[i] += level * cr;
-      g[i] += level * cg;
-      b[i] += level * cb;
+    const lutR = new Uint8Array(256);
+    const lutG = new Uint8Array(256);
+    const lutB = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const level = (v - lo) / span;
+      const y = level <= 0 ? 0 : level >= 1 ? 1 : Math.pow(level, inv);
+      lutR[v] = Math.round(y * cr);
+      lutG[v] = Math.round(y * cg);
+      lutB[v] = Math.round(y * cb);
     }
-  }
-  for (let i = 0, j = 0; i < r.length; i++, j += 4) {
-    px[j] = r[i];
-    px[j + 1] = g[i];
-    px[j + 2] = b[i];
-    px[j + 3] = 255;
+    const data = layer.gray.data;
+    for (let i = 0, j = 0; i < len; i++, j += 4) {
+      const v = data[i];
+      if (v <= lo) continue;
+      // Uint8ClampedArray clamps additions to 0..255 automatically.
+      px[j] += lutR[v];
+      px[j + 1] += lutG[v];
+      px[j + 2] += lutB[v];
+    }
   }
   ctx.putImageData(out, 0, 0);
 }

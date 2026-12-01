@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { AccessUser, FileDetail, FileSummary, JobInfo, Lang, TextSize, Theme } from "./lib/types";
 import { readPref, writePref } from "./lib/storage";
-import { clearJobs, deleteJob, listJobs, listWorkspace, logout as apiLogout, me, setUnauthorizedHandler } from "./lib/api";
+import { clearJobs, deleteJob, listJobs, listWorkspaceIfChanged, logout as apiLogout, me, resetWorkspaceEtag, setUnauthorizedHandler } from "./lib/api";
 import { configure as configureCache, signedOut as clearCache } from "./lib/previewCache";
 
 function systemDark(): boolean {
@@ -118,15 +118,57 @@ const emptyWorkspace = {
   clipboard: null,
 };
 
-const fileKeys = new WeakMap<FileSummary, string>();
-const fileKey = (file: FileSummary): string => {
-  let key = fileKeys.get(file);
-  if (key === undefined) {
-    key = JSON.stringify(file);
-    fileKeys.set(file, key);
+function sameChannels(a: FileSummary["channels"], b: FileSummary["channels"]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ca = a[i];
+    const cb = b[i];
+    if (
+      ca.index !== cb.index ||
+      ca.name !== cb.name ||
+      ca.visible !== cb.visible ||
+      ca.brightness !== cb.brightness ||
+      ca.min_pct !== cb.min_pct ||
+      ca.max_pct !== cb.max_pct ||
+      ca.lut_gamma !== cb.lut_gamma ||
+      ca.lut_min !== cb.lut_min ||
+      ca.lut_max !== cb.lut_max ||
+      ca.color?.[0] !== cb.color?.[0] ||
+      ca.color?.[1] !== cb.color?.[1] ||
+      ca.color?.[2] !== cb.color?.[2]
+    ) {
+      return false;
+    }
   }
-  return key;
-};
+  return true;
+}
+
+function sameFile(a: FileSummary, b: FileSummary): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.folder === b.folder &&
+    a.status === b.status &&
+    a.prepare === b.prepare &&
+    a.prepared_at === b.prepared_at &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.size_bytes === b.size_bytes &&
+    a.cropped === b.cropped &&
+    a.edited === b.edited &&
+    a.magnification === b.magnification &&
+    a.zoom === b.zoom &&
+    a.calibrated === b.calibrated &&
+    a.acquired === b.acquired &&
+    a.crop?.x === b.crop?.x &&
+    a.crop?.y === b.crop?.y &&
+    a.crop?.w === b.crop?.w &&
+    a.crop?.h === b.crop?.h &&
+    sameChannels(a.channels, b.channels)
+  );
+}
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
@@ -138,7 +180,7 @@ function shareFiles(prev: FileSummary[], next: FileSummary[]): FileSummary[] {
   let changed = prev.length !== next.length;
   const out = next.map((file, i) => {
     const old = byId.get(file.id);
-    if (old && fileKey(old) === fileKey(file)) {
+    if (old && sameFile(old, file)) {
       if (prev[i] !== old) changed = true;
       return old;
     }
@@ -184,6 +226,7 @@ export const useApp = create<AppState>((set, get) => ({
   setUser: (user) => {
     // A different code means a different workspace: never show the previous one's data.
     if (user?.id !== get().user?.id) {
+      resetWorkspaceEtag();
       set({ ...emptyWorkspace });
       void configureCache(user?.id ?? null, true);
     }
@@ -193,13 +236,15 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       await apiLogout();
     } finally {
+      resetWorkspaceEtag();
       get().setUser(null);
       // Shared lab computers: no previews of this workspace stay behind.
       await clearCache();
     }
   },
   refreshFiles: async () => {
-    const fresh = await listWorkspace();
+    const fresh = await listWorkspaceIfChanged();
+    if (!fresh) return;
     const prev = get();
     // Keep the objects of unchanged files (and the arrays when nothing changed at all), so a
     // poll during an import re-renders only what actually changed.

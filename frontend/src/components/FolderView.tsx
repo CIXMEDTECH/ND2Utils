@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CaretRight,
   Folder,
@@ -15,7 +15,7 @@ import { formatBytes, rgbCss } from "../lib/format";
 import { canDropInto, endDrag, isInternalDrag, performMove, readDrop, selectionFor, startDrag } from "../lib/moves";
 import { readPref, writePref } from "../lib/storage";
 import { buildTree, type FolderNode } from "../lib/tree";
-import type { FileSummary } from "../lib/types";
+import type { FileSummary, Lang } from "../lib/types";
 import { fromDataTransfer, useUploads } from "../lib/uploads";
 import { useApp } from "../store";
 import type { TreeTarget } from "./FileTree";
@@ -23,6 +23,9 @@ import type { TreeTarget } from "./FileTree";
 type Mode = "list" | "grid";
 type SortKey = "name" | "acquired" | "size";
 const MODE_KEY = "nd2utils.folderViewMode";
+const LIST_ROW_H = 41;
+const LIST_OVERSCAN = 12;
+const GRID_OVERSCAN_ROWS = 2;
 
 function findNode(root: FolderNode, path: string): FolderNode | null {
   if (!path) return root;
@@ -59,6 +62,186 @@ const Thumb = memo(function Thumb({ file }: { file: FileSummary }) {
   return <img src={thumbUrl(file)} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} className="h-full w-full object-contain" />;
 });
 
+const FolderListRow = memo(function FolderListRow({
+  folder,
+  checked,
+  dropActive,
+  lang,
+  dragHandlers,
+  onClick,
+  onOpen,
+  onMenu,
+}: {
+  folder: FolderNode;
+  checked: boolean;
+  dropActive: boolean;
+  lang: Lang;
+  dragHandlers: {
+    onDragOver: (event: React.DragEvent) => void;
+    onDragLeave: (event: React.DragEvent) => void;
+    onDrop: (event: React.DragEvent) => void;
+  };
+  onClick: (folder: string, event: React.MouseEvent) => void;
+  onOpen: (folder: string) => void;
+  onMenu: (event: React.MouseEvent, target: TreeTarget) => void;
+}) {
+  return (
+    <tr
+      draggable
+      onDragStart={(event) => startDrag(event, selectionFor({ folder: folder.path }), folder.name)}
+      onDragEnd={endDrag}
+      {...dragHandlers}
+      onClick={(event) => onClick(folder.path, event)}
+      onDoubleClick={() => onOpen(folder.path)}
+      onContextMenu={(event) => onMenu(event, { type: "folder", path: folder.path })}
+      className={`h-[41px] cursor-default border-b border-[var(--line)]/60 ${dropActive ? "bg-[var(--accent-soft)]" : checked ? "bg-[color-mix(in_srgb,var(--accent-soft)_60%,transparent)]" : "hover:bg-[var(--bg-elev)]"}`}
+    >
+      <td className="px-3 py-2" onClick={(event) => event.stopPropagation()}>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(event) => useApp.getState().toggleFolderChecked(folder.path, event.target.checked)}
+          aria-label={`${t(lang, "selectFolder")} ${folder.name}`}
+        />
+      </td>
+      <td className="px-3 py-2" colSpan={4}>
+        <span className="flex items-center gap-2 font-medium">
+          <Folder size={18} weight="duotone" className="shrink-0 text-[var(--accent)]" />
+          <span className="truncate">{folder.name}</span>
+          <span className="font-mono text-2xs text-[var(--text-dim)]">{folder.total}</span>
+        </span>
+      </td>
+    </tr>
+  );
+});
+
+const FileListRow = memo(function FileListRow({
+  file,
+  checked,
+  lang,
+  onClick,
+  onOpen,
+  onMenu,
+}: {
+  file: FileSummary;
+  checked: boolean;
+  lang: Lang;
+  onClick: (file: FileSummary, event: React.MouseEvent) => void;
+  onOpen: (id: string) => void;
+  onMenu: (event: React.MouseEvent, target: TreeTarget) => void;
+}) {
+  return (
+    <tr
+      draggable
+      onDragStart={(event) => startDrag(event, selectionFor({ file: file.id }), file.name)}
+      onDragEnd={endDrag}
+      onClick={(event) => onClick(file, event)}
+      onDoubleClick={() => onOpen(file.id)}
+      onContextMenu={(event) => onMenu(event, { type: "file", file })}
+      className={`h-[41px] cursor-default border-b border-[var(--line)]/60 ${checked ? "bg-[color-mix(in_srgb,var(--accent-soft)_60%,transparent)]" : "hover:bg-[var(--bg-elev)]"}`}
+    >
+      <td className="px-3 py-2" onClick={(event) => event.stopPropagation()}>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(event) => useApp.getState().toggleChecked(file.id, event.target.checked)}
+          aria-label={`${t(lang, "selectFile")} ${file.name}`}
+        />
+      </td>
+      <td className="px-3 py-2">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="flex shrink-0 gap-0.5" aria-hidden>
+            {file.channels?.map((channel) => (
+              <span key={channel.index} className="h-2 w-2 rounded-full" style={{ background: rgbCss(channel.color) }} />
+            ))}
+          </span>
+          <span className="truncate">{file.name}</span>
+          {file.prepare === "pending" && <SpinnerGap size={13} className="shrink-0 animate-spin text-[var(--text-dim)]" />}
+          {file.prepare === "error" && <WarningCircle size={13} className="shrink-0 text-[var(--danger)]" />}
+        </span>
+      </td>
+      <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs md:table-cell">{optics(file)}</td>
+      <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs text-[var(--text-dim)] lg:table-cell">
+        {file.width ?? "–"}×{file.height ?? "–"} · {formatBytes(file.size_bytes, lang)}
+      </td>
+      <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs text-[var(--text-dim)] xl:table-cell">{file.acquired ?? "–"}</td>
+    </tr>
+  );
+});
+
+const FolderGridCard = memo(function FolderGridCard({
+  folder,
+  checked,
+  dropActive,
+  dragHandlers,
+  onClick,
+  onOpen,
+  onMenu,
+}: {
+  folder: FolderNode;
+  checked: boolean;
+  dropActive: boolean;
+  dragHandlers: {
+    onDragOver: (event: React.DragEvent) => void;
+    onDragLeave: (event: React.DragEvent) => void;
+    onDrop: (event: React.DragEvent) => void;
+  };
+  onClick: (folder: string, event: React.MouseEvent) => void;
+  onOpen: (folder: string) => void;
+  onMenu: (event: React.MouseEvent, target: TreeTarget) => void;
+}) {
+  return (
+    <button
+      type="button"
+      draggable
+      onDragStart={(event) => startDrag(event, selectionFor({ folder: folder.path }), folder.name)}
+      onDragEnd={endDrag}
+      {...dragHandlers}
+      onClick={(event) => onClick(folder.path, event)}
+      onDoubleClick={() => onOpen(folder.path)}
+      onContextMenu={(event) => onMenu(event, { type: "folder", path: folder.path })}
+      className={`flex flex-col items-center justify-center gap-2 rounded-xl border p-3 text-sm ${dropActive ? "border-[var(--accent)] bg-[var(--accent-soft)]" : checked ? "border-[var(--accent)]" : "border-[var(--line)] hover:border-[var(--line-strong)]"}`}
+    >
+      <Folder size={56} weight="duotone" className="text-[var(--accent)]" />
+      <span className="w-full truncate text-center font-medium">{folder.name}</span>
+      <span className="font-mono text-2xs text-[var(--text-dim)]">{folder.total}</span>
+    </button>
+  );
+});
+
+const FileGridCard = memo(function FileGridCard({
+  file,
+  checked,
+  onClick,
+  onOpen,
+  onMenu,
+}: {
+  file: FileSummary;
+  checked: boolean;
+  onClick: (file: FileSummary, event: React.MouseEvent) => void;
+  onOpen: (id: string) => void;
+  onMenu: (event: React.MouseEvent, target: TreeTarget) => void;
+}) {
+  return (
+    <button
+      type="button"
+      draggable
+      onDragStart={(event) => startDrag(event, selectionFor({ file: file.id }), file.name)}
+      onDragEnd={endDrag}
+      onClick={(event) => onClick(file, event)}
+      onDoubleClick={() => onOpen(file.id)}
+      onContextMenu={(event) => onMenu(event, { type: "file", file })}
+      className={`flex flex-col gap-1.5 rounded-xl border p-1.5 text-left text-sm ${checked ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--line)] hover:border-[var(--line-strong)]"}`}
+    >
+      <span className="aspect-square w-full overflow-hidden rounded-lg bg-[var(--well)]">
+        <Thumb file={file} />
+      </span>
+      <span className="truncate px-1">{file.name}</span>
+      <span className="truncate px-1 font-mono text-2xs text-[var(--text-dim)]">{optics(file)}</span>
+    </button>
+  );
+});
+
 /** File-manager view of one workspace folder (centre pane when a folder is opened). */
 export function FolderView({ path, onMenu }: { path: string; onMenu: (target: TreeTarget, x: number, y: number) => void }) {
   const lang = useApp((s) => s.lang);
@@ -70,6 +253,33 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
   const [sort, setSort] = useState<SortKey>("name");
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const anchor = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollBox, setScrollBox] = useState({ top: 0, width: 800, height: 600 });
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let raf = 0;
+    const sync = () => {
+      raf = 0;
+      const top = el.scrollTop;
+      const width = el.clientWidth || 800;
+      const height = el.clientHeight || 600;
+      setScrollBox((prev) => (prev.top === top && prev.width === width && prev.height === height ? prev : { top, width, height }));
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(sync);
+    };
+    sync();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onScroll) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [mode, path]);
 
   const node = useMemo(() => findNode(buildTree(folders, files), path), [files, folders, path]);
   const subfolders = node?.folders ?? [];
@@ -88,13 +298,19 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
     writePref(MODE_KEY, next);
   }
 
-  function clickFile(file: FileSummary, event: React.MouseEvent) {
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const onMenuRef = useRef(onMenu);
+  onMenuRef.current = onMenu;
+
+  const clickFile = useCallback((file: FileSummary, event: React.MouseEvent) => {
+    const curItems = itemsRef.current;
     if (event.shiftKey && anchor.current) {
-      const from = items.findIndex((f) => f.id === anchor.current);
-      const to = items.findIndex((f) => f.id === file.id);
+      const from = curItems.findIndex((f) => f.id === anchor.current);
+      const to = curItems.findIndex((f) => f.id === file.id);
       if (from >= 0 && to >= 0) {
         const [a, b] = from < to ? [from, to] : [to, from];
-        app().setChecked(items.slice(a, b + 1).map((f) => f.id), true);
+        app().setChecked(curItems.slice(a, b + 1).map((f) => f.id), true);
         return;
       }
     }
@@ -105,22 +321,24 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
     }
     app().clearSelection();
     app().setChecked([file.id], true);
-  }
+  }, []);
 
-  function clickFolder(folder: string, event: React.MouseEvent) {
+  const clickFolder = useCallback((folder: string, event: React.MouseEvent) => {
     if (event.metaKey || event.ctrlKey) {
       app().toggleFolderChecked(folder);
       return;
     }
     app().clearSelection();
     app().toggleFolderChecked(folder, true);
-  }
+  }, []);
 
-  function menu(event: React.MouseEvent, target: TreeTarget) {
+  const openFile = useCallback((id: string) => app().select(id), []);
+  const openFolder = useCallback((folder: string) => app().openFolderView(folder), []);
+  const menu = useCallback((event: React.MouseEvent, target: TreeTarget) => {
     event.preventDefault();
     event.stopPropagation();
-    onMenu(target, event.clientX, event.clientY);
-  }
+    onMenuRef.current(target, event.clientX, event.clientY);
+  }, []);
 
   function dragProps(target: string) {
     return {
@@ -131,7 +349,7 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
         event.preventDefault();
         event.stopPropagation();
         event.dataTransfer.dropEffect = internal ? "move" : "copy";
-        setDropTarget(target);
+        setDropTarget((prev) => (prev === target ? prev : target));
       },
       onDragLeave: (event: React.DragEvent) => {
         if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node)) setDropTarget(null);
@@ -152,6 +370,31 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
       },
     };
   }
+
+  type ViewEntry = { kind: "folder"; folder: FolderNode } | { kind: "file"; file: FileSummary };
+  const combinedRows = useMemo<ViewEntry[]>(
+    () => [
+      ...subfolders.map((folder) => ({ kind: "folder" as const, folder })),
+      ...items.map((file) => ({ kind: "file" as const, file })),
+    ],
+    [subfolders, items],
+  );
+
+  // List virtualization
+  const listStart = Math.max(0, Math.floor(Math.max(0, scrollBox.top - 36) / LIST_ROW_H) - LIST_OVERSCAN);
+  const listEnd = Math.min(combinedRows.length, Math.ceil((scrollBox.top + scrollBox.height) / LIST_ROW_H) + LIST_OVERSCAN);
+  const listTopPad = listStart * LIST_ROW_H;
+  const listBottomPad = Math.max(0, (combinedRows.length - listEnd) * LIST_ROW_H);
+
+  // Grid virtualization
+  const gridCols = Math.max(1, Math.floor((scrollBox.width - 32 + 12) / (168 + 12)));
+  const cardWidth = Math.max(120, (scrollBox.width - 32 - (gridCols - 1) * 12) / gridCols);
+  const gridRowHeight = Math.round(cardWidth + 56 + 12);
+  const totalGridRows = Math.ceil(combinedRows.length / gridCols);
+  const gridStartRow = Math.max(0, Math.floor(Math.max(0, scrollBox.top - 16) / gridRowHeight) - GRID_OVERSCAN_ROWS);
+  const gridEndRow = Math.min(totalGridRows, Math.ceil((scrollBox.top + scrollBox.height) / gridRowHeight) + GRID_OVERSCAN_ROWS);
+  const gridTopPad = gridStartRow * gridRowHeight;
+  const gridBottomPad = Math.max(0, (totalGridRows - gridEndRow) * gridRowHeight);
 
   const head = "px-3 py-2 text-left text-xs font-medium text-[var(--text-dim)]";
   const empty = !subfolders.length && !items.length;
@@ -201,7 +444,7 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
         </div>
       </div>
 
-      <div className={`min-h-0 flex-1 overflow-auto ${dropTarget === path ? "ring-2 ring-inset ring-[var(--accent)]" : ""}`}>
+      <div ref={scrollRef} className={`min-h-0 flex-1 overflow-auto ${dropTarget === path ? "ring-2 ring-inset ring-[var(--accent)]" : ""}`}>
         {empty ? (
           <p className="mx-auto mt-16 max-w-sm px-6 text-center text-sm leading-6 text-[var(--text-dim)]">{t(lang, "folderEmpty")}</p>
         ) : mode === "list" ? (
@@ -228,104 +471,72 @@ export function FolderView({ path, onMenu }: { path: string; onMenu: (target: Tr
               </tr>
             </thead>
             <tbody>
-              {subfolders.map((folder) => (
-                <tr
-                  key={`d:${folder.path}`}
-                  draggable
-                  onDragStart={(event) => startDrag(event, selectionFor({ folder: folder.path }), folder.name)}
-                  onDragEnd={endDrag}
-                  {...dragProps(folder.path)}
-                  onClick={(event) => clickFolder(folder.path, event)}
-                  onDoubleClick={() => app().openFolderView(folder.path)}
-                  onContextMenu={(event) => menu(event, { type: "folder", path: folder.path })}
-                  className={`cursor-default border-b border-[var(--line)]/60 ${dropTarget === folder.path ? "bg-[var(--accent-soft)]" : checkedFolders[folder.path] ? "bg-[color-mix(in_srgb,var(--accent-soft)_60%,transparent)]" : "hover:bg-[var(--bg-elev)]"}`}
-                >
-                  <td className="px-3 py-2" onClick={(event) => event.stopPropagation()}>
-                    <input type="checkbox" checked={Boolean(checkedFolders[folder.path])} onChange={(event) => app().toggleFolderChecked(folder.path, event.target.checked)} aria-label={`${t(lang, "selectFolder")} ${folder.name}`} />
-                  </td>
-                  <td className="px-3 py-2" colSpan={4}>
-                    <span className="flex items-center gap-2 font-medium">
-                      <Folder size={18} weight="duotone" className="shrink-0 text-[var(--accent)]" />
-                      <span className="truncate">{folder.name}</span>
-                      <span className="font-mono text-2xs text-[var(--text-dim)]">{folder.total}</span>
-                    </span>
-                  </td>
+              {listTopPad > 0 && (
+                <tr aria-hidden>
+                  <td colSpan={5} style={{ height: listTopPad, padding: 0, border: 0 }} />
                 </tr>
-              ))}
-              {items.map((file) => (
-                <tr
-                  key={file.id}
-                  draggable
-                  onDragStart={(event) => startDrag(event, selectionFor({ file: file.id }), file.name)}
-                  onDragEnd={endDrag}
-                  onClick={(event) => clickFile(file, event)}
-                  onDoubleClick={() => app().select(file.id)}
-                  onContextMenu={(event) => menu(event, { type: "file", file })}
-                  className={`cursor-default border-b border-[var(--line)]/60 ${checked[file.id] ? "bg-[color-mix(in_srgb,var(--accent-soft)_60%,transparent)]" : "hover:bg-[var(--bg-elev)]"}`}
-                >
-                  <td className="px-3 py-2" onClick={(event) => event.stopPropagation()}>
-                    <input type="checkbox" checked={Boolean(checked[file.id])} onChange={(event) => app().toggleChecked(file.id, event.target.checked)} aria-label={`${t(lang, "selectFile")} ${file.name}`} />
-                  </td>
-                  <td className="px-3 py-2">
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span className="flex shrink-0 gap-0.5" aria-hidden>
-                        {file.channels?.map((channel) => (
-                          <span key={channel.index} className="h-2 w-2 rounded-full" style={{ background: rgbCss(channel.color) }} />
-                        ))}
-                      </span>
-                      <span className="truncate">{file.name}</span>
-                      {file.prepare === "pending" && <SpinnerGap size={13} className="shrink-0 animate-spin text-[var(--text-dim)]" />}
-                      {file.prepare === "error" && <WarningCircle size={13} className="shrink-0 text-[var(--danger)]" />}
-                    </span>
-                  </td>
-                  <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs md:table-cell">{optics(file)}</td>
-                  <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs text-[var(--text-dim)] lg:table-cell">
-                    {file.width ?? "–"}×{file.height ?? "–"} · {formatBytes(file.size_bytes, lang)}
-                  </td>
-                  <td className="hidden truncate whitespace-nowrap px-3 py-2 font-mono text-xs text-[var(--text-dim)] xl:table-cell">{file.acquired ?? "–"}</td>
+              )}
+              {combinedRows.slice(listStart, listEnd).map((entry) =>
+                entry.kind === "folder" ? (
+                  <FolderListRow
+                    key={`d:${entry.folder.path}`}
+                    folder={entry.folder}
+                    checked={Boolean(checkedFolders[entry.folder.path])}
+                    dropActive={dropTarget === entry.folder.path}
+                    lang={lang}
+                    dragHandlers={dragProps(entry.folder.path)}
+                    onClick={clickFolder}
+                    onOpen={openFolder}
+                    onMenu={menu}
+                  />
+                ) : (
+                  <FileListRow
+                    key={entry.file.id}
+                    file={entry.file}
+                    checked={Boolean(checked[entry.file.id])}
+                    lang={lang}
+                    onClick={clickFile}
+                    onOpen={openFile}
+                    onMenu={menu}
+                  />
+                ),
+              )}
+              {listBottomPad > 0 && (
+                <tr aria-hidden>
+                  <td colSpan={5} style={{ height: listBottomPad, padding: 0, border: 0 }} />
                 </tr>
-              ))}
+              )}
             </tbody>
           </table>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] gap-3 p-4">
-            {subfolders.map((folder) => (
-              <button
-                key={`d:${folder.path}`}
-                type="button"
-                draggable
-                onDragStart={(event) => startDrag(event, selectionFor({ folder: folder.path }), folder.name)}
-                onDragEnd={endDrag}
-                {...dragProps(folder.path)}
-                onClick={(event) => clickFolder(folder.path, event)}
-                onDoubleClick={() => app().openFolderView(folder.path)}
-                onContextMenu={(event) => menu(event, { type: "folder", path: folder.path })}
-                className={`flex flex-col items-center gap-2 rounded-xl border p-3 text-sm ${dropTarget === folder.path ? "border-[var(--accent)] bg-[var(--accent-soft)]" : checkedFolders[folder.path] ? "border-[var(--accent)]" : "border-[var(--line)] hover:border-[var(--line-strong)]"}`}
-              >
-                <Folder size={56} weight="duotone" className="text-[var(--accent)]" />
-                <span className="w-full truncate text-center font-medium">{folder.name}</span>
-                <span className="font-mono text-2xs text-[var(--text-dim)]">{folder.total}</span>
-              </button>
-            ))}
-            {items.map((file) => (
-              <button
-                key={file.id}
-                type="button"
-                draggable
-                onDragStart={(event) => startDrag(event, selectionFor({ file: file.id }), file.name)}
-                onDragEnd={endDrag}
-                onClick={(event) => clickFile(file, event)}
-                onDoubleClick={() => app().select(file.id)}
-                onContextMenu={(event) => menu(event, { type: "file", file })}
-                className={`flex flex-col gap-1.5 rounded-xl border p-1.5 text-left text-sm ${checked[file.id] ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--line)] hover:border-[var(--line-strong)]"}`}
-              >
-                <span className="aspect-square w-full overflow-hidden rounded-lg bg-[var(--well)]">
-                  <Thumb file={file} />
-                </span>
-                <span className="truncate px-1">{file.name}</span>
-                <span className="truncate px-1 font-mono text-2xs text-[var(--text-dim)]">{optics(file)}</span>
-              </button>
-            ))}
+          <div className="p-4">
+            {gridTopPad > 0 && <div aria-hidden style={{ height: gridTopPad }} />}
+            <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }}>
+              {combinedRows.slice(gridStartRow * gridCols, gridEndRow * gridCols).map((entry) =>
+                entry.kind === "folder" ? (
+                  <FolderGridCard
+                    key={`d:${entry.folder.path}`}
+                    folder={entry.folder}
+                    checked={Boolean(checkedFolders[entry.folder.path])}
+                    dropActive={dropTarget === entry.folder.path}
+                    dragHandlers={dragProps(entry.folder.path)}
+                    onClick={clickFolder}
+                    onOpen={openFolder}
+                    onMenu={menu}
+                  />
+                ) : (
+                  <FileGridCard
+                    key={entry.file.id}
+                    file={entry.file}
+                    checked={Boolean(checked[entry.file.id])}
+                    onClick={clickFile}
+                    onOpen={openFile}
+                    onMenu={menu}
+                  />
+                ),
+              )}
+            </div>
+            {gridBottomPad > 0 && <div aria-hidden style={{ height: gridBottomPad }} />}
           </div>
         )}
       </div>

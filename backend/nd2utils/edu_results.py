@@ -14,6 +14,7 @@ import json
 import logging
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -21,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from nd2utils import analyses, comet, edu, jsoncache, store
+from nd2utils.config import settings
 
 log = logging.getLogger("nd2utils.edu")
 
@@ -112,22 +114,82 @@ def _write(analysis_id: str, file_id: str, res: dict[str, Any], stats: dict[str,
     jsoncache.write(analyses.stats_path(analysis_id, file_id), stats)
 
 
-def run_one(rec: dict[str, Any], owner_id: str, file_id: str, file_rec: dict[str, Any]) -> None:
-    analysis_id = rec["id"]
+def _compute_with_resolved(
+    file_id: str,
+    file_rec: dict[str, Any],
+    nuc_meta: dict[str, Any],
+    edu_meta: dict[str, Any],
+    partner: dict[str, Any] | None,
+    params: edu.EduParams,
+    cache: bool = False,
+) -> dict[str, Any]:
+    nuc_planes = analyses.load_planes(file_id, file_rec, cache=cache)
+    edu_planes = analyses.load_planes(partner["id"], partner, cache=cache) if partner else nuc_planes
+    for meta, stack in ((nuc_meta, nuc_planes), (edu_meta, edu_planes)):
+        if meta["channel"] >= len(stack):
+            raise ValueError(f"Channel {meta['channel'] + 1} does not exist in {meta['file']}.")
+    res = edu.analyze(nuc_planes[nuc_meta["channel"]], edu_planes[edu_meta["channel"]], params, analyses.um_per_px(file_rec) or None)
+    res.update({"nucleus": nuc_meta, "edu": edu_meta, "marks": {}, "edu_deleted": []})
+    return res
+
+
+def prepare_job(rec: dict[str, Any], owner_id: str, file_id: str, file_rec: dict[str, Any]) -> dict[str, Any]:
+    """Resolve channels and parameters on the main process before dispatching to a worker."""
     params = analyses.file_params(rec, file_id)
+    try:
+        nuc_meta, edu_meta, partner = resolve(rec, owner_id, file_id, file_rec, params)
+        resolve_error = None
+    except Exception as exc:
+        nuc_meta = edu_meta = partner = None
+        resolve_error = str(exc)
+    return {
+        "file_id": file_id,
+        "file_rec": file_rec,
+        "partner": partner,
+        "nuc_meta": nuc_meta,
+        "edu_meta": edu_meta,
+        "params_dict": params.to_dict(),
+        "resolve_error": resolve_error,
+        "name": (rec.get("names") or {}).get(file_id) or file_rec.get("name"),
+    }
+
+
+def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
+    """Pure-compute entrypoint safe for spawned worker processes."""
+    if job["resolve_error"]:
+        return {"nuclei": [], "edu_objects": [], "error": job["resolve_error"]}
+    data_dir = Path(data_dir_str)
+    if settings.data_dir != data_dir:
+        settings.data_dir = data_dir
+    params = edu.EduParams.from_dict(job["params_dict"])
+    try:
+        res = _compute_with_resolved(
+            job["file_id"],
+            job["file_rec"],
+            job["nuc_meta"],
+            job["edu_meta"],
+            job["partner"],
+            params,
+            cache=False,
+        )
+        res["error"] = None
+        return res
+    except Exception as exc:
+        log.warning("EdU analysis of %s failed: %s", job["file_id"], exc)
+        return {"nuclei": [], "edu_objects": [], "error": str(exc)}
+
+
+def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> None:
+    file_id = job["file_id"]
+    file_rec = job["file_rec"]
+    params = edu.EduParams.from_dict(job["params_dict"])
     previous = read_stats(analysis_id, file_id)
     seg = edu.segmentation_key(params)
-    try:
-        res = compute(rec, owner_id, file_id, file_rec, params)
-        res["error"] = None
-    except Exception as exc:
-        log.warning("EdU analysis of %s failed: %s", file_id, exc)
-        res = {"nuclei": [], "edu_objects": [], "error": str(exc)}
     keep = previous is not None and previous.get("seg") == seg and not previous.get("error")
     res.update(
         {
             "file_id": file_id,
-            "name": (rec.get("names") or {}).get(file_id) or file_rec.get("name"),
+            "name": job["name"],
             "folder": file_rec.get("folder") or "",
             "params": params.to_dict(),
             "seg": seg,
@@ -140,6 +202,12 @@ def run_one(rec: dict[str, Any], owner_id: str, file_id: str, file_rec: dict[str
     _write(analysis_id, file_id, res, _stats_of(res))
     for role in ("nucleus", "edu"):
         (analyses._dir(analysis_id) / f"{file_id}.{role}.png").unlink(missing_ok=True)  # noqa: SLF001
+
+
+def run_one(rec: dict[str, Any], owner_id: str, file_id: str, file_rec: dict[str, Any]) -> None:
+    job = prepare_job(rec, owner_id, file_id, file_rec)
+    res = compute_job(str(settings.data_dir), job)
+    finish_job(rec["id"], job, res)
 
 
 def full_result(analysis_id: str, file_id: str) -> dict[str, Any] | None:
@@ -372,11 +440,14 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
         zf.writestr("edu_objects.csv", analyses._csv_bytes(object_rows))  # noqa: SLF001
         meta = {"params": rec.get("params"), "overrides": rec.get("overrides"), "groups": groups, "threshold": s["threshold"], "pooled_thresholds": pooled, "unpaired": rec.get("unpaired") or []}
         zf.writestr("parameters.json", json.dumps(meta, ensure_ascii=False, indent=2))
-        for i, (fid, name, group) in enumerate(done):
-            png = overlay_png(rec, owner_id, fid, pooled)
-            if png:
-                folder = group.strip("/").replace("/", "_") or "root"
-                stem = "".join(ch if ch.isalnum() or ch in "-_+. " else "_" for ch in name).strip() or fid
-                zf.writestr(f"overlays/{folder}/{stem}_edu.png", png)
-            if progress:
-                progress((i + 1) / max(len(done), 1))
+        if done:
+            workers = min(len(done), max(2, analyses.worker_count()))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="edu-overlay") as pool:
+                rendered = pool.map(lambda item: (item[1], item[2], overlay_png(rec, owner_id, item[0], pooled)), done)
+                for i, (name, group, png) in enumerate(rendered):
+                    if png:
+                        folder = group.strip("/").replace("/", "_") or "root"
+                        stem = "".join(ch if ch.isalnum() or ch in "-_+. " else "_" for ch in name).strip() or done[i][0]
+                        zf.writestr(f"overlays/{folder}/{stem}_edu.png", png, compress_type=zipfile.ZIP_STORED)
+                    if progress:
+                        progress((i + 1) / max(len(done), 1))

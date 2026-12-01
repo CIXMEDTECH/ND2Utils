@@ -347,25 +347,28 @@ export function ParamNumber({
     setText(String(clamped));
   }
   return (
-    <label className="grid grid-cols-[minmax(0,1fr)_6.5rem] items-center gap-2 text-sm text-[var(--text-dim)]" title={hint}>
-      <span className="truncate">{label}</span>
-      <span className="flex items-center gap-1">
-        <input
-          type="number"
-          inputMode="decimal"
-          value={text}
-          min={min}
-          max={max}
-          step={step}
-          placeholder={zeroLabel}
-          onChange={(e) => setText(e.target.value)}
-          onBlur={(e) => commit(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && commit((e.target as HTMLInputElement).value)}
-          className={`${inputClass} w-full min-w-0 text-right font-mono text-xs`}
-        />
-        {unit && <span className="w-5 shrink-0 text-2xs">{unit}</span>}
-      </span>
-    </label>
+    <div className="grid gap-0.5">
+      <label className="grid grid-cols-[minmax(0,1fr)_6.5rem] items-center gap-2 text-sm text-[var(--text-dim)]" title={hint}>
+        <span className="truncate">{label}</span>
+        <span className="flex items-center gap-1">
+          <input
+            type="number"
+            inputMode="decimal"
+            value={text}
+            min={min}
+            max={max}
+            step={step}
+            placeholder={zeroLabel}
+            onChange={(e) => setText(e.target.value)}
+            onBlur={(e) => commit(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && commit((e.target as HTMLInputElement).value)}
+            className={`${inputClass} w-full min-w-0 text-right font-mono text-xs`}
+          />
+          {unit && <span className="w-5 shrink-0 text-2xs">{unit}</span>}
+        </span>
+      </label>
+      {hint && <p className="text-2xs leading-4 text-[var(--text-dim)]">{hint}</p>}
+    </div>
   );
 }
 
@@ -383,25 +386,31 @@ export function ParamSelect<T extends string>({
   hint?: string;
 }) {
   return (
-    <label className="grid grid-cols-[minmax(0,1fr)_minmax(0,9.5rem)] items-center gap-2 text-sm text-[var(--text-dim)]" title={hint}>
-      <span className="truncate">{label}</span>
-      <select value={value} onChange={(e) => onChange(e.target.value as T)} className={`${inputClass} min-w-0 text-sm`}>
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className="grid gap-0.5">
+      <label className="grid grid-cols-[minmax(0,1fr)_minmax(0,9.5rem)] items-center gap-2 text-sm text-[var(--text-dim)]" title={hint}>
+        <span className="truncate">{label}</span>
+        <select value={value} onChange={(e) => onChange(e.target.value as T)} className={`${inputClass} min-w-0 text-sm`}>
+          {options.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {hint && <p className="text-2xs leading-4 text-[var(--text-dim)]">{hint}</p>}
+    </div>
   );
 }
 
 export function ParamCheck({ label, checked, onChange, hint }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string }) {
   return (
-    <label className="inline-flex items-center gap-2 text-sm" title={hint}>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      {label}
-    </label>
+    <div className="grid gap-0.5">
+      <label className="inline-flex items-center gap-2 text-sm" title={hint}>
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        {label}
+      </label>
+      {hint && <p className="pl-5 text-2xs leading-4 text-[var(--text-dim)]">{hint}</p>}
+    </div>
   );
 }
 

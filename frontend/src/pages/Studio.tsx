@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowCounterClockwise,
@@ -169,6 +169,7 @@ function buildPreviewLayersForFile(
   file: FileSummary,
   packed: PackedPlane | undefined,
   adjustments: ChannelAdjustment[],
+  maxEdge?: number,
 ): { layers: PreviewLayer[]; visible: boolean[] } {
   if (!packed) return { layers: [], visible: [] };
   const luts: LutSetting[] = packed.channels.map((ch, idx) => {
@@ -189,7 +190,7 @@ function buildPreviewLayersForFile(
     };
   });
   return {
-    layers: createPreviewLayers(packed, luts),
+    layers: createPreviewLayers(packed, luts, maxEdge),
     visible: luts.map((l) => l.visible),
   };
 }
@@ -219,7 +220,9 @@ interface StudioCardCanvasProps {
   onResetOriginal?: () => void;
 }
 
-function StudioImageCard({
+const CARD_MAX_EDGE = 512;
+
+const StudioImageCard = memo(function StudioImageCard({
   scaleUm,
   file,
   packed,
@@ -243,19 +246,34 @@ function StudioImageCard({
   onResetOriginal,
 }: StudioCardCanvasProps) {
   const lang = useApp((s) => s.lang);
+  const cardRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [inView, setInView] = useState(true);
+
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]) setInView(entries[0].isIntersecting);
+      },
+      { rootMargin: "300px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
 
   const { width: imgW, height: imgH } = resolveImgDimensions(file, packed);
   const umPerPx = Number(file.voxel_um?.[0] || 0);
 
   const { layers, visible } = useMemo(
-    () => buildPreviewLayersForFile(file, packed, adjustments),
-    [adjustments, file, packed],
+    () => (inView ? buildPreviewLayersForFile(file, packed, adjustments, CARD_MAX_EDGE) : { layers: [], visible: [] }),
+    [adjustments, file, inView, packed],
   );
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !packed || !layers.length) return;
+    if (!inView || !canvas || !packed || !layers.length) return;
     const dims = { width: imgW, height: imgH };
     if (viewMode === "cropped") {
       drawCroppedPreview(canvas, dims, layers, crop, {
@@ -276,7 +294,7 @@ function StudioImageCard({
         scaleUm,
       });
     }
-  }, [crop, file, imgH, imgW, layers, packed, scaleBar, scaleUm, umPerPx, viewMode, visible]);
+  }, [crop, file, imgH, imgW, inView, layers, packed, scaleBar, scaleUm, umPerPx, viewMode, visible]);
 
   const effectiveW = viewMode === "preview" ? imgW : crop.w;
   const effectiveH = viewMode === "preview" ? imgH : crop.h;
@@ -286,6 +304,7 @@ function StudioImageCard({
 
   return (
     <div
+      ref={cardRef}
       onClick={onSelect}
       onDoubleClick={() => {
         if (viewMode === "preview") onInspectStage();
@@ -483,7 +502,7 @@ function StudioImageCard({
       </div>
     </div>
   );
-}
+});
 
 /**
  * Interactive Workspace-style ZoomStage inspector inside Studio.
@@ -1133,6 +1152,9 @@ export function Studio() {
     [individualOverrides],
   );
 
+  const deferredUnifiedAdjustments = useDeferredValue(unifiedAdjustments);
+  const deferredIndividualOverrides = useDeferredValue(individualOverrides);
+
   // Resolve adjustments for a given file by merging unifiedAdjustments with sparse per-file overrides
   const getAdjustmentsForFile = useCallback(
     (file: FileSummary): ChannelAdjustment[] => {
@@ -1155,6 +1177,29 @@ export function Studio() {
     },
     [individualOverrides, unifiedAdjustments],
   );
+
+  const deferredAdjustmentsByFile = useMemo(() => {
+    const out: Record<string, ChannelAdjustment[]> = {};
+    for (const file of projectFiles) {
+      const base = deferredUnifiedAdjustments.length > 0 ? deferredUnifiedAdjustments : defaultAdjustmentsFromFile(file);
+      const fileOver = deferredIndividualOverrides[file.id];
+      out[file.id] = file.channels.map((ch, idx) => {
+        const baseCh = base[idx] ?? {
+          index: idx,
+          name: ch.name || `Channel ${idx + 1}`,
+          color: ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255],
+          visible: true,
+          brightness: 1.0,
+          min_pct: 0,
+          max_pct: 100,
+          gamma: 1.0,
+        };
+        const over = fileOver?.[idx];
+        return over ? { ...baseCh, ...over } : baseCh;
+      });
+    }
+    return out;
+  }, [deferredIndividualOverrides, deferredUnifiedAdjustments, projectFiles]);
 
   const activeAdjustments = useMemo(() => {
     if (editScope === "individual" && selectedFile) {
@@ -1916,6 +1961,7 @@ export function Studio() {
                       </option>
                     ))}
                   </select>
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusChannelHint")}</span>
                 </label>
 
                 <label className="flex flex-col gap-1">
@@ -1938,6 +1984,7 @@ export function Studio() {
                       </option>
                     ))}
                   </select>
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusThresholdHint")}</span>
                 </label>
 
                 <label className="flex flex-col gap-1">
@@ -1953,6 +2000,7 @@ export function Studio() {
                     }
                     className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 font-mono text-white"
                   />
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusSmoothHint")}</span>
                 </label>
 
                 <label className="flex flex-col gap-1">
@@ -1971,6 +2019,7 @@ export function Studio() {
                     }
                     className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 font-mono text-white"
                   />
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusMinCircHint")}</span>
                 </label>
 
                 <label className="flex flex-col gap-1">
@@ -1986,6 +2035,7 @@ export function Studio() {
                     }
                     className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 font-mono text-white"
                   />
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusMinAreaHint")}</span>
                 </label>
 
                 <label className="flex flex-col gap-1">
@@ -2001,27 +2051,34 @@ export function Studio() {
                     }
                     className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 font-mono text-white"
                   />
+                  <span className="text-[10px] leading-snug text-white/45">{t(lang, "nucleusMaxAreaHint")}</span>
                 </label>
 
-                <div className="col-span-2 flex flex-wrap items-center gap-3 pt-2">
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-white/85">
-                    <input
-                      type="checkbox"
-                      checked={nucleusParams.watershed}
-                      onChange={(e) => setNucleusParams((p) => ({ ...p, watershed: e.target.checked }))}
-                      className="accent-amber-400"
-                    />
-                    {t(lang, "nucleusWatershed")} (Solidity &lt; {nucleusParams.ws_solidity})
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-white/85">
-                    <input
-                      type="checkbox"
-                      checked={nucleusParams.exclude_edges}
-                      onChange={(e) => setNucleusParams((p) => ({ ...p, exclude_edges: e.target.checked }))}
-                      className="accent-amber-400"
-                    />
-                    {t(lang, "nucleusExcludeEdges")}
-                  </label>
+                <div className="col-span-2 flex flex-wrap items-start gap-3 pt-2">
+                  <div className="flex flex-col gap-0.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-white/85">
+                      <input
+                        type="checkbox"
+                        checked={nucleusParams.watershed}
+                        onChange={(e) => setNucleusParams((p) => ({ ...p, watershed: e.target.checked }))}
+                        className="accent-amber-400"
+                      />
+                      {t(lang, "nucleusWatershed")} (Solidity &lt; {nucleusParams.ws_solidity})
+                    </label>
+                    <span className="pl-5 text-[10px] leading-snug text-white/45">{t(lang, "nucleusWatershedHint")}</span>
+                  </div>
+                  <div className="flex flex-col gap-0.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-white/85">
+                      <input
+                        type="checkbox"
+                        checked={nucleusParams.exclude_edges}
+                        onChange={(e) => setNucleusParams((p) => ({ ...p, exclude_edges: e.target.checked }))}
+                        className="accent-amber-400"
+                      />
+                      {t(lang, "nucleusExcludeEdges")}
+                    </label>
+                    <span className="pl-5 text-[10px] leading-snug text-white/45">{t(lang, "nucleusExcludeEdgesHint")}</span>
+                  </div>
                   <button
                     type="button"
                     onClick={() => runNucleusDetectAll(nucleusParams)}
@@ -2154,7 +2211,7 @@ export function Studio() {
                       scaleUm={projectScaleUm}
                       file={file}
                       packed={packed}
-                      adjustments={getAdjustmentsForFile(file)}
+                      adjustments={deferredAdjustmentsByFile[file.id] ?? getAdjustmentsForFile(file)}
                       crop={box}
                       aspectRatio={activeAspectRatio}
                       viewMode={viewMode}

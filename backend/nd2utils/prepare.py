@@ -28,8 +28,9 @@ import math
 import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from io import BytesIO
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Lock, RLock, Timer
 from typing import Any
 
 import numpy as np
@@ -52,9 +53,13 @@ _QUEUED: dict[str, Future] = {}
 # Files whose cache was rebuilt while a worker was already preparing them: run them once more.
 _AGAIN: set[str] = set()
 _EXECUTOR: ThreadPoolExecutor | None = None
-# One extra worker for files someone is waiting for (opened while still queued).
+# Dedicated urgent workers for files someone is waiting for (opened while still queued).
 _URGENT: ThreadPoolExecutor | None = None
 _WORKERS = 2
+
+_FLUSH_LOCK = Lock()
+_PENDING_UPDATES: dict[str, dict[str, Any]] = {}
+_FLUSH_TIMER: Timer | None = None
 
 
 class Pending(Exception):
@@ -69,28 +74,66 @@ def _executor() -> ThreadPoolExecutor:
         return _EXECUTOR
 
 
+def _urgent_workers() -> int:
+    return max(2, min(4, _WORKERS // 2))
+
+
 def set_workers(count: int) -> None:
     """New pool size (performance settings). Work already queued finishes on the old pool."""
-    global _EXECUTOR, _WORKERS
+    global _EXECUTOR, _URGENT, _WORKERS
     with _GUARD:
         count = max(1, int(count))
         if count == _WORKERS:
             return
         _WORKERS = count
-        old, _EXECUTOR = _EXECUTOR, None
-    if old:
-        old.shutdown(wait=False)
+        old_exec, _EXECUTOR = _EXECUTOR, None
+        old_urgent, _URGENT = _URGENT, None
+    if old_exec:
+        old_exec.shutdown(wait=False)
+    if old_urgent:
+        old_urgent.shutdown(wait=False)
 
 
 def _urgent() -> ThreadPoolExecutor:
     global _URGENT
     if _URGENT is None:  # caller holds _GUARD
-        _URGENT = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nd2-prepare-urgent")
+        _URGENT = ThreadPoolExecutor(max_workers=_urgent_workers(), thread_name_prefix="nd2-prepare-urgent")
     return _URGENT
+
+
+def _flush_updates() -> None:
+    from nd2utils import store
+
+    with _FLUSH_LOCK:
+        global _FLUSH_TIMER
+        if _FLUSH_TIMER is not None:
+            _FLUSH_TIMER.cancel()
+            _FLUSH_TIMER = None
+        if not _PENDING_UPDATES:
+            return
+        batch = dict(_PENDING_UPDATES)
+        _PENDING_UPDATES.clear()
+    store.patch_files(batch)
+
+
+def _queue_update(file_id: str, fields: dict[str, Any]) -> None:
+    global _FLUSH_TIMER
+    flush_now = False
+    with _FLUSH_LOCK:
+        _PENDING_UPDATES[file_id] = fields
+        if len(_PENDING_UPDATES) >= 16:
+            flush_now = True
+        elif _FLUSH_TIMER is None:
+            _FLUSH_TIMER = Timer(0.25, _flush_updates)
+            _FLUSH_TIMER.daemon = True
+            _FLUSH_TIMER.start()
+    if flush_now:
+        _flush_updates()
 
 
 def shutdown() -> None:
     global _EXECUTOR, _URGENT
+    _flush_updates()
     with _GUARD:
         executors = [_EXECUTOR, _URGENT]
         _EXECUTOR = _URGENT = None
@@ -163,7 +206,9 @@ def _shrink(plane: np.ndarray, edge: int = DISPLAY_EDGE) -> np.ndarray:
     return np.asarray(plane[:hh, :ww]).reshape(hh // f, f, ww // f, f).mean(axis=(1, 3), dtype=np.float32)
 
 
-def _display_bytes(planes: list[np.ndarray], channels: list[dict[str, Any]], limits: list[dict[str, Any]]) -> bytes:
+def _display_planes(
+    planes: list[np.ndarray], channels: list[dict[str, Any]], limits: list[dict[str, Any]]
+) -> tuple[list[np.ndarray], bytes]:
     mapped = []
     for plane, lim in zip(planes, limits):
         span = max(lim["max"] - lim["min"], 1e-6)
@@ -177,7 +222,44 @@ def _display_bytes(planes: list[np.ndarray], channels: list[dict[str, Any]], lim
         mapped.append((y * 255.0 + 0.5).astype(np.uint8))
     # Already contrast-mapped: the viewer displays 0..255 linearly.
     meta = [{**(channels[i] if i < len(channels) else {}), "suggested_min": 0, "suggested_max": 255} for i in range(len(mapped))]
-    return pack_planes(mapped, meta)
+    return mapped, pack_planes(mapped, meta)
+
+
+def _display_bytes(planes: list[np.ndarray], channels: list[dict[str, Any]], limits: list[dict[str, Any]]) -> bytes:
+    return _display_planes(planes, channels, limits)[1]
+
+
+def _thumb_from_planes(
+    planes: list[np.ndarray],
+    channels: list[dict[str, Any]],
+    colors_fallback: list[tuple[int, int, int]] | None = None,
+) -> bytes:
+    """Downsample each 2D channel plane to <= THUMB_EDGE *before* RGB compositing (64x faster)."""
+    from PIL import Image
+
+    if not planes:
+        buf = BytesIO()
+        Image.new("RGB", (1, 1)).save(buf, format="JPEG", quality=82)
+        return buf.getvalue()
+    h0, w0 = planes[0].shape[-2], planes[0].shape[-1]
+    step = max(1, math.ceil(max(h0, w0) / THUMB_EDGE))
+    small0 = planes[0][::step, ::step]
+    sh, sw = small0.shape
+    acc = np.zeros((sh, sw, 3), dtype=np.float32)
+    for i, plane in enumerate(planes):
+        meta = channels[i] if i < len(channels) else {}
+        if meta.get("visible") is False:
+            continue
+        fallback = colors_fallback[i] if colors_fallback and i < len(colors_fallback) else (255, 255, 255)
+        color = meta.get("color") or fallback
+        small = small0 if i == 0 else plane[::step, ::step]
+        acc += small[..., None].astype(np.float32) * (np.asarray(color, dtype=np.float32) / 255.0)
+    img = Image.fromarray(np.clip(acc, 0, 255).astype(np.uint8), "RGB")
+    if max(img.size) > THUMB_EDGE:
+        img.thumbnail((THUMB_EDGE, THUMB_EDGE))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
 
 
 def _build(rec: dict[str, Any], handle: OpenNd2, coords: tuple[int, int, int]) -> dict[str, Any]:
@@ -185,9 +267,11 @@ def _build(rec: dict[str, Any], handle: OpenNd2, coords: tuple[int, int, int]) -
     planes, _ = extract_channels(handle, t=t, z=z, p=p)
     channels = rec.get("channels") or []
     limits = _limits(planes, channels)
+    mapped, packed = _display_planes(planes, channels, limits)
     return {
-        "display": gzip.compress(_display_bytes(planes, channels, limits), compresslevel=6),
+        "display": gzip.compress(packed, compresslevel=3),
         "autoscale": {"channels": limits},
+        "thumb": _thumb_from_planes(mapped, channels),
     }
 
 
@@ -225,9 +309,11 @@ def _build_slide(rec: dict[str, Any], slide: ometiff.Slide, coords: tuple[int, i
     planes = ometiff.overview_planes(slide, t=t, z=z)
     channels = rec.get("channels") or []
     limits = _slide_limits(planes, channels)
+    mapped, packed = _display_planes(planes, channels, limits)
     return {
-        "display": gzip.compress(_display_bytes(planes, channels, limits), compresslevel=6),
+        "display": gzip.compress(packed, compresslevel=3),
         "autoscale": {"channels": limits},
+        "thumb": _thumb_from_planes(mapped, channels),
     }
 
 
@@ -253,7 +339,6 @@ def raw_plane(rec: dict[str, Any], source: Path, coords: tuple[int, int, int]) -
 def _store(file_id: str, built: dict[str, Any]) -> None:
     folder = settings.cache_dir / file_id
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / THUMB_NAME).unlink(missing_ok=True)  # derived from the display data
     for kind in _KINDS:
         path = _path(file_id, kind)
         tmp = path.with_name(path.name + ".tmp")
@@ -262,6 +347,13 @@ def _store(file_id: str, built: dict[str, Any]) -> None:
         else:
             tmp.write_bytes(built[kind])
         tmp.replace(path)
+    thumb_path = folder / THUMB_NAME
+    if built.get("thumb") is not None:
+        tmp = thumb_path.with_name(THUMB_NAME + ".tmp")
+        tmp.write_bytes(built["thumb"])
+        tmp.replace(thumb_path)
+    else:
+        thumb_path.unlink(missing_ok=True)  # derived from the display data
 
 
 THUMB_NAME = "thumb.jpg"
@@ -287,8 +379,6 @@ def _unpack_display(raw: bytes) -> tuple[list[np.ndarray], list[tuple[int, int, 
 def thumbnail(file_id: str, rec: dict[str, Any]) -> bytes:
     """Small JPEG of the workspace preview (folder view), built from the display cache once.
     Raises Pending while the file is still being prepared."""
-    from PIL import Image
-
     path = settings.cache_dir / file_id / THUMB_NAME
     try:
         return path.read_bytes()
@@ -300,22 +390,9 @@ def thumbnail(file_id: str, rec: dict[str, Any]) -> bytes:
         prioritize(file_id)
         raise Pending(file_id)
     planes, colors = _unpack_display(raw)
-    channels = rec.get("channels") or []
-    h, w = planes[0].shape if planes else (1, 1)
-    acc = np.zeros((h, w, 3), dtype=np.float32)
-    for i, (plane, color) in enumerate(zip(planes, colors)):
-        meta = channels[i] if i < len(channels) else {}
-        if meta.get("visible") is False:
-            continue
-        acc += plane[..., None].astype(np.float32) * (np.asarray(meta.get("color") or color, dtype=np.float32) / 255.0)
-    img = Image.fromarray(np.clip(acc, 0, 255).astype(np.uint8), "RGB")
-    img.thumbnail((THUMB_EDGE, THUMB_EDGE))
-    from io import BytesIO
-
-    buf = BytesIO()
-    img.save(buf, format="JPEG", quality=82)
-    body = buf.getvalue()
+    body = _thumb_from_planes(planes, rec.get("channels") or [], colors)
     tmp = path.with_name(path.name + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.write_bytes(body)
     tmp.replace(path)
     return body
@@ -391,12 +468,12 @@ def _run(file_id: str) -> None:
         if built or current.get("prepare") != "ready" or not current.get("prepared_at"):
             # prepared_at versions the browsers' cached previews: bump it only when the
             # cache really changed (not when a moved/transferred file is re-checked).
-            store.update_file(file_id, owner, {"prepare": "ready", "prepared_at": round(time.time(), 3)})
+            _queue_update(file_id, {"prepare": "ready", "prepared_at": round(time.time(), 3)})
     except Exception:
         log.exception("Preparing %s failed", file_id)
         rec = store.index_get(file_id)
         if rec:
-            store.update_file(file_id, rec.get(store.OWNER_FIELD) or "", {"prepare": "error"})
+            _queue_update(file_id, {"prepare": "error"})
     finally:
         with _GUARD:
             _QUEUED.pop(file_id, None)
@@ -581,3 +658,4 @@ def wait_idle(timeout: float = 60) -> None:
         pending = list(_QUEUED.values())
     if pending:
         wait(pending, timeout=timeout)
+    _flush_updates()

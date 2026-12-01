@@ -600,6 +600,7 @@ export function AnalysisDetail() {
                       </option>
                     ))}
                   </select>
+                  <p className="text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "cometChannelHint")}</p>
                 </label>
                 <div className="grid gap-1 text-sm text-[var(--text-dim)]">
                   {t(lang, "tailDirection")}
@@ -610,11 +611,13 @@ export function AnalysisDetail() {
                       </button>
                     ))}
                   </div>
+                  <p className="text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "tailDirectionHint")}</p>
                 </div>
                 <ParamSelect
                   label={t(lang, "headFinding")}
                   value={draft.head_mode}
                   onChange={(v) => set({ head_mode: v })}
+                  hint={t(lang, "headFindingHint")}
                   options={[
                     { value: "auto", label: t(lang, "headAuto") },
                     { value: "profile", label: t(lang, "headProfile") },
@@ -639,8 +642,8 @@ export function AnalysisDetail() {
                 ) : (
                   <ParamNumber label={t(lang, "thresholdOffset")} value={draft.threshold_offset} min={-128} max={128} onChange={(v) => set({ threshold_offset: v })} hint={t(lang, "thresholdOffsetHint")} />
                 )}
-                <ParamNumber label={t(lang, "minArea")} value={draft.min_area} min={16} step={50} unit="px" onChange={(v) => set({ min_area: v })} />
-                <ParamCheck label={t(lang, "bgCorrection")} checked={draft.background_correction} onChange={(v) => set({ background_correction: v })} />
+                <ParamNumber label={t(lang, "minArea")} value={draft.min_area} min={16} step={50} unit="px" onChange={(v) => set({ min_area: v })} hint={t(lang, "cometMinAreaHint")} />
+                <ParamCheck label={t(lang, "bgCorrection")} checked={draft.background_correction} onChange={(v) => set({ background_correction: v })} hint={t(lang, "bgCorrectionHint")} />
                 <Advanced
                   onReset={() =>
                     setDraft((d) => (d ? { ...COMET_DEFAULTS, channel: d.channel, tail: d.tail, head_mode: d.head_mode } : d))
@@ -649,14 +652,17 @@ export function AnalysisDetail() {
                   <ParamNumber label={t(lang, "medianRadius")} value={draft.median_radius} min={0} max={50} step={1} unit="px" onChange={(v) => set({ median_radius: v })} hint={t(lang, "medianRadiusHint")} />
                   <ParamNumber label={t(lang, "rollingBall")} value={draft.rolling_ball_factor} min={0.02} max={2} step={0.05} unit="×" onChange={(v) => set({ rolling_ball_factor: v })} hint={t(lang, "rollingBallHint")} />
                   <ParamNumber label={t(lang, "openingIterations")} value={draft.opening_iterations} min={0} max={10} onChange={(v) => set({ opening_iterations: v })} hint={t(lang, "openingHint")} />
-                  <ParamNumber label={t(lang, "maxArea")} value={draft.max_area} min={0} step={500} unit="px" zeroLabel={t(lang, "noLimit")} onChange={(v) => set({ max_area: v })} />
-                  <ParamCheck label={t(lang, "excludeEdge")} checked={draft.exclude_edge} onChange={(v) => set({ exclude_edge: v })} />
-                  <p className="pt-1 text-xs font-medium text-[var(--text-dim)]">{t(lang, "validityRules")}</p>
+                  <ParamNumber label={t(lang, "maxArea")} value={draft.max_area} min={0} step={500} unit="px" zeroLabel={t(lang, "noLimit")} onChange={(v) => set({ max_area: v })} hint={t(lang, "cometMaxAreaHint")} />
+                  <ParamCheck label={t(lang, "excludeEdge")} checked={draft.exclude_edge} onChange={(v) => set({ exclude_edge: v })} hint={t(lang, "excludeEdgeHint")} />
+                  <div className="grid gap-0.5 pt-1">
+                    <p className="text-xs font-medium text-[var(--text-dim)]">{t(lang, "validityRules")}</p>
+                    <p className="text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "validityRulesHint")}</p>
+                  </div>
                   <ParamNumber label={t(lang, "convexityMin")} value={draft.convexity_min} min={0} max={1} step={0.01} onChange={(v) => set({ convexity_min: v })} hint={t(lang, "convexityHint")} />
                   <ParamNumber label={t(lang, "symmetryMax")} value={draft.symmetry_max} min={0} max={5} step={0.05} onChange={(v) => set({ symmetry_max: v })} hint={t(lang, "symmetryHint")} />
                   <ParamNumber label={t(lang, "centerlineMax")} value={draft.centerline_max} min={0} max={1} step={0.01} onChange={(v) => set({ centerline_max: v })} hint={t(lang, "centerlineHint")} />
-                  <ParamNumber label={t(lang, "outlierCenterline")} value={draft.outlier_centerline} min={0} max={1} step={0.01} onChange={(v) => set({ outlier_centerline: v })} />
-                  <ParamNumber label={t(lang, "outlierArea")} value={draft.outlier_area_sigma} min={0.5} max={10} step={0.5} unit="σ" onChange={(v) => set({ outlier_area_sigma: v })} />
+                  <ParamNumber label={t(lang, "outlierCenterline")} value={draft.outlier_centerline} min={0} max={1} step={0.01} onChange={(v) => set({ outlier_centerline: v })} hint={t(lang, "outlierCenterlineHint")} />
+                  <ParamNumber label={t(lang, "outlierArea")} value={draft.outlier_area_sigma} min={0.5} max={10} step={0.5} unit="σ" onChange={(v) => set({ outlier_area_sigma: v })} hint={t(lang, "outlierAreaHint")} />
                 </Advanced>
                 <PreviewBar
                   state={pv}

@@ -242,7 +242,7 @@ def test_server_rendered_tiles(client, pyramid_file):
 
 
 def test_admin_performance_settings(admin, client):
-    from nd2utils import ometiff, prepare
+    from nd2utils import ometiff, perf, prepare
 
     view = admin.get("/api/admin/performance").json()
     assert view["values"]["render_mode"] == "auto"
@@ -262,8 +262,9 @@ def test_admin_performance_settings(admin, client):
     # Only administrators may change it.
     assert client.get("/api/admin/performance").status_code == 403
     assert client.put("/api/admin/performance", json={"render_mode": "browser"}).status_code == 403
-    assert admin.post("/api/admin/performance/reset").json()["values"]["render_mode"] == "auto"
-    assert ometiff._SEG_LIMIT == 192 * 1024 * 1024
+    reset = admin.post("/api/admin/performance/reset").json()
+    assert reset["values"]["render_mode"] == "auto"
+    assert ometiff._SEG_LIMIT == perf.recommended()["tile_cache_mb"] * 1024 * 1024
 
 
 def test_export_gate_limits_concurrency():

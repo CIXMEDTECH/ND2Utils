@@ -206,20 +206,81 @@ function PercentPlot({ groups, independent }: { groups: EduGroupSummary[]; indep
 
 // --- overlay ---------------------------------------------------------------------------------
 
-const pointsOf = (outline: number[]) => {
-  let out = "";
-  for (let i = 0; i + 1 < outline.length; i += 2) out += `${outline[i]},${outline[i + 1]} `;
-  return out;
-};
+interface HitBox {
+  key: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  outline: number[];
+}
 
-/** All outlines at once (thousands): memoised, events delegated through data-key. */
-const Outlines = memo(function Outlines({
+function buildHitBoxes(res: EduResult | null, mode: EduParams["count_mode"]): HitBox[] {
+  if (!res) return [];
+  const items = mode === "independent" ? res.edu_objects : res.nuclei;
+  const boxes: HitBox[] = [];
+  for (const item of items) {
+    const o = item.outline;
+    if (o.length < 6) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i + 1 < o.length; i += 2) {
+      const x = o[i];
+      const y = o[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    boxes.push({ key: item.key, minX: minX - 2, minY: minY - 2, maxX: maxX + 2, maxY: maxY + 2, outline: o });
+  }
+  return boxes;
+}
+
+function pointInFlatPoly(x: number, y: number, outline: number[]): boolean {
+  let inside = false;
+  const n = outline.length;
+  for (let i = 0, j = n - 2; i + 1 < n; j = i, i += 2) {
+    const xi = outline[i];
+    const yi = outline[i + 1];
+    const xj = outline[j];
+    const yj = outline[j + 1];
+    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function hitTestOutline(boxes: HitBox[], x: number, y: number): number | null {
+  for (let i = boxes.length - 1; i >= 0; i--) {
+    const b = boxes[i];
+    if (x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY && pointInFlatPoly(x, y, b.outline)) {
+      return b.key;
+    }
+  }
+  return null;
+}
+
+function tracePoly(ctx: CanvasRenderingContext2D, outline: number[]) {
+  if (outline.length < 6) return;
+  ctx.moveTo(outline[0], outline[1]);
+  for (let i = 2; i + 1 < outline.length; i += 2) ctx.lineTo(outline[i], outline[i + 1]);
+  ctx.closePath();
+}
+
+/** All outlines drawn on one canvas so thousands of nuclei zoom and pan at 60 FPS. */
+const EduOutlinesCanvas = memo(function EduOutlinesCanvas({
   res,
   flags,
   marks,
   mode,
   deleted,
   dashed,
+  activeOutline,
+  hitBoxes,
+  onHoverKey,
 }: {
   res: EduResult;
   flags: Flag[];
@@ -227,52 +288,100 @@ const Outlines = memo(function Outlines({
   mode: EduParams["count_mode"];
   deleted: Set<number>;
   dashed: boolean;
+  activeOutline: number[] | null;
+  hitBoxes: HitBox[];
+  onHoverKey: (key: number | null) => void;
 }) {
-  if (mode === "independent") {
-    return (
-      <>
-        {res.nuclei.map((n) => (
-          <polygon key={`n${n.key}`} points={pointsOf(n.outline)} fill="none" stroke="rgba(203,213,225,0.3)" strokeWidth={0.8} vectorEffect="non-scaling-stroke" style={{ pointerEvents: "none" }} />
-        ))}
-        {res.edu_objects.map((o) => {
-          const gone = deleted.has(o.key);
-          return (
-            <polygon
-              key={`o${o.key}`}
-              data-key={o.key}
-              points={pointsOf(o.outline)}
-              fill="transparent"
-              stroke={gone ? "#64748b" : OBJECT_COLOR}
-              strokeWidth={1.4}
-              strokeDasharray={gone || dashed ? "4 3" : undefined}
-              vectorEffect="non-scaling-stroke"
-              style={{ pointerEvents: "auto", cursor: "pointer" }}
-            />
-          );
-        })}
-      </>
-    );
-  }
-  return (
-    <>
-      {res.nuclei.map((n, i) => {
+  const ref = useRef<HTMLCanvasElement>(null);
+
+  useLayoutEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    if (canvas.width !== res.width) canvas.width = res.width;
+    if (canvas.height !== res.height) canvas.height = res.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, res.width, res.height);
+    const scale = Math.max(1, res.width / 1000);
+
+    if (mode === "independent") {
+      ctx.save();
+      ctx.strokeStyle = "rgba(203,213,225,0.3)";
+      ctx.lineWidth = 0.8 * scale;
+      ctx.beginPath();
+      for (const n of res.nuclei) tracePoly(ctx, n.outline);
+      ctx.stroke();
+
+      ctx.lineWidth = 1.4 * scale;
+      for (const goneFlag of [false, true]) {
+        ctx.strokeStyle = goneFlag ? "#64748b" : OBJECT_COLOR;
+        ctx.setLineDash(goneFlag || dashed ? [4 * scale, 3 * scale] : []);
+        ctx.beginPath();
+        for (const o of res.edu_objects) {
+          if (deleted.has(o.key) === goneFlag) tracePoly(ctx, o.outline);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else {
+      ctx.save();
+      const buckets: Record<string, { color: string; lw: number; dash: number[]; items: number[][] }> = {
+        pos: { color: FLAG_COLOR.positive, lw: 1.5 * scale, dash: dashed ? [2 * scale, 2 * scale] : [], items: [] },
+        posM: { color: FLAG_COLOR.positive, lw: 2.2 * scale, dash: dashed ? [2 * scale, 2 * scale] : [], items: [] },
+        neg: { color: FLAG_COLOR.negative, lw: 1 * scale, dash: dashed ? [2 * scale, 2 * scale] : [], items: [] },
+        negM: { color: FLAG_COLOR.negative, lw: 2.2 * scale, dash: dashed ? [2 * scale, 2 * scale] : [], items: [] },
+        exc: { color: FLAG_COLOR.excluded, lw: 1 * scale, dash: [4 * scale, 3 * scale], items: [] },
+        excM: { color: FLAG_COLOR.excluded, lw: 2.2 * scale, dash: [4 * scale, 3 * scale], items: [] },
+      };
+      res.nuclei.forEach((n, i) => {
         const f = flags[i];
         const manual = String(n.key) in marks;
-        return (
-          <polygon
-            key={n.key}
-            data-key={n.key}
-            points={pointsOf(n.outline)}
-            fill="transparent"
-            stroke={FLAG_COLOR[f]}
-            strokeWidth={manual ? 2.2 : f === "positive" ? 1.5 : 1}
-            strokeDasharray={f === "excluded" ? "4 3" : dashed ? "2 2" : undefined}
-            vectorEffect="non-scaling-stroke"
-            style={{ pointerEvents: "auto", cursor: "pointer" }}
-          />
-        );
-      })}
-    </>
+        const bucket = f === "positive" ? (manual ? "posM" : "pos") : f === "excluded" ? (manual ? "excM" : "exc") : manual ? "negM" : "neg";
+        buckets[bucket].items.push(n.outline);
+      });
+      for (const b of Object.values(buckets)) {
+        if (!b.items.length) continue;
+        ctx.strokeStyle = b.color;
+        ctx.lineWidth = b.lw;
+        ctx.setLineDash(b.dash);
+        ctx.beginPath();
+        for (const o of b.items) tracePoly(ctx, o);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (activeOutline && activeOutline.length >= 6) {
+      ctx.save();
+      ctx.fillStyle = "rgba(255,255,255,0.12)";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2.4 * scale;
+      ctx.beginPath();
+      tracePoly(ctx, activeOutline);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  }, [activeOutline, dashed, deleted, flags, marks, mode, res]);
+
+  function onMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
+    const canvas = ref.current;
+    if (!canvas || !hitBoxes.length) return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ix = ((e.clientX - rect.left) / rect.width) * res.width;
+    const iy = ((e.clientY - rect.top) / rect.height) * res.height;
+    const hit = hitTestOutline(hitBoxes, ix, iy);
+    canvas.style.cursor = hit ? "pointer" : "";
+    if (hit !== null) onHoverKey(hit);
+  }
+
+  return (
+    <canvas
+      ref={ref}
+      onMouseMove={onMouseMove}
+      className="absolute inset-0 h-full w-full"
+    />
   );
 });
 
@@ -409,6 +518,7 @@ export function EduDetail() {
     return { nuclei, positive, independent, excluded: flags.length - nuclei };
   }, [flags, shown, deleted]);
   const mode = params.count_mode;
+  const hitBoxes = useMemo(() => buildHitBoxes(shown, mode), [shown, mode]);
   const ratio = counts.nuclei ? (mode === "independent" ? counts.independent : counts.positive) / counts.nuclei : null;
   const means = useMemo(() => (shown?.nuclei ?? []).map((n) => n.edu), [shown]);
 
@@ -427,8 +537,13 @@ export function EduDetail() {
   }
 
   function onTap(el: Element, e: React.PointerEvent) {
-    const key = Number(el.getAttribute("data-key"));
-    if (!key || isPreview || !result) return;
+    if (!shown || isPreview || !result) return;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ix = ((e.clientX - rect.left) / rect.width) * shown.width;
+    const iy = ((e.clientY - rect.top) / rect.height) * shown.height;
+    const key = hitTestOutline(hitBoxes, ix, iy);
+    if (!key) return;
     setActiveKey(key);
     if (mode === "independent") {
       const next = new Set(deleted);
@@ -450,10 +565,9 @@ export function EduDetail() {
     void saveMarks(next);
   }
 
-  function onOverlayMove(e: React.MouseEvent<SVGSVGElement>) {
-    const key = Number((e.target as Element).getAttribute("data-key")) || null;
-    if (key && key !== activeKey) setActiveKey(key);
-  }
+  const onHoverKey = useCallback((key: number | null) => {
+    if (key) setActiveKey((prev) => (prev === key ? prev : key));
+  }, []);
 
   async function applyAll() {
     if (!draft) return;
@@ -650,19 +764,17 @@ export function EduDetail() {
               media={<canvas ref={canvasRef} role="img" aria-label={selected?.name ?? ""} className="block max-h-none max-w-none" />}
               mediaOverlay={
                 shown && !shown.error && views.outlines ? (
-                  <svg viewBox={`0 0 ${shown.width} ${shown.height}`} className="absolute inset-0 h-full w-full" preserveAspectRatio="none" onMouseMove={onOverlayMove}>
-                    <Outlines res={shown} flags={flags} marks={marks} mode={mode} deleted={deleted} dashed={isPreview} />
-                    {(activeNucleus || activeObject) && (
-                      <polygon
-                        points={pointsOf((activeNucleus ?? activeObject)!.outline)}
-                        fill="rgba(255,255,255,0.12)"
-                        stroke="#fff"
-                        strokeWidth={2.4}
-                        vectorEffect="non-scaling-stroke"
-                        style={{ pointerEvents: "none" }}
-                      />
-                    )}
-                  </svg>
+                  <EduOutlinesCanvas
+                    res={shown}
+                    flags={flags}
+                    marks={marks}
+                    mode={mode}
+                    deleted={deleted}
+                    dashed={isPreview}
+                    activeOutline={(activeNucleus ?? activeObject)?.outline ?? null}
+                    hitBoxes={hitBoxes}
+                    onHoverKey={onHoverKey}
+                  />
                 ) : null
               }
             >
@@ -733,6 +845,7 @@ export function EduDetail() {
                       </button>
                     ))}
                   </div>
+                  <p className="text-2xs leading-4 text-[var(--text-dim)]">{t(lang, `countMode_${draft.count_mode}_hint` as MsgKey)}</p>
                 </div>
                 <ParamSelect
                   label={t(lang, "eduChannelColor")}
@@ -747,12 +860,14 @@ export function EduDetail() {
                       label={t(lang, "nucleusChannel")}
                       value={draft.nucleus_channel === null ? "" : String(draft.nucleus_channel)}
                       onChange={(v) => set({ nucleus_channel: v === "" ? null : Number(v) })}
+                      hint={t(lang, "nucleusChannelHintShort")}
                       options={[{ value: "", label: t(lang, "channelAutoShort") }, ...selected.channels.map((c) => ({ value: String(c.index), label: c.name }))]}
                     />
                     <ParamSelect
                       label={t(lang, "eduChannel")}
                       value={draft.edu_channel === null ? "" : String(draft.edu_channel)}
                       onChange={(v) => set({ edu_channel: v === "" ? null : Number(v) })}
+                      hint={t(lang, "eduChannelHint")}
                       options={[{ value: "", label: t(lang, "channelAutoShort") }, ...selected.channels.map((c) => ({ value: String(c.index), label: c.name }))]}
                     />
                   </>
@@ -799,9 +914,9 @@ export function EduDetail() {
                 ) : (
                   <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-2.5">
                     <p className="text-sm font-medium">{t(lang, "eduSegmentation")}</p>
-                    <ParamSelect label={t(lang, "thresholdMethod")} value={draft.edu_seg_method} onChange={(v) => set({ edu_seg_method: v })} options={segOptions} />
+                    <ParamSelect label={t(lang, "thresholdMethod")} value={draft.edu_seg_method} onChange={(v) => set({ edu_seg_method: v })} options={segOptions} hint={t(lang, "segMethodHint")} />
                     {draft.edu_seg_method === "manual" ? (
-                      <ParamNumber label={t(lang, "thresholdValue")} value={draft.edu_seg_threshold} min={0} onChange={(v) => set({ edu_seg_threshold: v })} />
+                      <ParamNumber label={t(lang, "thresholdValue")} value={draft.edu_seg_threshold} min={0} onChange={(v) => set({ edu_seg_threshold: v })} hint={t(lang, "eduSegThresholdHint")} />
                     ) : (
                       <ParamNumber label={t(lang, "thresholdFactor")} value={draft.edu_seg_factor} min={0.2} max={5} step={0.05} unit="×" onChange={(v) => set({ edu_seg_factor: v })} hint={t(lang, "thresholdFactorHint")} />
                     )}
@@ -810,9 +925,9 @@ export function EduDetail() {
                 )}
 
                 <p className="pt-1 text-sm font-medium">{t(lang, "nucleusSegmentation")}</p>
-                <ParamSelect label={t(lang, "thresholdMethod")} value={draft.nucleus_method} onChange={(v) => set({ nucleus_method: v })} options={segOptions} />
+                <ParamSelect label={t(lang, "thresholdMethod")} value={draft.nucleus_method} onChange={(v) => set({ nucleus_method: v })} options={segOptions} hint={t(lang, "segMethodHint")} />
                 {draft.nucleus_method === "manual" ? (
-                  <ParamNumber label={t(lang, "thresholdValue")} value={draft.nucleus_threshold} min={0} onChange={(v) => set({ nucleus_threshold: v })} />
+                  <ParamNumber label={t(lang, "thresholdValue")} value={draft.nucleus_threshold} min={0} onChange={(v) => set({ nucleus_threshold: v })} hint={t(lang, "nucleusThresholdHintShort")} />
                 ) : (
                   <ParamNumber label={t(lang, "thresholdFactor")} value={draft.nucleus_factor} min={0.2} max={5} step={0.05} unit="×" onChange={(v) => set({ nucleus_factor: v })} hint={t(lang, "thresholdFactorHint")} />
                 )}
@@ -834,16 +949,16 @@ export function EduDetail() {
                     onChange={(v) => set({ background_radius: v })}
                     hint={t(lang, "backgroundRadiusHint")}
                   />
-                  <ParamNumber label={t(lang, "maxArea")} value={draft.max_area} min={0} step={100} unit="px" zeroLabel={t(lang, "noLimit")} onChange={(v) => set({ max_area: v })} />
-                  <ParamCheck label={t(lang, "excludeBorder")} checked={draft.exclude_border} onChange={(v) => set({ exclude_border: v })} />
+                  <ParamNumber label={t(lang, "maxArea")} value={draft.max_area} min={0} step={100} unit="px" zeroLabel={t(lang, "noLimit")} onChange={(v) => set({ max_area: v })} hint={t(lang, "eduMaxAreaHint")} />
+                  <ParamCheck label={t(lang, "excludeBorder")} checked={draft.exclude_border} onChange={(v) => set({ exclude_border: v })} hint={t(lang, "excludeBorderHint")} />
                   {draft.count_mode === "nucleus" && (
                     <>
                       <p className="pt-1 text-xs font-medium text-[var(--text-dim)]">{t(lang, "eduSegmentation")}</p>
-                      <ParamSelect label={t(lang, "thresholdMethod")} value={draft.edu_seg_method} onChange={(v) => set({ edu_seg_method: v })} options={segOptions} />
+                      <ParamSelect label={t(lang, "thresholdMethod")} value={draft.edu_seg_method} onChange={(v) => set({ edu_seg_method: v })} options={segOptions} hint={t(lang, "segMethodHint")} />
                       {draft.edu_seg_method === "manual" ? (
-                        <ParamNumber label={t(lang, "thresholdValue")} value={draft.edu_seg_threshold} min={0} onChange={(v) => set({ edu_seg_threshold: v })} />
+                        <ParamNumber label={t(lang, "thresholdValue")} value={draft.edu_seg_threshold} min={0} onChange={(v) => set({ edu_seg_threshold: v })} hint={t(lang, "eduSegThresholdHint")} />
                       ) : (
-                        <ParamNumber label={t(lang, "thresholdFactor")} value={draft.edu_seg_factor} min={0.2} max={5} step={0.05} unit="×" onChange={(v) => set({ edu_seg_factor: v })} />
+                        <ParamNumber label={t(lang, "thresholdFactor")} value={draft.edu_seg_factor} min={0.2} max={5} step={0.05} unit="×" onChange={(v) => set({ edu_seg_factor: v })} hint={t(lang, "thresholdFactorHint")} />
                       )}
                     </>
                   )}

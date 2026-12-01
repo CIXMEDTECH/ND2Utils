@@ -122,6 +122,12 @@ export async function resetPerformance(): Promise<PerformanceView> {
   return view;
 }
 
+export async function applyRecommendedPerformance(): Promise<PerformanceView> {
+  const view = await json<PerformanceView>(await send("/api/admin/performance/recommended", "POST"));
+  void clientSettings(true).catch(() => undefined);
+  return view;
+}
+
 export async function me() {
   return json<{ authenticated: boolean; user: AccessUser | null }>(await fetch("/api/auth/me"));
 }
@@ -175,8 +181,29 @@ export async function adminTransfer(body: {
   );
 }
 
+let workspaceEtag: string | null = null;
+
+export function resetWorkspaceEtag() {
+  workspaceEtag = null;
+}
+
+export async function listWorkspaceIfChanged(): Promise<{ files: FileSummary[]; folders: string[] } | null> {
+  const headers: Record<string, string> = {};
+  if (workspaceEtag) headers["If-None-Match"] = workspaceEtag;
+  const res = await fetch("/api/files", { headers });
+  if (res.status === 304) return null;
+  if (!res.ok) throw await parseError(res);
+  const nextTag = res.headers.get("ETag");
+  if (nextTag) workspaceEtag = nextTag;
+  return res.json() as Promise<{ files: FileSummary[]; folders: string[] }>;
+}
+
 export async function listWorkspace(): Promise<{ files: FileSummary[]; folders: string[] }> {
-  return json(await fetch("/api/files"));
+  const res = await fetch("/api/files");
+  if (!res.ok) throw await parseError(res);
+  const nextTag = res.headers.get("ETag");
+  if (nextTag) workspaceEtag = nextTag;
+  return res.json() as Promise<{ files: FileSummary[]; folders: string[] }>;
 }
 
 export async function createFolder(path: string) {

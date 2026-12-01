@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, Gauge, WarningCircle } from "@phosphor-icons/react";
 import { t, type MsgKey } from "../i18n";
-import { getPerformance, resetPerformance, updatePerformance } from "../lib/api";
+import { applyRecommendedPerformance, getPerformance, resetPerformance, updatePerformance } from "../lib/api";
 import { configure as configureCache } from "../lib/previewCache";
 import { detailMessage, formatBytes } from "../lib/format";
 import type { PerformanceValues, PerformanceView, RenderModeSetting } from "../lib/types";
@@ -19,6 +19,7 @@ const NUMBERS: Partial<Record<NumberKey, NumberItem>> = Object.fromEntries(
     { key: "server_tile_quality", label: "perfQuality", hint: "perfQualityHint" },
     { key: "max_open_files", label: "perfOpenFiles", hint: "perfOpenFilesHint", unit: "unitCount" },
     { key: "prepare_workers", label: "perfPrepare", hint: "perfPrepareHint", unit: "unitCount" },
+    { key: "analysis_workers", label: "perfAnalysis", hint: "perfAnalysisHint", unit: "unitCount" },
     { key: "export_workers", label: "perfExports", hint: "perfExportsHint", unit: "unitCount" },
     { key: "raster_max_mpx", label: "perfRaster", hint: "perfRasterHint", unit: "unitMpx", step: 4 },
     { key: "local_cache_mb", label: "perfLocalCacheSize", hint: "perfLocalCacheSizeHint", unit: "unitMb", step: 256 },
@@ -30,7 +31,7 @@ type Group = "render" | "memory" | "export" | "cache";
 /** Settings are shown one group at a time; one save applies every group. */
 const GROUPS: { key: Group; label: MsgKey; fields: (keyof PerformanceValues)[] }[] = [
   { key: "render", label: "perfGroupRender", fields: ["render_mode", "server_tile_quality", "render_cache_mb"] },
-  { key: "memory", label: "perfGroupMemory", fields: ["tile_cache_mb", "max_open_files", "prepare_workers"] },
+  { key: "memory", label: "perfGroupMemory", fields: ["tile_cache_mb", "max_open_files", "prepare_workers", "analysis_workers"] },
   { key: "export", label: "perfGroupExport", fields: ["export_workers", "raster_max_mpx"] },
   { key: "cache", label: "perfCacheSection", fields: ["local_cache", "local_cache_auto", "cache_rebuild_users", "local_cache_mb"] },
 ];
@@ -198,6 +199,12 @@ export function AdminPerformance() {
                   {status.exports_running} {t(lang, "perfRunning")} · {status.exports_waiting} {t(lang, "perfWaiting")}
                 </dd>
               </div>
+              <div>
+                <dt className="text-xs text-[var(--text-dim)]">{t(lang, "perfAnalysesNow")}</dt>
+                <dd className="font-mono tabular-nums">
+                  {status.analyses_running} {t(lang, "perfRunning")}
+                </dd>
+              </div>
             </dl>
           )}
 
@@ -254,6 +261,7 @@ export function AdminPerformance() {
                   {numberField(NUMBERS.tile_cache_mb)}
                   {numberField(NUMBERS.max_open_files)}
                   {numberField(NUMBERS.prepare_workers)}
+                  {numberField(NUMBERS.analysis_workers)}
                 </>
               )}
 
@@ -311,6 +319,14 @@ export function AdminPerformance() {
                   className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 text-sm font-semibold text-white transition-colors hover:bg-[var(--accent-strong)] disabled:opacity-40"
                 >
                   {t(lang, "perfSave")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(applyRecommendedPerformance)}
+                  className="inline-flex h-9 items-center rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 text-sm text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:opacity-40"
+                >
+                  {t(lang, "perfRecommend")}
                 </button>
                 <button
                   type="button"

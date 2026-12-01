@@ -256,6 +256,32 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
   const [query, setQuery] = useState("");
   const hoverTimer = useRef<{ path: string; handle: number } | null>(null);
   const anchor = useRef<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [scrollState, setScrollState] = useState({ top: 0, height: 600 });
+
+  useEffect(() => {
+    const scroller = rootRef.current?.parentElement;
+    if (!scroller) return;
+    let raf = 0;
+    const sync = () => {
+      raf = 0;
+      const top = scroller.scrollTop;
+      const height = scroller.clientHeight || 600;
+      setScrollState((prev) => (prev.top === top && prev.height === height ? prev : { top, height }));
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(sync);
+    };
+    sync();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onScroll) : null;
+    ro?.observe(scroller);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, []);
 
   const tree = useMemo(() => buildTree(folders, files), [folders, files]);
 
@@ -278,17 +304,33 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
     if (revealRequest) expandPath(revealRequest.path);
   }, [revealRequest, expandPath]);
 
-  // Files in the order they are drawn (Shift-click range selection).
-  const visibleFiles = useMemo(() => {
-    const out: FileSummary[] = [];
-    const walk = (node: FolderNode) => {
-      if (node.path !== "" && !expanded.has(node.path)) return;
-      node.folders.forEach(walk);
-      out.push(...node.files);
+  // Visible rows flattened in display order (used both for virtual scrolling and Shift-click ranges).
+  type FlatRow =
+    | { kind: "folder"; key: string; node: FolderNode; depth: number; open: boolean }
+    | { kind: "file"; key: string; file: FileSummary; depth: number }
+    | { kind: "empty"; key: string; depth: number };
+
+  const { flatRows, visibleFiles } = useMemo(() => {
+    const rows: FlatRow[] = [];
+    const visFiles: FileSummary[] = [];
+    const walk = (node: FolderNode, depth: number) => {
+      const isRoot = node.path === "";
+      const open = isRoot || expanded.has(node.path);
+      rows.push({ kind: "folder", key: `d:${node.path}`, node, depth, open });
+      if (!open) return;
+      for (const child of node.folders) walk(child, depth + 1);
+      for (const file of node.files) {
+        rows.push({ kind: "file", key: `f:${file.id}`, file, depth: depth + 1 });
+        visFiles.push(file);
+      }
+      if (!isRoot && node.total === 0) {
+        rows.push({ kind: "empty", key: `e:${node.path}`, depth: depth + 1 });
+      }
     };
-    walk(tree);
-    return out;
+    walk(tree, 0);
+    return { flatRows: rows, visibleFiles: visFiles };
   }, [expanded, tree]);
+
   const visibleRef = useRef(visibleFiles);
   visibleRef.current = visibleFiles;
   const onMenuRef = useRef(onMenu);
@@ -369,7 +411,7 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
         event.preventDefault();
         event.stopPropagation();
         event.dataTransfer.dropEffect = internal ? "move" : "copy";
-        setDropTarget(path);
+        setDropTarget((prev) => (prev === path ? prev : path));
         if (collapsed && path && hoverTimer.current?.path !== path) {
           clearHover();
           hoverTimer.current = { path, handle: window.setTimeout(() => expandPath(path), HOVER_EXPAND_MS) };
@@ -377,7 +419,7 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
       },
       dragLeave: (event) => {
         if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node)) {
-          setDropTarget(null);
+          setDropTarget((prev) => (prev === null ? prev : null));
           clearHover();
         }
       },
@@ -399,57 +441,25 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
     };
   }, [expandPath]);
 
-  function renderFolder(node: FolderNode, depth: number): React.ReactNode {
-    const isRoot = node.path === "";
-    const open = isRoot || expanded.has(node.path);
-    return (
-      <li key={`d:${node.path}`} role="treeitem" aria-expanded={isRoot ? undefined : open} aria-selected={currentFolder === node.path}>
-        <FolderRow
-          node={node}
-          depth={depth}
-          open={open}
-          active={currentFolder === node.path}
-          checked={Boolean(checkedFolders[node.path])}
-          dropActive={dropTarget === node.path}
-          lang={lang}
-          actions={actions}
-        />
-        {open && (
-          <ul role="group">
-            {node.folders.map((child) => renderFolder(child, depth + 1))}
-            {node.files.map((file) => (
-              <FileRow
-                key={`f:${file.id}`}
-                file={file}
-                depth={depth + 1}
-                active={selectedId === file.id}
-                checked={Boolean(checked[file.id])}
-                showPath={false}
-                lang={lang}
-                actions={actions}
-              />
-            ))}
-            {!isRoot && node.total === 0 && (
-              <li className="flex h-7 items-center text-xs italic text-[var(--text-dim)]" style={{ paddingLeft: 6 + (depth + 1) * INDENT + 22 }}>
-                {t(lang, "emptyFolder")}
-              </li>
-            )}
-          </ul>
-        )}
-      </li>
-    );
-  }
-
   const needle = query.trim().toLowerCase();
   const matches = useMemo(() => {
     if (!needle) return [];
     return orderedFiles(folders, files).filter((f) => joinPath(f.folder, f.name).toLowerCase().includes(needle));
   }, [needle, folders, files]);
 
+  const OVERSCAN = 14;
+  const rowHeight = needle ? 48 : 32;
+  const totalCount = needle ? matches.length : flatRows.length;
+  const listTop = Math.max(0, scrollState.top - 45);
+  const startIdx = Math.max(0, Math.floor(listTop / rowHeight) - OVERSCAN);
+  const endIdx = Math.min(totalCount, Math.ceil((listTop + scrollState.height) / rowHeight) + OVERSCAN);
+  const topPad = startIdx * rowHeight;
+  const bottomPad = Math.max(0, (totalCount - endIdx) * rowHeight);
+
   const iconButton = "flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-dim)] transition-colors hover:bg-[var(--bg)] hover:text-[var(--text)]";
 
   return (
-    <div className="@container">
+    <div ref={rootRef} className="@container">
       <div className="sticky top-0 z-[1] flex items-center gap-1 border-b border-[var(--line)] bg-[var(--bg-elev)]/85 px-2 py-1.5 backdrop-blur">
         <label className="relative min-w-0 flex-1">
           <MagnifyingGlass size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-dim)]" />
@@ -485,7 +495,8 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
           <li className="px-3 py-1.5 font-mono text-2xs text-[var(--text-dim)]">
             {matches.length ? `${matches.length} ${t(lang, "nFiles")}` : t(lang, "noMatches")}
           </li>
-          {matches.slice(0, 500).map((file) => (
+          {topPad > 0 && <li aria-hidden style={{ height: topPad }} />}
+          {matches.slice(startIdx, endIdx).map((file) => (
             <FileRow
               key={`f:${file.id}`}
               file={file}
@@ -497,6 +508,7 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
               actions={actions}
             />
           ))}
+          {bottomPad > 0 && <li aria-hidden style={{ height: bottomPad }} />}
         </ul>
       ) : (
         <ul
@@ -507,7 +519,56 @@ export const FileTree = memo(function FileTree({ onMenu }: { onMenu: (target: Tr
           onDragLeave={actions.dragLeave}
           onDrop={(event) => actions.drop(event, isInternalDrag(event) ? "" : currentFolder)}
         >
-          {renderFolder(tree, 0)}
+          {topPad > 0 && <li aria-hidden style={{ height: topPad }} />}
+          {flatRows.slice(startIdx, endIdx).map((row) => {
+            if (row.kind === "folder") {
+              const isRoot = row.node.path === "";
+              return (
+                <li
+                  key={row.key}
+                  role="treeitem"
+                  aria-level={row.depth + 1}
+                  aria-expanded={isRoot ? undefined : row.open}
+                  aria-selected={currentFolder === row.node.path}
+                >
+                  <FolderRow
+                    node={row.node}
+                    depth={row.depth}
+                    open={row.open}
+                    active={currentFolder === row.node.path}
+                    checked={Boolean(checkedFolders[row.node.path])}
+                    dropActive={dropTarget === row.node.path}
+                    lang={lang}
+                    actions={actions}
+                  />
+                </li>
+              );
+            }
+            if (row.kind === "file") {
+              return (
+                <FileRow
+                  key={row.key}
+                  file={row.file}
+                  depth={row.depth}
+                  active={selectedId === row.file.id}
+                  checked={Boolean(checked[row.file.id])}
+                  showPath={false}
+                  lang={lang}
+                  actions={actions}
+                />
+              );
+            }
+            return (
+              <li
+                key={row.key}
+                className="flex h-8 items-center text-xs italic text-[var(--text-dim)]"
+                style={{ paddingLeft: 6 + row.depth * INDENT + 22 }}
+              >
+                {t(lang, "emptyFolder")}
+              </li>
+            );
+          })}
+          {bottomPad > 0 && <li aria-hidden style={{ height: bottomPad }} />}
         </ul>
       )}
     </div>

@@ -10,8 +10,11 @@ import secrets
 import shutil
 import time
 import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any, Literal
 
 import anyio
@@ -103,6 +106,8 @@ from nd2utils.store import (
     move_items,
     undo_move,
     delete_jobs,
+    workspace_etag,
+    workspace_snapshot,
     JobCancelled,
     workspace_usage,
 )
@@ -126,9 +131,8 @@ async def _purge_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Sync routes, auth lookups and file reads share this pool; the default 40 threads ran
-    # out when imports, exports and viewers overlapped.
-    anyio.to_thread.current_default_thread_limiter().total_tokens = 128
+    # Sync routes, auth lookups and file reads share this pool; scale with container CPUs.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = max(128, (perf._container_cpu_count() or 4) * 16)
     ensure_dirs()
     auth.ensure_admin()
     migrate_index()
@@ -146,8 +150,93 @@ async def lifespan(_app: FastAPI):
     yield
     task.cancel()
     prepare.shutdown()
+    analyses.shutdown()
     close_all()
     ometiff.close_all()
+
+
+class _CompressibleGZipMiddleware:
+    """Compress eligible text/JSON responses >= 1024 B without touching binary/pre-gzipped streams."""
+
+    _PREFIXES = ("application/json", "text/", "application/javascript", "image/svg+xml")
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 4):
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        accept = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"accept-encoding":
+                accept = v.decode("latin-1").lower()
+                break
+        if "gzip" not in accept:
+            await self.app(scope, receive, send)
+            return
+
+        start_message = None
+        should_gzip = False
+        chunks: list[bytes] = []
+
+        async def send_wrapper(message):
+            nonlocal start_message, should_gzip
+            mtype = message["type"]
+            if mtype == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", [])]
+                ctype = ""
+                has_enc = False
+                for k, v in headers:
+                    kl = k.lower()
+                    if kl == b"content-type":
+                        ctype = v.decode("latin-1").lower().split(";")[0].strip()
+                    elif kl == b"content-encoding":
+                        has_enc = True
+                status = message.get("status", 200)
+                if (
+                    not has_enc
+                    and status not in (204, 304)
+                    and ctype != "text/event-stream"
+                    and any(ctype.startswith(p) for p in self._PREFIXES)
+                ):
+                    should_gzip = True
+                    start_message = message
+                    return
+                await send(message)
+                return
+
+            if mtype == "http.response.body":
+                if not should_gzip:
+                    await send(message)
+                    return
+                body = message.get("body", b"")
+                more = bool(message.get("more_body", False))
+                chunks.append(body)
+                if more:
+                    return
+                full = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+                raw_headers = list(start_message.get("headers", []))
+                if len(full) >= self.minimum_size:
+                    compressed = gzip.compress(full, compresslevel=self.compresslevel)
+                    headers = [(k, v) for k, v in raw_headers if k.lower() != b"content-length"]
+                    headers.append((b"content-encoding", b"gzip"))
+                    headers.append((b"content-length", str(len(compressed)).encode("ascii")))
+                    if not any(k.lower() == b"vary" for k, _ in headers):
+                        headers.append((b"vary", b"Accept-Encoding"))
+                    start_message["headers"] = headers
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                else:
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": full, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 app = FastAPI(
@@ -159,6 +248,7 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 
+app.add_middleware(_CompressibleGZipMiddleware, minimum_size=1024, compresslevel=4)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -570,6 +660,12 @@ def api_admin_reset_performance(_admin: AdminUser) -> dict[str, Any]:
     return _performance_view()
 
 
+@app.post("/api/admin/performance/recommended")
+def api_admin_recommended_performance(_admin: AdminUser) -> dict[str, Any]:
+    perf.apply_recommended()
+    return _performance_view()
+
+
 def _gated(job, *args) -> None:
     """Run an export job once the export gate (Settings → Performance) lets it."""
     try:
@@ -702,16 +798,44 @@ _SUMMARY_KEYS = (
 )
 
 
+_LISTING_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_LISTING_LOCK = Lock()
+
+
 def _workspace_listing(owner_id: str) -> dict[str, Any]:
-    files = [{k: rec.get(k) for k in _SUMMARY_KEYS} for rec in list_files(owner_id)]
+    raw_files, folders = workspace_snapshot(owner_id)
+    files = [{k: rec.get(k) for k in _SUMMARY_KEYS} for rec in raw_files]
     for item in files:
         item["folder"] = item.get("folder") or ""
-    return {"files": files, "folders": list_folders(owner_id)}
+    return {"files": files, "folders": folders}
+
+
+def _workspace_listing_bytes(owner_id: str, etag: str) -> bytes:
+    key = (owner_id, etag)
+    with _LISTING_LOCK:
+        hit = _LISTING_CACHE.get(key)
+        if hit is not None:
+            _LISTING_CACHE.move_to_end(key)
+            return hit
+    payload = json.dumps(_workspace_listing(owner_id), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _LISTING_LOCK:
+        _LISTING_CACHE[key] = payload
+        while len(_LISTING_CACHE) > 16:
+            _LISTING_CACHE.popitem(last=False)
+    return payload
 
 
 @app.get("/api/files")
-def api_list_files(owner_id: Owner) -> dict[str, Any]:
-    return _workspace_listing(owner_id)
+def api_list_files(request: Request, owner_id: Owner) -> Response:
+    etag = workspace_etag(owner_id)
+    inm = request.headers.get("if-none-match")
+    if inm:
+        bare_etag = etag.removeprefix("W/")
+        candidates = {part.strip().removeprefix("W/") for part in inm.split(",")}
+        if bare_etag in candidates or "*" in candidates:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
+    body = _workspace_listing_bytes(owner_id, etag)
+    return Response(content=body, media_type="application/json", headers={"ETag": etag, "Cache-Control": "no-store"})
 
 
 @app.post("/api/folders")
@@ -1135,6 +1259,9 @@ def _execute_crop_or_edit(
     folder: str | None = None,
     t: int = 0,
     z: int = 0,
+    defer_index: bool = False,
+    reserved_names: set[tuple[str, str]] | None = None,
+    reserved_lock: Lock | None = None,
 ) -> dict[str, Any]:
     rec = _need(file_id, owner_id)
     detail = get_file_detail(file_id, owner_id) or dict(rec)
@@ -1295,19 +1422,22 @@ def _execute_crop_or_edit(
         }
         if cropped_flag:
             updated_rec.pop("levels", None)
-        upsert_file(updated_rec)
         # Drop existing display/autoscale cache and rebuild synchronously so preview updates immediately
         for kind in ("display", "autoscale"):
             (settings.cache_dir / file_id / f"{kind}_0_0_0.{'json' if kind == 'autoscale' else 'bin.gz'}").unlink(missing_ok=True)
         slide_render.forget(file_id)
         prepare.get(file_id, updated_rec, src_file, "display", (0, 0, 0))
         ready_at = round(time.time(), 3)
-        final_rec = update_file(file_id, owner_id, {"prepare": "ready", "prepared_at": ready_at})
-        return _public(final_rec or {**updated_rec, "prepare": "ready", "prepared_at": ready_at})
+        updated_rec["prepare"] = "ready"
+        updated_rec["prepared_at"] = ready_at
+        if defer_index:
+            return updated_rec
+        upsert_file(updated_rec)
+        return _public(updated_rec)
 
     # mode == "new"
     target_folder = _folder_arg(folder) if folder is not None else (rec.get("folder") or "")
-    if target_folder:
+    if target_folder and not defer_index:
         create_folder(owner_id, target_folder)
     if name and name.strip():
         try:
@@ -1329,15 +1459,28 @@ def _execute_crop_or_edit(
         else:
             raw_name = f"{stem}_{tag}.nd2"
 
-    if fmt == "lif":
-        final_name = _unique_filename(owner_id, target_folder, raw_name)
-    elif fmt in ("ome-tiff", "tiff"):
-        if not ometiff.is_tiff_name(raw_name):
-            raw_name = f"{raw_name}.ome.tif"
-        final_name = _unique_filename(owner_id, target_folder, raw_name)
+    if fmt in ("ome-tiff", "tiff") and not ometiff.is_tiff_name(raw_name):
+        raw_name = f"{raw_name}.ome.tif"
+    elif fmt not in ("lif", "ome-tiff", "tiff") and not raw_name.lower().endswith(".nd2"):
+        raw_name = f"{raw_name}.nd2"
+
+    if reserved_names is not None and reserved_lock is not None:
+        with reserved_lock:
+            final_name = _unique_filename(owner_id, target_folder, raw_name)
+            n_try = 2
+            while (target_folder, final_name.lower()) in reserved_names:
+                lower = raw_name.lower()
+                ext = ""
+                stem = raw_name
+                for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif"):
+                    if lower.endswith(suffix):
+                        ext = raw_name[-len(suffix) :]
+                        stem = raw_name[: -len(suffix)]
+                        break
+                final_name = f"{stem} ({n_try}){ext}"
+                n_try += 1
+            reserved_names.add((target_folder, final_name.lower()))
     else:
-        if not raw_name.lower().endswith(".nd2"):
-            raw_name = f"{raw_name}.nd2"
         final_name = _unique_filename(owner_id, target_folder, raw_name)
 
     new_id = uuid.uuid4().hex
@@ -1454,11 +1597,14 @@ def _execute_crop_or_edit(
             "prepare": "pending",
         }
         new_rec.pop("levels", None)
-        upsert_file(new_rec)
         prepare.get(new_id, new_rec, dst_file, "display", (0, 0, 0))
         ready_at = round(time.time(), 3)
-        updated = update_file(new_id, owner_id, {"prepare": "ready", "prepared_at": ready_at})
-        return _public(updated or {**new_rec, "prepare": "ready", "prepared_at": ready_at})
+        new_rec["prepare"] = "ready"
+        new_rec["prepared_at"] = ready_at
+        if defer_index:
+            return new_rec
+        upsert_file(new_rec)
+        return _public(new_rec)
     except Exception:
         remove_file_data(new_id)
         raise
@@ -1608,8 +1754,17 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
     if not items:
         raise HTTPException(status_code=400, detail={"code": "empty", "message": "Select at least one image."})
 
-    results: list[dict[str, Any]] = []
     for item in items:
+        _need(item.file_id, owner_id)
+    if body.mode == "new" and body.folder:
+        target_folder = _folder_arg(body.folder)
+        if target_folder:
+            create_folder(owner_id, target_folder)
+
+    reserved_names: set[tuple[str, str]] = set()
+    reserved_lock = Lock()
+
+    def process_item(item: BatchItemApply) -> dict[str, Any]:
         rec = _need(item.file_id, owner_id)
         src_w = int(rec.get("width") or 0)
         src_h = int(rec.get("height") or 0)
@@ -1645,7 +1800,7 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
         elif crop_spec is not None and not crop_spec.ratio_label and body.ratio_label:
             crop_spec = crop_spec.model_copy(update={"ratio_label": body.ratio_label})
 
-        out = _execute_crop_or_edit(
+        return _execute_crop_or_edit(
             item.file_id,
             owner_id,
             crop=crop_spec,
@@ -1653,9 +1808,20 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
             mode=body.mode,
             name=item.name,
             folder=body.folder,
+            defer_index=True,
+            reserved_names=reserved_names,
+            reserved_lock=reserved_lock,
         )
-        results.append(out)
 
+    if len(items) == 1:
+        raw_results = [process_item(items[0])]
+    else:
+        workers = min(len(items), max(2, int(perf.value("prepare_workers"))))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="batch-apply") as pool:
+            raw_results = list(pool.map(process_item, items))
+
+    upsert_files(raw_results)
+    results = [_public(rec) for rec in raw_results]
     return {"files": results, "mode": body.mode, "count": len(results)}
 
 

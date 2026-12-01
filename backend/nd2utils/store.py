@@ -22,9 +22,17 @@ OWNER_FIELD = "_owner"
 MAX_FOLDER_DEPTH = 32
 MAX_SEGMENT = 120
 
-# index.json / jobs.json / folders.json are read-modify-written from request
-# threads and export background tasks at the same time.
-_LOCK = RLock()
+# index.json / jobs.json / folders.json / projects.json each have their own lock so
+# writing export progress never blocks workspace browsing or file preparation.
+# Canonical lock order when multiple are needed: _INDEX_LOCK -> _FOLDERS_LOCK -> _PROJECTS_LOCK -> _JOBS_LOCK.
+_INDEX_LOCK = RLock()
+_FOLDERS_LOCK = RLock()
+_JOBS_LOCK = RLock()
+_PROJECTS_LOCK = RLock()
+_LOCK = _INDEX_LOCK
+
+_INDEX_REV = 0
+_FOLDERS_REV = 0
 
 
 class PathError(ValueError):
@@ -92,35 +100,49 @@ def _ancestors(folder: str) -> list[str]:
 
 
 def load_index() -> dict[str, dict[str, Any]]:
-    """The shared, cached index. Mutate it only while holding _LOCK (and save it back);
+    """The shared, cached index. Mutate it only while holding _INDEX_LOCK (and save it back);
     readers outside the lock should use index_items() / list_files() snapshots."""
     data = _read_json(settings.index_path, {})
     return data if isinstance(data, dict) else {}
 
 
-def _snapshot(loader: Any) -> list[tuple[str, dict[str, Any]]]:
-    # Writers mutate the cached object in place under _LOCK; copying under the same lock
+def _snapshot(loader: Any, lock: RLock = _INDEX_LOCK) -> list[tuple[str, dict[str, Any]]]:
+    # Writers mutate the cached object in place under their lock; copying under the same lock
     # avoids "dictionary changed size during iteration" in concurrent readers.
-    with _LOCK:
+    with lock:
         return [(key, dict(rec)) for key, rec in loader().items() if isinstance(rec, dict)]
 
 
-def _get_copy(loader: Any, key: str) -> dict[str, Any] | None:
-    with _LOCK:
+def _get_copy(loader: Any, key: str, lock: RLock = _INDEX_LOCK) -> dict[str, Any] | None:
+    with lock:
         rec = loader().get(key)
         return dict(rec) if isinstance(rec, dict) else None
 
 
 def index_items() -> list[tuple[str, dict[str, Any]]]:
-    return _snapshot(load_index)
+    return _snapshot(load_index, _INDEX_LOCK)
 
 
 def index_get(file_id: str) -> dict[str, Any] | None:
-    return _get_copy(load_index, file_id)
+    return _get_copy(load_index, file_id, _INDEX_LOCK)
 
 
 def save_index(index: dict[str, dict[str, Any]]) -> None:
+    global _INDEX_REV
     _write_json(settings.index_path, index)
+    _INDEX_REV += 1
+
+
+def _write_folders(data: dict[str, list[str]]) -> None:
+    global _FOLDERS_REV
+    _write_json(settings.folders_path, data)
+    _FOLDERS_REV += 1
+
+
+def workspace_etag(owner_id: str) -> str:
+    idx_stamp = jsoncache._stamp(settings.index_path) or (0, 0)  # noqa: SLF001
+    fld_stamp = jsoncache._stamp(settings.folders_path) or (0, 0)  # noqa: SLF001
+    return f'W/"{owner_id[:8]}-{_INDEX_REV}-{_FOLDERS_REV}-{idx_stamp[0]}.{idx_stamp[1]}-{fld_stamp[0]}.{fld_stamp[1]}"'
 
 
 def _detail_path(file_id: str) -> Path:
@@ -143,11 +165,11 @@ def upsert_file(record: dict[str, Any]) -> dict[str, Any]:
     if not record.get(OWNER_FIELD):
         raise ValueError("file record is missing an owner")
     slim = _split_detail(record)
-    with _LOCK:
+    with _INDEX_LOCK:
         index = load_index()
         index[record["id"]] = slim
         save_index(index)
-        _register_folder(record[OWNER_FIELD], record.get("folder") or "")
+    _register_folder(record[OWNER_FIELD], record.get("folder") or "")
     return record
 
 
@@ -156,18 +178,33 @@ def upsert_files(records: list[dict[str, Any]]) -> None:
     if any(not record.get(OWNER_FIELD) for record in records):
         raise ValueError("file record is missing an owner")
     slim = [_split_detail(record) for record in records]
-    with _LOCK:
+    with _INDEX_LOCK:
         index = load_index()
         for record in slim:
             index[record["id"]] = record
         save_index(index)
-        for record in slim:
-            _register_folder(record[OWNER_FIELD], record.get("folder") or "")
+    by_owner: dict[str, set[str]] = {}
+    for record in slim:
+        folder = record.get("folder") or ""
+        if folder:
+            by_owner.setdefault(record[OWNER_FIELD], set()).add(folder)
+    if by_owner:
+        with _FOLDERS_LOCK:
+            data = _load_folders()
+            changed = False
+            for owner_id, folders in by_owner.items():
+                current = set(data.get(owner_id) or [])
+                if not folders.issubset(current):
+                    current.update(folders)
+                    data[owner_id] = sorted(current)
+                    changed = True
+            if changed:
+                _write_folders(data)
 
 
 def migrate_index() -> None:
     """Older versions kept the full metadata in index.json; split it out once."""
-    with _LOCK:
+    with _INDEX_LOCK:
         index = load_index()
         changed = False
         for file_id, record in list(index.items()):
@@ -199,20 +236,35 @@ def get_owned_file(file_id: str, owner_id: str) -> dict[str, Any] | None:
     return record if _owned(record, owner_id) else None
 
 
-def delete_file_record(file_id: str, owner_id: str) -> None:
-    with _LOCK:
+def delete_file_records_batch(file_ids: list[str], owner_id: str) -> list[str]:
+    if not file_ids:
+        return []
+    wanted = set(file_ids)
+    removed: list[str] = []
+    with _INDEX_LOCK:
         index = load_index()
-        if _owned(index.get(file_id), owner_id):
-            index.pop(file_id, None)
+        for fid in wanted:
+            if _owned(index.get(fid), owner_id):
+                index.pop(fid, None)
+                removed.append(fid)
+        if removed:
             save_index(index)
-        projects = load_projects()
-        p_changed = False
-        for proj in projects.values():
-            if _owned(proj, owner_id) and file_id in (proj.get("file_ids") or []):
-                proj["file_ids"] = [fid for fid in (proj.get("file_ids") or []) if fid != file_id]
-                p_changed = True
-        if p_changed:
-            save_projects(projects)
+    if removed:
+        removed_set = set(removed)
+        with _PROJECTS_LOCK:
+            projects = load_projects()
+            p_changed = False
+            for proj in projects.values():
+                if _owned(proj, owner_id) and any(fid in removed_set for fid in (proj.get("file_ids") or [])):
+                    proj["file_ids"] = [fid for fid in (proj.get("file_ids") or []) if fid not in removed_set]
+                    p_changed = True
+            if p_changed:
+                save_projects(projects)
+    return removed
+
+
+def delete_file_record(file_id: str, owner_id: str) -> None:
+    delete_file_records_batch([file_id], owner_id)
 
 
 def list_files(owner_id: str) -> list[dict[str, Any]]:
@@ -238,27 +290,32 @@ def files_in_folder(owner_id: str, folder: str) -> list[dict[str, Any]]:
 
 
 def update_file(file_id: str, owner_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
-    with _LOCK:
+    with _INDEX_LOCK:
         index = load_index()
         record = index.get(file_id)
         if not _owned(record, owner_id):
             return None
         record.update(changes)
         save_index(index)
-        _register_folder(owner_id, record.get("folder") or "")
-        return dict(record)
+        folder = record.get("folder") or ""
+        snapshot = dict(record)
+    _register_folder(owner_id, folder)
+    return snapshot
 
 
 def patch_files(changes: dict[str, dict[str, Any]]) -> None:
     """Apply per-file changes (file id -> fields) with one index write. Unknown ids are skipped."""
     if not changes:
         return
-    with _LOCK:
+    with _INDEX_LOCK:
         index = load_index()
+        changed = False
         for file_id, fields in changes.items():
             if file_id in index:
                 index[file_id].update(fields)
-        save_index(index)
+                changed = True
+        if changed:
+            save_index(index)
 
 
 def file_dir(file_id: str) -> Path:
@@ -282,6 +339,13 @@ def remove_file_data(file_id: str) -> None:
     shutil.rmtree(settings.cache_dir / file_id, ignore_errors=True)
 
 
+def delete_files_batch(file_ids: list[str], owner_id: str) -> list[str]:
+    removed = delete_file_records_batch(file_ids, owner_id)
+    for file_id in removed:
+        remove_file_data(file_id)
+    return removed
+
+
 def delete_file(file_id: str, owner_id: str) -> None:
     remove_file_data(file_id)
     delete_file_record(file_id, owner_id)
@@ -299,24 +363,33 @@ def _register_folder(owner_id: str, folder: str) -> None:
     """Folders persist after their files are moved or deleted, like on a file system."""
     if not folder:
         return
-    with _LOCK:
+    with _FOLDERS_LOCK:
         data = _load_folders()
         current = set(data.get(owner_id) or [])
         if folder not in current:
             current.add(folder)
             data[owner_id] = sorted(current)
-            _write_json(settings.folders_path, data)
+            _write_folders(data)
 
 
-def list_folders(owner_id: str) -> list[str]:
-    with _LOCK:
+def _derive_folders(owner_id: str, files: list[dict[str, Any]]) -> list[str]:
+    with _FOLDERS_LOCK:
         explicit = set(_load_folders().get(owner_id) or [])
-    for record in list_files(owner_id):
+    for record in files:
         explicit.update(_ancestors(record.get("folder") or ""))
     out: set[str] = set()
     for folder in explicit:
         out.update(_ancestors(folder))
     return sorted(out, key=lambda f: f.lower())
+
+
+def list_folders(owner_id: str) -> list[str]:
+    return _derive_folders(owner_id, list_files(owner_id))
+
+
+def workspace_snapshot(owner_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+    files = list_files(owner_id)
+    return files, _derive_folders(owner_id, files)
 
 
 def create_folder(owner_id: str, folder: str) -> str:
@@ -342,16 +415,19 @@ def rename_folder(owner_id: str, old: str, new: str) -> str:
     def moved(path: str) -> str:
         return new + path[len(old):]
 
-    with _LOCK:
-        data = _load_folders()
-        data[owner_id] = sorted({moved(f) if _in_folder(f, old) else f for f in data.get(owner_id) or []} | {new})
-        _write_json(settings.folders_path, data)
+    with _INDEX_LOCK, _FOLDERS_LOCK:
         index = load_index()
+        changed = False
         for record in index.values():
             folder = record.get("folder") or ""
             if _owned(record, owner_id) and _in_folder(folder, old):
                 record["folder"] = moved(folder)
-        save_index(index)
+                changed = True
+        if changed:
+            save_index(index)
+        data = _load_folders()
+        data[owner_id] = sorted({moved(f) if _in_folder(f, old) else f for f in data.get(owner_id) or []} | {new})
+        _write_folders(data)
     return new
 
 
@@ -359,13 +435,15 @@ def delete_folder(owner_id: str, folder: str) -> list[str]:
     folder = normalize_folder(folder)
     if not folder:
         raise PathError("The workspace root cannot be deleted.")
-    removed = [r["id"] for r in files_in_folder(owner_id, folder)]
-    for file_id in removed:
-        delete_file(file_id, owner_id)
-    with _LOCK:
+    targets = [r["id"] for r in files_in_folder(owner_id, folder)]
+    removed = delete_files_batch(targets, owner_id)
+    with _FOLDERS_LOCK:
         data = _load_folders()
-        data[owner_id] = [f for f in data.get(owner_id) or [] if not _in_folder(f, folder)]
-        _write_json(settings.folders_path, data)
+        old_list = data.get(owner_id) or []
+        new_list = [f for f in old_list if not _in_folder(f, folder)]
+        if len(new_list) != len(old_list):
+            data[owner_id] = new_list
+            _write_folders(data)
     return removed
 
 
@@ -384,7 +462,7 @@ def save_jobs(jobs: dict[str, dict[str, Any]]) -> None:
 def upsert_job(record: dict[str, Any]) -> dict[str, Any]:
     if not record.get(OWNER_FIELD):
         raise ValueError("job record is missing an owner")
-    with _LOCK:
+    with _JOBS_LOCK:
         if record["id"] in _DELETED_JOBS:
             raise JobCancelled(record["id"])
         jobs = load_jobs()
@@ -401,7 +479,7 @@ def job_cancelled(job_id: str) -> bool:
 def delete_jobs(owner_id: str, job_ids: list[str] | None = None, *, finished_only: bool = False) -> list[str]:
     """Delete these jobs (all of the owner's when None) and their downloads. Running ones are
     cancelled: they stop at their next progress update. Returns the deleted ids."""
-    with _LOCK:
+    with _JOBS_LOCK:
         jobs = load_jobs()
         wanted = set(job_ids) if job_ids is not None else None
         doomed = [
@@ -424,7 +502,7 @@ def delete_jobs(owner_id: str, job_ids: list[str] | None = None, *, finished_onl
 
 def fail_interrupted_jobs() -> int:
     """At startup: jobs left queued/running by a previous process will never finish."""
-    with _LOCK:
+    with _JOBS_LOCK:
         jobs = load_jobs()
         stale = [rec for rec in jobs.values() if rec.get("status") in ("queued", "running")]
         for rec in stale:
@@ -435,12 +513,12 @@ def fail_interrupted_jobs() -> int:
 
 
 def get_owned_job(job_id: str, owner_id: str) -> dict[str, Any] | None:
-    record = _get_copy(load_jobs, job_id)
+    record = _get_copy(load_jobs, job_id, _JOBS_LOCK)
     return record if _owned(record, owner_id) else None
 
 
 def list_jobs(owner_id: str) -> list[dict[str, Any]]:
-    items = [record for _, record in _snapshot(load_jobs) if _owned(record, owner_id)]
+    items = [record for _, record in _snapshot(load_jobs, _JOBS_LOCK) if _owned(record, owner_id)]
     items.sort(key=lambda record: record.get("created_at") or 0, reverse=True)
     return items
 
@@ -466,13 +544,13 @@ def save_projects(projects: dict[str, dict[str, Any]]) -> None:
 
 
 def list_projects(owner_id: str) -> list[dict[str, Any]]:
-    items = [record for _, record in _snapshot(load_projects) if _owned(record, owner_id)]
+    items = [record for _, record in _snapshot(load_projects, _PROJECTS_LOCK) if _owned(record, owner_id)]
     items.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or 0, reverse=True)
     return items
 
 
 def get_owned_project(project_id: str, owner_id: str) -> dict[str, Any] | None:
-    record = _get_copy(load_projects, project_id)
+    record = _get_copy(load_projects, project_id, _PROJECTS_LOCK)
     return record if _owned(record, owner_id) else None
 
 
@@ -502,7 +580,7 @@ def create_project(
         "updated_at": now,
         OWNER_FIELD: owner_id,
     }
-    with _LOCK:
+    with _PROJECTS_LOCK:
         projects = load_projects()
         projects[rec["id"]] = rec
         save_projects(projects)
@@ -510,7 +588,14 @@ def create_project(
 
 
 def update_project(project_id: str, owner_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
-    with _LOCK:
+    owned_checked: list[str] | None = None
+    if "file_ids" in changes and changes["file_ids"] is not None:
+        owned_checked = [
+            fid
+            for fid in dict.fromkeys(changes["file_ids"])
+            if get_owned_file(fid, owner_id) is not None
+        ]
+    with _PROJECTS_LOCK:
         projects = load_projects()
         rec = projects.get(project_id)
         if not _owned(rec, owner_id):
@@ -521,12 +606,8 @@ def update_project(project_id: str, owner_id: str, changes: dict[str, Any]) -> d
                 rec["name"] = clean_name[:160]
         if "description" in changes and changes["description"] is not None:
             rec["description"] = str(changes["description"]).strip()[:500]
-        if "file_ids" in changes and changes["file_ids"] is not None:
-            rec["file_ids"] = [
-                fid
-                for fid in dict.fromkeys(changes["file_ids"])
-                if get_owned_file(fid, owner_id) is not None
-            ]
+        if owned_checked is not None:
+            rec["file_ids"] = owned_checked
         if "settings" in changes and isinstance(changes["settings"], dict):
             rec["settings"] = {**(rec.get("settings") or {}), **changes["settings"]}
         rec["updated_at"] = time.time()
@@ -535,7 +616,7 @@ def update_project(project_id: str, owner_id: str, changes: dict[str, Any]) -> d
 
 
 def delete_project(project_id: str, owner_id: str) -> bool:
-    with _LOCK:
+    with _PROJECTS_LOCK:
         projects = load_projects()
         if not _owned(projects.get(project_id), owner_id):
             return False
@@ -615,7 +696,7 @@ def move_items(
     # Moving a folder moves everything inside it: drop selections nested in another one.
     picked = [f for f in picked if not any(f != g and _in_folder(f, g) for g in picked)]
     replaced_ids: list[str] = []
-    with _LOCK:
+    with _INDEX_LOCK, _FOLDERS_LOCK:
         existing = set(list_folders(owner_id))
         for folder in picked:
             if folder not in existing:
@@ -688,9 +769,9 @@ def move_items(
         current.update(folder_map.values())
         current.update(_ancestors(target))
         data[owner_id] = sorted(current)
-        _write_json(settings.folders_path, data)
-    for clash in replaced_ids:
-        delete_file(clash, owner_id)  # data, and references from projects
+        _write_folders(data)
+    if replaced_ids:
+        delete_files_batch(replaced_ids, owner_id)  # data, and references from projects
     return {
         "moved": moved,
         "skipped": skipped,
@@ -708,7 +789,7 @@ def undo_move(owner_id: str, undo: dict[str, Any]) -> dict[str, int]:
     """Put files back where move_items found them (skipping any whose old name is now taken)."""
     files = [f for f in undo.get("files") or [] if isinstance(f, dict)]
     restored = skipped = 0
-    with _LOCK:
+    with _INDEX_LOCK, _FOLDERS_LOCK:
         index = load_index()
         taken: dict[str, dict[str, str]] = {}
         moving = {f.get("id") for f in files}
@@ -741,7 +822,7 @@ def undo_move(owner_id: str, undo: dict[str, Any]) -> dict[str, int]:
             if not any(_in_folder(u, added) for u in in_use):
                 current = {f for f in current if not _in_folder(f, added)}
         data[owner_id] = sorted(current)
-        _write_json(settings.folders_path, data)
+        _write_folders(data)
     return {"restored": restored, "skipped": skipped}
 
 
@@ -751,7 +832,7 @@ def prune_empty_folders(owner_id: str, candidates: list[str]) -> list[str]:
     picked = {normalize_folder(f) for f in candidates if f}
     if not picked:
         return []
-    with _LOCK:
+    with _INDEX_LOCK, _FOLDERS_LOCK:
         in_use = {rec.get("folder") or "" for rec in load_index().values() if _owned(rec, owner_id)}
         empty = {f for f in picked if not any(_in_folder(u, f) for u in in_use)}
         if not empty:
@@ -761,7 +842,7 @@ def prune_empty_folders(owner_id: str, candidates: list[str]) -> list[str]:
         removed = sorted(f for f in current if any(_in_folder(f, e) for e in empty))
         if removed:
             data[owner_id] = sorted(current.difference(removed))
-            _write_json(settings.folders_path, data)
+            _write_folders(data)
     return removed
 
 
@@ -840,7 +921,7 @@ def transfer(
             if not same:
                 # The retention clock of the new owner starts now.
                 changes.update({OWNER_FIELD: target_owner, "created_at": now})
-            with _LOCK:
+            with _INDEX_LOCK:
                 index = load_index()
                 index[record["id"]].update(changes)
                 save_index(index)
@@ -850,14 +931,14 @@ def transfer(
             new_id = uuid.uuid4().hex
             _clone_file_data(record["id"], new_id)
             clone = {**record, "id": new_id, OWNER_FIELD: target_owner, "folder": folder, "created_at": now}
-            with _LOCK:
+            with _INDEX_LOCK:
                 index = load_index()
                 index[new_id] = clone
                 save_index(index)
             result["copied"] += 1
             result["files"].append(new_id)
 
-    with _LOCK:
+    with _FOLDERS_LOCK:
         data = _load_folders()
         if mode == "move":
             # Moved folders disappear from the source, like a file-system move.
@@ -868,7 +949,7 @@ def transfer(
         for folder in new_folders:
             current.update(_ancestors(folder))
         data[target_owner] = sorted(current)
-        _write_json(settings.folders_path, data)
+        _write_folders(data)
     return result
 
 
@@ -881,23 +962,30 @@ def workspace_usage(owner_id: str) -> dict[str, int]:
 
 
 def delete_workspace(owner_id: str) -> None:
-    for record in list_files(owner_id):
-        delete_file(record["id"], owner_id)
-    with _LOCK:
+    delete_files_batch([r["id"] for r in list_files(owner_id)], owner_id)
+    with _FOLDERS_LOCK:
+        folders = _load_folders()
+        if folders.pop(owner_id, None) is not None:
+            _write_folders(folders)
+    with _PROJECTS_LOCK:
+        projects = load_projects()
+        p_changed = False
+        for pid, proj in list(projects.items()):
+            if _owned(proj, owner_id):
+                projects.pop(pid, None)
+                p_changed = True
+        if p_changed:
+            save_projects(projects)
+    with _JOBS_LOCK:
         jobs = load_jobs()
+        j_changed = False
         for job_id, job in list(jobs.items()):
             if _owned(job, owner_id):
                 _remove_job_output(job)
                 jobs.pop(job_id, None)
-        save_jobs(jobs)
-        folders = _load_folders()
-        if folders.pop(owner_id, None) is not None:
-            _write_json(settings.folders_path, folders)
-        projects = load_projects()
-        for pid, proj in list(projects.items()):
-            if _owned(proj, owner_id):
-                projects.pop(pid, None)
-        save_projects(projects)
+                j_changed = True
+        if j_changed:
+            save_jobs(jobs)
     from nd2utils import analyses  # local import: analyses imports store
 
     analyses.delete_owner(owner_id)
@@ -920,7 +1008,7 @@ def purge_expired(now: float | None = None) -> list[str]:
         return rec is not None and rec.get("kind") == "temporary" and auth.code_status(rec, now) == "expired"
 
     removed: list[str] = []
-    for file_id, rec in list(load_index().items()):
+    for file_id, rec in index_items():
         owner = rec.get(OWNER_FIELD)
         code = codes.get(owner or "")
         old = now - (rec.get("created_at") or 0) > ttl
@@ -933,13 +1021,22 @@ def purge_expired(now: float | None = None) -> list[str]:
         if drop:
             remove_file_data(file_id)
             removed.append(file_id)
-    with _LOCK:
-        if removed:
+    if removed:
+        with _INDEX_LOCK:
             index = load_index()
             for file_id in removed:
                 index.pop(file_id, None)
             save_index(index)
 
+    with _FOLDERS_LOCK:
+        folders = _load_folders()
+        stale = [owner for owner in folders if owner not in codes or temporary_gone(owner)]
+        for owner in stale:
+            folders.pop(owner, None)
+        if stale:
+            _write_folders(folders)
+
+    with _JOBS_LOCK:
         jobs = load_jobs()
         changed = False
         for job_id, job in list(jobs.items()):
@@ -950,13 +1047,6 @@ def purge_expired(now: float | None = None) -> list[str]:
                 changed = True
         if changed:
             save_jobs(jobs)
-
-        folders = _load_folders()
-        stale = [owner for owner in folders if owner not in codes or temporary_gone(owner)]
-        for owner in stale:
-            folders.pop(owner, None)
-        if stale:
-            _write_json(settings.folders_path, folders)
 
     if settings.staging_dir.exists():
         for child in settings.staging_dir.iterdir():
