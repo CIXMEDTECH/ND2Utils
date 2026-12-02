@@ -2286,7 +2286,7 @@ def api_export(body: ExportRequest, owner_id: Owner) -> dict[str, Any]:
 
 class AnalysisCreate(BaseModel):
     name: str = ""
-    type: Literal["comet", "edu"] = "comet"
+    type: Literal["comet", "edu", "coloc"] = "comet"
     file_ids: list[str] = []
     folders: list[str] = []
     params: dict[str, Any] | None = None
@@ -2317,9 +2317,39 @@ class ResultPatch(BaseModel):
     # objects removed from the independent count.
     marks: dict[str, str] | None = None
     edu_deleted: list[int] | None = None
+    # Colocalization: persisted lines, ROIs and Prism figure styling.
+    lines: list[dict[str, Any]] | None = None
+    rois: list[dict[str, Any]] | None = None
+    plot_style: dict[str, Any] | None = None
     # Per-image parameters (re-analyses that image); null removes the override.
     params: dict[str, Any] | None = None
     reset_params: bool = False
+
+
+class ColocFigureBody(BaseModel):
+    chart: Literal["line_profile", "cytofluorogram", "ica", "ccf", "group_summary", "composite"]
+    format: Literal["png", "jpg", "tiff", "svg", "pdf"] = "png"
+    file_id: str | None = None
+    line_id: str | None = None
+    roi_id: str | None = None
+    metric: str = "pearson_r"
+    style: dict[str, Any] | None = None
+
+
+class ColocTableBody(BaseModel):
+    kind: Literal["line_profile", "group_column", "summary", "ccf", "cytofluorogram"]
+    file_id: str | None = None
+    line_id: str | None = None
+    roi_id: str | None = None
+    metric: str = "pearson_r"
+    format: Literal["csv", "tsv"] = "csv"
+
+
+class ColocRandBody(BaseModel):
+    file_id: str
+    roi_id: str | None = None
+    iterations: int | None = None
+    block_size: int | None = None
 
 
 def _need_analysis(analysis_id: str, owner_id: str) -> dict[str, Any]:
@@ -2363,6 +2393,10 @@ def _analysis_view(rec: dict[str, Any], owner_id: str, full: bool) -> dict[str, 
         if full:
             if is_edu:
                 item.update(edu_results.field_summary(rec, fid, pooled or {}))
+            elif out["type"] == "coloc":
+                from nd2utils import coloc_results
+
+                item.update(coloc_results.field_summary(rec, fid))
             else:
                 item.update(analyses.file_summary(analyses.read_result(rec["id"], fid)))
         files.append(item)
@@ -2494,10 +2528,105 @@ def api_patch_result(analysis_id: str, file_id: str, body: ResultPatch, owner_id
         from nd2utils import edu_results
 
         out["edits"] = edu_results.set_edits(analysis_id, file_id, body.marks, body.edu_deleted)
+    if (body.lines is not None or body.rois is not None or body.plot_style is not None) and analyses.rec_type(rec) == "coloc":
+        from nd2utils import coloc_results
+
+        try:
+            out["result"] = coloc_results.set_annotations(rec, owner_id, file_id, body.lines, body.rois, body.plot_style)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
     if body.params is not None or body.reset_params:
         analyses.set_override(analysis_id, owner_id, file_id, None if body.reset_params else body.params)
         out["queued"] = analyses.run(analysis_id, owner_id, [file_id])
     return out
+
+
+def _disposition(fname: str) -> str:
+    from urllib.parse import quote
+
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in fname) or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(fname)}"
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/figure")
+def api_coloc_figure(analysis_id: str, body: ColocFigureBody, owner_id: Owner) -> Response:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        content, mime, fname = coloc_results.render_figure_for_analysis(
+            rec,
+            owner_id,
+            body.chart,
+            body.format,
+            file_id=body.file_id,
+            line_id=body.line_id,
+            roi_id=body.roi_id,
+            metric=body.metric,
+            style_dict=body.style,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Content-Disposition": _disposition(fname), "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/table")
+def api_coloc_table(analysis_id: str, body: ColocTableBody, owner_id: Owner) -> Response:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        content, mime, _, fname = coloc_results.prism_table(
+            rec,
+            owner_id,
+            body.kind,
+            file_id=body.file_id,
+            line_id=body.line_id,
+            roi_id=body.roi_id,
+            metric=body.metric,
+            fmt=body.format,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Content-Disposition": _disposition(fname), "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/randomization")
+def api_coloc_randomization(analysis_id: str, body: ColocRandBody, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis_file(analysis_id, body.file_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        return coloc_results.run_randomization(
+            rec,
+            owner_id,
+            body.file_id,
+            roi_id=body.roi_id,
+            iterations=body.iterations,
+            block_size=body.block_size,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
 
 
 @app.get("/api/analyses/{analysis_id}/image/{file_id}")

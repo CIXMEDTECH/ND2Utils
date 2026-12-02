@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from nd2utils import coloc, coloc_plot
+
+
+def _synth_correlated(h: int = 128, w: int = 128, shift_x: int = 0, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    centers = [(32, 32), (32, 90), (88, 42), (90, 92), (60, 62)]
+    a = rng.normal(10.0, 2.0, size=(h, w)).clip(0, None)
+    b = rng.normal(12.0, 2.0, size=(h, w)).clip(0, None)
+    for cy, cx in centers:
+        spot_a = 180.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 6.0**2))
+        spot_b = 150.0 * np.exp(-((yy - cy) ** 2 + (xx - (cx + shift_x)) ** 2) / (2 * 6.0**2))
+        a += spot_a
+        b += spot_b
+    return a.astype(np.float32), b.astype(np.float32)
+
+
+def test_perfect_positive_coloc_and_costes():
+    a, b = _synth_correlated(shift_x=0)
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams(), um_per_px=0.2)
+    m = res["metrics"]
+    assert m["pearson_r"] > 0.96
+    assert m["r2"] > 0.92
+    assert m["spearman_rho"] > 0.5
+    assert m["overlap_r"] > 0.96
+    assert m["manders_tm1"] > 0.85
+    assert m["manders_tm2"] > 0.85
+    assert m["icq"] > 0.25
+    assert res["thresholds"]["method_used"] == "costes"
+    assert res["thresholds"]["costes_converged"] is True
+    assert res["ccf"]["peak_dx_px"] == 0
+
+    rand = coloc.costes_randomization(a, b, None, iterations=60, um_per_px=0.2)
+    assert rand["p_value"] < 0.05
+    assert rand["r_obs"] > 0.96
+
+
+def test_mutually_exclusive_signals():
+    h, w = 128, 128
+    yy, _ = np.mgrid[0:h, 0:w]
+    # Complementary spatial territories (top half vs bottom half): anti-correlated and negative ICQ
+    a = np.where(yy < h // 2, 200.0, 5.0).astype(np.float32)
+    b = np.where(yy >= h // 2, 200.0, 5.0).astype(np.float32)
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams(threshold_method="otsu"))
+    m = res["metrics"]
+    assert m["pearson_r"] < -0.9
+    assert m["manders_tm1"] == 0.0
+    assert m["manders_tm2"] == 0.0
+    assert m["icq"] < -0.4
+
+
+def test_independent_random_noise_not_significant():
+    rng = np.random.default_rng(7)
+    a = rng.normal(50.0, 10.0, size=(96, 96)).clip(0, None).astype(np.float32)
+    b = rng.normal(50.0, 10.0, size=(96, 96)).clip(0, None).astype(np.float32)
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams())
+    assert abs(res["metrics"]["pearson_r"]) < 0.1
+    assert abs(res["metrics"]["icq"]) < 0.05
+    rand = coloc.costes_randomization(a, b, None, iterations=200)
+    assert rand["p_value"] > 0.05
+
+
+def test_partial_overlap_manders_and_ccf_shift():
+    h, w = 128, 128
+    # Channel A has two equal blocks; Channel B overlaps only the first block -> tM1 ~ 0.5, tM2 ~ 1.0
+    a = np.zeros((h, w), dtype=np.float32)
+    b = np.zeros((h, w), dtype=np.float32)
+    a[20:50, 20:50] = 100.0
+    a[70:100, 70:100] = 100.0
+    b[20:50, 20:50] = 100.0
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams(threshold_method="otsu"))
+    assert res["metrics"]["manders_tm1"] == pytest.approx(0.5, abs=0.02)
+    assert res["metrics"]["manders_tm2"] == pytest.approx(1.0, abs=0.02)
+
+    # Known horizontal shift of +6 px between spots -> CCF peaks at dx = -6
+    sa, sb = _synth_correlated(shift_x=6)
+    ccf = coloc.van_steensel_ccf(sa, sb, None, max_shift=15, um_per_px=0.5)
+    assert abs(ccf["peak_dx_px"]) == 6
+    assert ccf["peak_r"] > 0.9
+
+
+def test_line_profile_and_roi_masking():
+    h, w = 64, 64
+    ch0 = np.zeros((h, w), dtype=np.float32)
+    ch1 = np.zeros((h, w), dtype=np.float32)
+    ch0[30:35, 10:50] = 200.0
+    ch1[30:35, 20:50] = 100.0
+
+    lp = coloc.sample_line_profile(
+        [ch0, ch1],
+        [{"name": "DAPI", "color": [0, 0, 255]}, {"name": "p-IRF3", "color": [255, 0, 0]}],
+        [0, 1],
+        [[10, 32], [50, 32]],
+        um_per_px=0.5,
+        line_width=3,
+        scale="raw",
+        channel_a=0,
+        channel_b=1,
+    )
+    assert lp["length_um"] == pytest.approx(20.0, abs=0.1)
+    assert len(lp["channels"]) == 2
+    assert max(lp["channels"][0]["values"]) == pytest.approx(200.0, abs=1.0)
+
+    lp_norm = coloc.sample_line_profile(
+        [ch0, ch1],
+        [{"name": "DAPI"}, {"name": "p-IRF3"}],
+        [0, 1],
+        [[5, 32], [30, 32], [55, 32]],
+        um_per_px=None,
+        line_width=1,
+        scale="normalized",
+    )
+    assert lp_norm["distances_um"] is None
+    assert max(lp_norm["channels"][0]["values"]) == pytest.approx(100.0, abs=0.1)
+
+    roi_mask = coloc.rasterize_roi((h, w), {"type": "rect", "points": [[20, 30], [49, 34]]})
+    assert int(roi_mask.sum()) == 150
+    roi_res = coloc.analyze_region(ch0, ch1, roi_mask, coloc.ColocParams(threshold_method="manual", threshold_a=10, threshold_b=10))
+    assert roi_res["metrics"]["coloc_area_pct"] == pytest.approx(100.0, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "magic"),
+    [
+        ("png", b"\x89PNG"),
+        ("jpg", b"\xff\xd8\xff"),
+        ("tiff", (b"II*\x00", b"MM\x00*")),
+        ("svg", b"<svg"),
+        ("pdf", b"%PDF-"),
+    ],
+)
+def test_plot_renderer_all_formats(fmt, magic):
+    a, b = _synth_correlated(64, 64)
+    img_res = coloc.analyze_image(
+        [a, b],
+        [{"name": "DAPI", "color": [0, 0, 255]}, {"name": "p-IRF3", "color": [255, 0, 0]}],
+        coloc.ColocParams(),
+        um_per_px=0.25,
+        lines=[{"id": "l1", "name": "L1", "points": [[5, 32], [58, 32]], "line_width": 3, "scale": "raw"}],
+    )
+    style = coloc_plot.PlotStyle(title="BX795", dpi=150)
+    ch_a = img_res["channels"][0]
+    ch_b = img_res["channels"][1]
+    lp = img_res["line_profiles"]["l1"]
+    reg = img_res["global"]
+
+    for chart, payload in (
+        ("line_profile", {"line_profile": lp}),
+        ("cytofluorogram", {"region": reg, "ch_a": ch_a, "ch_b": ch_b}),
+        ("ica", {"region": reg, "ch_a": ch_a, "ch_b": ch_b}),
+        ("ccf", {"region": reg}),
+        ("composite", {"overlay_img": np.zeros((64, 64, 3), dtype=np.uint8), "line_profile": lp, "region": reg, "ch_a": ch_a, "ch_b": ch_b}),
+    ):
+        body, _, ext = coloc_plot.render_figure(chart, payload, style, fmt)
+        assert ext == fmt
+        assert len(body) > 200
+        if isinstance(magic, tuple):
+            assert body[:4] in magic
+        elif fmt == "svg":
+            assert magic in body[:512]
+        else:
+            assert body.startswith(magic)
+
+    summary_payload = {
+        "summary": {
+            "groups": [
+                {"group": "Ctrl", "n": 2, "metrics": {"pearson_r": {"n": 2, "mean": 0.85, "sd": 0.05}}, "values": {"pearson_r": [0.81, 0.89]}},
+                {"group": "BX795", "n": 2, "metrics": {"pearson_r": {"n": 2, "mean": 0.15, "sd": 0.04}}, "values": {"pearson_r": [0.12, 0.18]}},
+            ]
+        },
+        "metric": "pearson_r",
+        "metric_label": "Pearson's r",
+    }
+    body, _, _ = coloc_plot.render_figure("group_summary", summary_payload, style, fmt)
+    assert len(body) > 200

@@ -17,6 +17,7 @@ dependencies = [
   "pydantic-settings>=2.6",
   "scipy>=1.14",
   "scikit-image>=0.24",
+  "matplotlib>=3.9",
 ]
 
 [project.optional-dependencies]

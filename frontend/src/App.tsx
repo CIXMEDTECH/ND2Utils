@@ -16,6 +16,8 @@ const AnalysisDetail = lazyPage(() => import("./pages/Analysis").then((module) =
 const AnalysisRedirect = lazyPage(() => import("./pages/Analysis").then((module) => module.AnalysisRedirect));
 const EduTool = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduTool));
 const EduDetail = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduDetail));
+const ColocTool = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocTool));
+const ColocDetail = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocDetail));
 const Settings = lazyPage(() => import("./pages/Settings").then((module) => module.Settings));
 const Login = lazyPage(() => import("./pages/Login").then((module) => module.Login));
 
@@ -63,6 +65,8 @@ export function App() {
         <Route path="/analysis/comet/:analysisId" element={<AnalysisDetail />} />
         <Route path="/analysis/edu" element={<EduTool />} />
         <Route path="/analysis/edu/:analysisId" element={<EduDetail />} />
+        <Route path="/analysis/coloc" element={<ColocTool />} />
+        <Route path="/analysis/coloc/:analysisId" element={<ColocDetail />} />
         <Route path="/analysis/:analysisId" element={<AnalysisRedirect />} />
         <Route path="/jobs" element={<Jobs />} />
         <Route path="/settings" element={<Settings />} />

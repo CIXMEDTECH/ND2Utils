@@ -514,9 +514,9 @@ export async function projectionUrl(
   return URL.createObjectURL(await res.blob());
 }
 
-// --- analyses (comet assay, EdU) --------------------------------------------------------
+// --- analyses (comet assay, EdU, colocalization) ----------------------------------------
 
-export type AnalysisType = "comet" | "edu";
+export type AnalysisType = "comet" | "edu" | "coloc";
 export type TailDirection = "right" | "left" | "up" | "down";
 export type HeadMode = "auto" | "profile" | "brightest";
 export type CometThresholdMethod = "huang" | "otsu" | "li" | "triangle" | "manual";
@@ -617,6 +617,244 @@ export const EDU_DEFAULTS: EduParams = {
 /** EdU parameters that only reclassify nuclei (no new segmentation). */
 export const EDU_CLASSIFY_KEYS = ["count_mode", "edu_method", "edu_threshold", "edu_scope"] as const;
 
+export type ColocThresholdMethod = "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
+export type ColocProfileScale = "raw" | "8bit" | "normalized";
+export type ColocFigureFormat = "png" | "jpg" | "tiff" | "svg" | "pdf";
+export type ColocChartKind = "line_profile" | "cytofluorogram" | "ica" | "ccf" | "group_summary" | "composite";
+export type ColocTableKind = "line_profile" | "group_column" | "summary" | "ccf" | "cytofluorogram";
+
+export interface ColocParams {
+  channel_a: number | null;
+  channel_b: number | null;
+  profile_channels: number[] | null;
+  background_subtract: boolean;
+  background_radius: number;
+  threshold_method: ColocThresholdMethod;
+  threshold_a: number;
+  threshold_b: number;
+  threshold_percentile: number;
+  zero_zero_exclude: boolean;
+  compute_ccf: boolean;
+  ccf_max_shift: number;
+  compute_costes_rand: boolean;
+  costes_rand_iterations: number;
+  costes_block_size: number;
+  cyto_bins: number;
+  line_width: number;
+  profile_scale: ColocProfileScale;
+}
+
+export const COLOC_DEFAULTS: ColocParams = {
+  channel_a: null,
+  channel_b: null,
+  profile_channels: null,
+  background_subtract: false,
+  background_radius: 0,
+  threshold_method: "costes",
+  threshold_a: 0,
+  threshold_b: 0,
+  threshold_percentile: 50,
+  zero_zero_exclude: false,
+  compute_ccf: true,
+  ccf_max_shift: 20,
+  compute_costes_rand: false,
+  costes_rand_iterations: 200,
+  costes_block_size: 0,
+  cyto_bins: 128,
+  line_width: 1,
+  profile_scale: "raw",
+};
+
+export interface ColocMetrics {
+  pearson_r: number | null;
+  pearson_r_above: number | null;
+  r2: number | null;
+  spearman_rho: number | null;
+  overlap_r: number | null;
+  k1: number | null;
+  k2: number | null;
+  manders_m1: number | null;
+  manders_m2: number | null;
+  manders_tm1: number | null;
+  manders_tm2: number | null;
+  icq: number | null;
+  coloc_pixels?: number;
+  coloc_area_pct: number | null;
+  a_above_pct?: number | null;
+  b_above_pct?: number | null;
+  ols_slope: number | null;
+  ols_intercept: number | null;
+  tls_slope: number | null;
+  tls_intercept: number | null;
+}
+
+export interface ColocThresholds {
+  method_requested: string;
+  method_used: string;
+  ta: number | null;
+  tb: number | null;
+  costes_converged: boolean | null;
+  r_below: number | null;
+}
+
+export interface ColocCytofluorogram {
+  bins: number;
+  a_min: number;
+  a_max: number;
+  b_min: number;
+  b_max: number;
+  max_count: number;
+  cells: [number, number, number][];
+}
+
+export interface ColocIca {
+  icq: number | null;
+  a_norm: number[];
+  b_norm: number[];
+  pdm_norm: number[];
+}
+
+export interface ColocCcf {
+  shifts_px: number[];
+  shifts_um: number[] | null;
+  r_values: (number | null)[];
+  peak_dx_px: number;
+  peak_dx_um: number | null;
+  peak_r: number | null;
+}
+
+export interface ColocRandomization {
+  r_obs: number | null;
+  r_rand_mean?: number | null;
+  r_rand_sd?: number | null;
+  p_value: number | null;
+  jacop_pct?: number | null;
+  iterations: number;
+  block_size: number;
+  hist_edges?: number[];
+  hist_counts?: number[];
+  error?: string;
+}
+
+export interface ColocRegionResult {
+  id?: string;
+  name?: string;
+  pixel_count: number;
+  error?: string;
+  metrics: ColocMetrics;
+  thresholds?: ColocThresholds;
+  cytofluorogram?: ColocCytofluorogram;
+  ica?: ColocIca;
+  ccf?: ColocCcf | null;
+  randomization?: ColocRandomization | null;
+}
+
+export interface ColocLine {
+  id: string;
+  name: string;
+  points: number[][];
+  line_width: number;
+  scale: ColocProfileScale;
+  channels: number[] | null;
+}
+
+export interface ColocRoi {
+  id: string;
+  name: string;
+  type: "rect" | "ellipse" | "polygon";
+  points: number[][];
+}
+
+export interface ColocLineProfile {
+  id: string;
+  name: string;
+  n: number;
+  length_px: number;
+  length_um: number | null;
+  line_width: number;
+  scale: ColocProfileScale;
+  distances_px: number[];
+  distances_um: number[] | null;
+  channels: { index: number; name: string; color: number[]; values: number[]; min: number; max: number; mean: number }[];
+  metrics: Record<string, number | null>;
+}
+
+export interface ColocPlotStyle {
+  title: string;
+  x_label: string;
+  y_label: string;
+  x_min: number | null;
+  x_max: number | null;
+  x_step: number | null;
+  y_min: number | null;
+  y_max: number | null;
+  y_step: number | null;
+  line_width: number;
+  spine_width: number;
+  tick_length: number;
+  font_size: number;
+  width_in: number;
+  height_in: number;
+  dpi: number;
+  legend_pos: "outside right" | "upper right" | "upper left" | "none";
+  show_stats: boolean;
+  transparent: boolean;
+  channel_labels: Record<string, string>;
+  channel_colors: Record<string, string>;
+}
+
+export const COLOC_PLOT_STYLE_DEFAULTS: ColocPlotStyle = {
+  title: "",
+  x_label: "",
+  y_label: "",
+  x_min: null,
+  x_max: null,
+  x_step: null,
+  y_min: null,
+  y_max: null,
+  y_step: null,
+  line_width: 1.8,
+  spine_width: 2.0,
+  tick_length: 6.0,
+  font_size: 12.0,
+  width_in: 6.2,
+  height_in: 4.2,
+  dpi: 300,
+  legend_pos: "outside right",
+  show_stats: false,
+  transparent: false,
+  channel_labels: {},
+  channel_colors: {},
+};
+
+export interface ColocResult {
+  file_id: string;
+  name: string;
+  width: number;
+  height: number;
+  um_per_px: number | null;
+  channels: ChannelBrief[];
+  channel_a: number;
+  channel_b: number;
+  profile_channels: number[];
+  global: ColocRegionResult;
+  roi_results: Record<string, ColocRegionResult>;
+  line_profiles: Record<string, ColocLineProfile>;
+  lines: ColocLine[];
+  rois: ColocRoi[];
+  plot_style: Partial<ColocPlotStyle>;
+  error: string | null;
+  analyzed_at: number | null;
+  params?: ColocParams;
+  preview?: boolean;
+}
+
+export interface ColocSummary {
+  type: "coloc";
+  total: number;
+  groups: { group: string; n: number; metrics: Record<string, Stat>; values: Record<string, number[]> }[];
+}
+
 export interface ChannelBrief {
   index: number;
   name: string;
@@ -650,13 +888,17 @@ export interface AnalysisFile {
   // EdU
   partner?: { file_id: string; name: string; channels: ChannelBrief[] } | null;
   threshold?: number | null;
+  // Coloc
+  coloc?: { pearson_r: number | null; manders_tm1: number | null; manders_tm2: number | null; icq: number | null; overlap_r: number | null };
+  line_count?: number;
+  roi_count?: number;
 }
 
 export interface AnalysisInfo {
   id: string;
   type: AnalysisType;
   name: string;
-  params: CometParams | EduParams;
+  params: CometParams | EduParams | ColocParams;
   status: "idle" | "queued" | "running" | "done";
   progress: number;
   created_at: number;
@@ -802,7 +1044,7 @@ export async function createAnalysis(body: {
   type?: AnalysisType;
   file_ids?: string[];
   folders?: string[];
-  params?: Partial<CometParams> | Partial<EduParams>;
+  params?: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>;
   run?: boolean;
 }): Promise<AnalysisInfo> {
   return json(await send("/api/analyses", "POST", body));
@@ -818,7 +1060,7 @@ export async function getAnalysis(id: string): Promise<AnalysisInfo> {
 
 export async function updateAnalysis(
   id: string,
-  body: Partial<{ name: string; params: Partial<CometParams> | Partial<EduParams>; groups: Record<string, string>; file_ids: string[] }>,
+  body: Partial<{ name: string; params: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>; groups: Record<string, string>; file_ids: string[] }>,
 ): Promise<AnalysisInfo> {
   return json(await send(`/api/analyses/${id}`, "PATCH", body));
 }
@@ -860,8 +1102,11 @@ export async function patchAnalysisResult(
     reset_params?: boolean;
     marks?: Record<string, "positive" | "negative" | "excluded">;
     edu_deleted?: number[];
+    lines?: ColocLine[];
+    rois?: ColocRoi[];
+    plot_style?: Partial<ColocPlotStyle>;
   },
-): Promise<unknown> {
+): Promise<{ result?: ColocResult; queued?: number }> {
   return json(await send(`/api/analyses/${id}/results/${fileId}`, "PATCH", body));
 }
 
@@ -873,6 +1118,89 @@ export async function analysisSummary(id: string, includeOutliers: boolean): Pro
 
 export async function eduSummary(id: string): Promise<EduSummary> {
   return json(await fetch(`/api/analyses/${id}/summary`));
+}
+
+export async function colocSummary(id: string): Promise<ColocSummary> {
+  return json(await fetch(`/api/analyses/${id}/summary`));
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (star) {
+    try {
+      return decodeURIComponent(star[1]);
+    } catch {
+      // ignore decode error
+    }
+  }
+  const plain = /filename="([^"]+)"/i.exec(header);
+  return plain ? plain[1] : fallback;
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function exportColocFigure(
+  id: string,
+  body: {
+    chart: ColocChartKind;
+    format: ColocFigureFormat;
+    file_id?: string | null;
+    line_id?: string | null;
+    roi_id?: string | null;
+    metric?: string;
+    style?: Partial<ColocPlotStyle>;
+  },
+): Promise<string> {
+  const res = await fetch(`/api/analyses/${id}/coloc/figure`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await parseError(res);
+  const fname = filenameFromDisposition(res.headers.get("content-disposition"), `coloc_${body.chart}.${body.format}`);
+  triggerBlobDownload(await res.blob(), fname);
+  return fname;
+}
+
+export async function fetchColocTable(
+  id: string,
+  body: {
+    kind: ColocTableKind;
+    file_id?: string | null;
+    line_id?: string | null;
+    roi_id?: string | null;
+    metric?: string;
+    format?: "csv" | "tsv";
+  },
+): Promise<{ text: string; blob: Blob; filename: string }> {
+  const res = await fetch(`/api/analyses/${id}/coloc/table`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await parseError(res);
+  const ext = body.format ?? "csv";
+  const fname = filenameFromDisposition(res.headers.get("content-disposition"), `coloc_${body.kind}.${ext}`);
+  const blob = await res.blob();
+  const text = await blob.text();
+  return { text, blob, filename: fname };
+}
+
+export async function runCostesRandomization(
+  id: string,
+  body: { file_id: string; roi_id?: string | null; iterations?: number; block_size?: number },
+): Promise<ColocRandomization> {
+  return json(await send(`/api/analyses/${id}/coloc/randomization`, "POST", body));
 }
 
 export async function exportAnalysis(id: string): Promise<{ id: string }> {

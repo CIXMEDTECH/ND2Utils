@@ -35,7 +35,7 @@ from typing import Any
 
 import numpy as np
 
-from nd2utils import comet, edu, jsoncache, ometiff, prepare, store
+from nd2utils import coloc, comet, edu, jsoncache, ometiff, prepare, store
 from nd2utils.config import settings
 from nd2utils.nd2io import extract_channels, open_nd2
 
@@ -44,8 +44,8 @@ log = logging.getLogger("nd2utils.analyses")
 KEY_METRICS = ("TailDNAPercent", "TailMoment", "OliveMoment", "TailLength", "CometLength", "HeadDNAPercent")
 MAX_PIXELS = 80_000_000
 
-TYPES = ("comet", "edu")
-DEFAULT_NAMES = {"comet": "Comet assay", "edu": "EdU assay"}
+TYPES = ("comet", "edu", "coloc")
+DEFAULT_NAMES = {"comet": "Comet assay", "edu": "EdU assay", "coloc": "Colocalization"}
 
 _ANALYSES_LOCK = RLock()
 _EXECUTOR: ThreadPoolExecutor | None = None
@@ -126,15 +126,20 @@ class NoFields(ValueError):
 
 
 def rec_type(rec: dict[str, Any]) -> str:
-    return "edu" if rec.get("type") == "edu" else "comet"
+    kind = rec.get("type")
+    return kind if kind in TYPES else "comet"
 
 
 def params_class(kind: str):
-    return edu.EduParams if kind == "edu" else comet.CometParams
+    if kind == "edu":
+        return edu.EduParams
+    if kind == "coloc":
+        return coloc.ColocParams
+    return comet.CometParams
 
 
 # Per-image overrides: everything but what must hold for the whole analysis.
-_NO_OVERRIDE = {"comet": set(), "edu": {"count_mode", "edu_scope", "edu_kind", "edu_method", "edu_threshold"}}
+_NO_OVERRIDE = {"comet": set(), "edu": {"count_mode", "edu_scope", "edu_kind", "edu_method", "edu_threshold"}, "coloc": set()}
 
 
 def override_keys(kind: str) -> set[str]:
@@ -172,6 +177,7 @@ def _drop_results(analysis_id: str, file_id: str) -> None:
         jsoncache.forget(path)
     for path in _dir(analysis_id).glob(f"{file_id}.c*.png"):
         path.unlink(missing_ok=True)
+        jsoncache.forget(path)
 
 
 def list_analyses(owner_id: str) -> list[dict[str, Any]]:
@@ -493,10 +499,16 @@ def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
     file_rec = store.get_owned_file(file_id, owner_id)
     if rec is None or file_rec is None:
         return
-    if rec_type(rec) == "edu":
+    kind = rec_type(rec)
+    if kind == "edu":
         from nd2utils import edu_results
 
         edu_results.run_one(rec, owner_id, file_id, file_rec)
+        return
+    if kind == "coloc":
+        from nd2utils import coloc_results
+
+        coloc_results.run_one(rec, file_id, file_rec)
         return
     params = file_params(rec, file_id)
     um = um_per_px(file_rec)
@@ -505,7 +517,7 @@ def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
 
 
 def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
-    from nd2utils import edu_results
+    from nd2utils import coloc_results, edu_results
 
     total = max(len(file_ids), 1)
     _patch(analysis_id, {"status": "running", "progress": 0.0})
@@ -536,7 +548,7 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                 done_count += 1
                 record_progress()
         else:
-            is_edu = rec_type(rec) == "edu"
+            kind = rec_type(rec)
             data_dir_str = str(settings.data_dir)
             pool = _process_pool()
             future_map: dict[Any, tuple[str, Any]] = {}
@@ -547,9 +559,13 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                         _RUNNING.get(analysis_id, set()).discard(file_id)
                     done_count += 1
                     continue
-                if is_edu:
+                if kind == "edu":
                     job = edu_results.prepare_job(rec, owner_id, file_id, file_rec)
                     fut = pool.submit(edu_results.compute_job, data_dir_str, job)
+                    future_map[fut] = (file_id, job)
+                elif kind == "coloc":
+                    job = coloc_results.prepare_job(rec, file_id, file_rec)
+                    fut = pool.submit(coloc_results.compute_job, data_dir_str, job)
                     future_map[fut] = (file_id, job)
                 else:
                     params = file_params(rec, file_id)
@@ -564,8 +580,10 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                             pending.cancel()
                         break
                     res = fut.result()
-                    if is_edu:
+                    if kind == "edu":
                         edu_results.finish_job(analysis_id, ctx, res)
+                    elif kind == "coloc":
+                        coloc_results.finish_job(analysis_id, ctx, res)
                     else:
                         file_rec, params, um = ctx
                         _finish_comet(analysis_id, file_id, file_rec, params, um, res)
@@ -616,12 +634,16 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
                 from nd2utils import edu_results
 
                 res = edu_results.compute(rec, owner_id, file_id, file_rec, parsed, cache=True)
+            elif kind == "coloc":
+                from nd2utils import coloc_results
+
+                res = coloc_results.compute_preview(rec, file_id, file_rec, parsed, cache=True)
             else:
                 res = comet.analyze(load_planes(file_id, file_rec, cache=True), parsed, um_per_px(file_rec) or None)
             res["error"] = None
         except Exception as exc:
             log.info("Preview of %s failed: %s", file_id, exc)
-            res = {"comets": [], "nuclei": [], "edu_objects": [], "error": str(exc)}
+            res = {"comets": [], "nuclei": [], "edu_objects": [], "global": {}, "error": str(exc)}
     res.update({"file_id": file_id, "name": file_rec.get("name"), "params": parsed.to_dict(), "preview": True, "deleted": [], "analyzed_at": None})
     return res
 
@@ -660,10 +682,15 @@ def collect(rec: dict[str, Any], include_outliers: bool) -> list[dict[str, Any]]
 
 
 def summary(rec: dict[str, Any], include_outliers: bool = False) -> dict[str, Any]:
-    if rec_type(rec) == "edu":
+    kind = rec_type(rec)
+    if kind == "edu":
         from nd2utils import edu_results
 
         return edu_results.summary(rec)
+    if kind == "coloc":
+        from nd2utils import coloc_results
+
+        return coloc_results.summary(rec)
     return comet_summary(rec, include_outliers)
 
 
@@ -695,10 +722,16 @@ def analysis_image(analysis_id: str, owner_id: str, file_id: str, role: str | No
     """The analysed 8-bit channel as PNG (what the overlay coordinates refer to). EdU analyses
     have two: role "nucleus" and "edu". A comet `channel` picks that channel (previews)."""
     rec = get_owned(analysis_id, owner_id)
-    if rec is not None and rec_type(rec) == "edu":
-        from nd2utils import edu_results
+    if rec is not None:
+        kind = rec_type(rec)
+        if kind == "edu":
+            from nd2utils import edu_results
 
-        return edu_results.channel_png(rec, owner_id, file_id, "edu" if role == "edu" else "nucleus")
+            return edu_results.channel_png(rec, owner_id, file_id, "edu" if role == "edu" else "nucleus")
+        if kind == "coloc":
+            from nd2utils import coloc_results
+
+            return coloc_results.channel_png(rec, owner_id, file_id, 0 if channel is None else channel)
     path = image_cache(analysis_id, file_id) if channel is None else _dir(analysis_id) / f"{file_id}.c{int(channel)}.png"
     try:
         return path.read_bytes()
@@ -765,10 +798,16 @@ def export_archive(analysis_id: str, owner_id: str, dest: Path, progress=None) -
     rec = get_owned(analysis_id, owner_id)
     if rec is None:
         raise FileNotFoundError(analysis_id)
-    if rec_type(rec) == "edu":
+    kind = rec_type(rec)
+    if kind == "edu":
         from nd2utils import edu_results
 
         edu_results.export_archive(rec, owner_id, dest, progress)
+        return
+    if kind == "coloc":
+        from nd2utils import coloc_results
+
+        coloc_results.export_archive(rec, owner_id, dest, progress)
         return
     groups = rec.get("groups") or {}
     calibrated = False

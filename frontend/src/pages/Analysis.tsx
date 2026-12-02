@@ -245,8 +245,8 @@ export function AnalysisDetail() {
   const load = useCallback(async () => {
     try {
       const next = await getAnalysis(analysisId);
-      if (next.type === "edu") {
-        nav(`/analysis/edu/${analysisId}`, { replace: true });
+      if (next.type !== "comet") {
+        nav(`/analysis/${next.type}/${analysisId}`, { replace: true });
         return;
       }
       setInfo(next);

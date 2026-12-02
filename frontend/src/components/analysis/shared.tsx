@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { ArrowLeft, CaretDown, CaretRight, ChartBar, Dna, Folder, Plus, ShootingStar, SpinnerGap, Trash, WarningCircle } from "@phosphor-icons/react";
+import { ArrowLeft, CaretDown, CaretRight, ChartBar, CirclesThreePlus, Dna, Folder, Plus, ShootingStar, SpinnerGap, Trash, WarningCircle } from "@phosphor-icons/react";
 import { Glass } from "../Glass";
 import { Modal } from "../Modal";
 import { Shell } from "../Shell";
@@ -28,6 +28,7 @@ export const fmt = (v: number | null | undefined, digits = 2) => (v === null || 
 export const TOOLS: { type: AnalysisType; title: MsgKey; body: MsgKey; intro: MsgKey; newLabel: MsgKey; Icon: typeof ChartBar }[] = [
   { type: "comet", title: "cometAssay", body: "cometToolBody", intro: "analysisIntro", newLabel: "newAnalysis", Icon: ShootingStar },
   { type: "edu", title: "eduAssay", body: "eduToolBody", intro: "eduIntro", newLabel: "newEduAnalysis", Icon: Dna },
+  { type: "coloc", title: "colocAssay", body: "colocToolBody", intro: "colocIntro", newLabel: "newColocAnalysis", Icon: CirclesThreePlus },
 ];
 
 export const toolOf = (type: AnalysisType | undefined) => TOOLS.find((tl) => tl.type === type) ?? TOOLS[0];

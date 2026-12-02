@@ -171,3 +171,122 @@ def test_edu_analysis_end_to_end(client, tmp_path):
     assert fields[0].startswith("Group,Field,NucleusFile") and "well1_0001" in fields[1]
     nuclei = zf.read("nuclei.csv").decode("utf-8-sig").splitlines()
     assert sum(1 for row in nuclei[1:] if row.endswith(",yes")) == 2
+
+
+def _upload_multichannel_tiff(client, tmp_path, name, array, folder):
+    path = tmp_path / name
+    tifffile.imwrite(path, array, metadata={"axes": "CYX"})
+    with path.open("rb") as fh:
+        r = client.post("/api/files", params={"folder": folder}, files={"file": (name, fh)})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_coloc_analysis_end_to_end(client, tmp_path):
+    import numpy as np
+
+    yy, xx = np.mgrid[0:96, 0:96]
+    spot1 = 200.0 * np.exp(-((yy - 40) ** 2 + (xx - 40) ** 2) / 32.0)
+    spot2 = 180.0 * np.exp(-((yy - 70) ** 2 + (xx - 70) ** 2) / 32.0)
+    ctrl_stack = np.stack(
+        [
+            (10.0 + spot1 + spot2).astype(np.uint16),
+            (12.0 + 0.9 * spot1 + 0.85 * spot2).astype(np.uint16),
+        ],
+        axis=0,
+    )
+    treat_stack = np.stack(
+        [
+            (10.0 + spot1).astype(np.uint16),
+            (12.0 + spot2).astype(np.uint16),
+        ],
+        axis=0,
+    )
+    f_ctrl = _upload_multichannel_tiff(client, tmp_path, "ctrl_01.tif", ctrl_stack, "coloc/Control")
+    f_treat = _upload_multichannel_tiff(client, tmp_path, "treat_01.tif", treat_stack, "coloc/BX795")
+
+    created = client.post(
+        "/api/analyses",
+        json={"type": "coloc", "name": "Coloc Exp", "file_ids": [f_ctrl["id"], f_treat["id"]], "run": False},
+    )
+    assert created.status_code == 200, created.text
+    aid = created.json()["id"]
+    assert created.json()["type"] == "coloc"
+
+    # Preview before running
+    prev = client.post(
+        f"/api/analyses/{aid}/preview",
+        json={"file_id": f_ctrl["id"], "params": {"threshold_method": "costes"}},
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["global"]["metrics"]["pearson_r"] > 0.9
+
+    # Run batch
+    assert client.post(f"/api/analyses/{aid}/run", json={}).status_code == 200
+    rec = _wait(client, aid)
+    assert rec["files"][0]["coloc"]["pearson_r"] > 0.9
+    assert rec["files"][1]["coloc"]["pearson_r"] < 0.0
+
+    # Patch lines, ROIs, and Prism plot style
+    patched = client.patch(
+        f"/api/analyses/{aid}/results/{f_ctrl['id']}",
+        json={
+            "lines": [{"id": "l1", "name": "L1", "points": [[10, 40], [80, 40]], "line_width": 3, "scale": "raw"}],
+            "rois": [{"id": "r1", "name": "ROI 1", "type": "rect", "points": [[25, 25], [55, 55]]}],
+            "plot_style": {"title": "Control", "dpi": 150},
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    res_ctrl = patched.json()["result"]
+    assert "l1" in res_ctrl["line_profiles"]
+    assert "r1" in res_ctrl["roi_results"]
+    assert res_ctrl["roi_results"]["r1"]["metrics"]["pearson_r"] > 0.9
+
+    # Direct figure export in all 5 formats
+    for fmt, prefix in (("png", b"\x89PNG"), ("jpg", b"\xff\xd8\xff"), ("tiff", b"II*"), ("svg", b"<svg"), ("pdf", b"%PDF-")):
+        r_fig = client.post(
+            f"/api/analyses/{aid}/coloc/figure",
+            json={"chart": "line_profile", "format": fmt, "file_id": f_ctrl["id"], "line_id": "l1"},
+        )
+        assert r_fig.status_code == 200, r_fig.text
+        if fmt == "svg":
+            assert prefix in r_fig.content[:512]
+        elif fmt == "tiff":
+            assert r_fig.content[:3] in (b"II*", b"MM\x00")
+        else:
+            assert r_fig.content.startswith(prefix)
+
+    # Prism XY table (TSV) and Group Column table (CSV)
+    r_tsv = client.post(
+        f"/api/analyses/{aid}/coloc/table",
+        json={"kind": "line_profile", "file_id": f_ctrl["id"], "line_id": "l1", "format": "tsv"},
+    )
+    assert r_tsv.status_code == 200
+    assert "\t" in r_tsv.text and "Distance" in r_tsv.text.splitlines()[0]
+
+    r_col = client.post(
+        f"/api/analyses/{aid}/coloc/table",
+        json={"kind": "group_column", "metric": "pearson_r", "format": "csv"},
+    )
+    assert r_col.status_code == 200
+    lines = r_col.content.decode("utf-8-sig").splitlines()
+    assert "coloc/Control" in lines[0] and "coloc/BX795" in lines[0]
+
+    # Costes randomization test
+    r_rand = client.post(
+        f"/api/analyses/{aid}/coloc/randomization",
+        json={"file_id": f_ctrl["id"], "iterations": 40},
+    )
+    assert r_rand.status_code == 200, r_rand.text
+    assert r_rand.json()["p_value"] < 0.05
+
+    # Full ZIP export
+    job = wait_job(client, client.post(f"/api/analyses/{aid}/export").json()["id"])
+    assert job["status"] == "done", job
+    zf = ZipFile(BytesIO(client.get(f"/api/jobs/{job['id']}/download").content))
+    names = zf.namelist()
+    assert "colocalization_metrics.csv" in names
+    assert "group_summary.csv" in names
+    assert "prism/group_pearson_r.csv" in names
+    assert any(n.startswith("figures/line_profiles/") and n.endswith(".svg") for n in names)
+    assert any(n.startswith("overlays/") and n.endswith("_coloc.png") for n in names)
