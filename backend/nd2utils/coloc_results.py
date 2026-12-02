@@ -20,15 +20,17 @@ from nd2utils.config import settings
 log = logging.getLogger("nd2utils.coloc")
 
 METRIC_LABELS = {
-    "pearson_r": "Pearson's r",
+    "pearson_r": "Pearson's r (unthresholded)",
     "pearson_r_above": "Pearson's r (above threshold)",
+    "pearson_r_below": "Pearson's r (below threshold)",
     "r2": "R²",
     "spearman_rho": "Spearman's ρ",
+    "kendall_tau": "Kendall's τ-b",
     "overlap_r": "Manders' Overlap R",
-    "manders_m1": "Manders' M1",
-    "manders_m2": "Manders' M2",
-    "manders_tm1": "Manders' tM1",
-    "manders_tm2": "Manders' tM2",
+    "manders_m1": "Manders' M1 (no threshold)",
+    "manders_m2": "Manders' M2 (no threshold)",
+    "manders_tm1": "Manders' tM1 (above Ch2 thr)",
+    "manders_tm2": "Manders' tM2 (above Ch1 thr)",
     "icq": "Li's ICQ",
     "coloc_area_pct": "Colocalized Area (%)",
 }
@@ -133,7 +135,14 @@ def compute_preview(
     planes = analyses.load_planes(file_id, file_rec, cache=cache)
     um = analyses.um_per_px(file_rec) or None
     res = coloc.analyze_image(planes, file_rec.get("channels") or [], params, um, rois=rois, lines=lines)
-    res.update({"lines": lines, "rois": rois, "plot_style": plot_style})
+    res.update(
+        {
+            "lines": lines,
+            "rois": rois,
+            "plot_style": plot_style,
+            "suggested_psf_px": coloc.suggest_psf_px(file_rec, res["channel_a"], res["channel_b"]),
+        }
+    )
     return res
 
 
@@ -188,6 +197,9 @@ def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> No
             "lines": job.get("lines") or [],
             "rois": job.get("rois") or [],
             "plot_style": job.get("plot_style") or {},
+            "suggested_psf_px": coloc.suggest_psf_px(file_rec, res.get("channel_a", 0), res.get("channel_b", 1))
+            if not res.get("error")
+            else None,
             "analyzed_at": time.time(),
         }
     )
@@ -300,6 +312,7 @@ def set_annotations(
             "lines": clean_lines,
             "rois": clean_rois,
             "plot_style": style_obj.to_dict(),
+            "suggested_psf_px": coloc.suggest_psf_px(file_rec, res.get("channel_a", 0), res.get("channel_b", 1)),
             "analyzed_at": (existing or {}).get("analyzed_at") or time.time(),
         }
     )
@@ -313,6 +326,7 @@ def run_randomization(
     file_id: str,
     roi_id: str | None = None,
     iterations: int | None = None,
+    psf_px: float | None = None,
     block_size: int | None = None,
 ) -> dict[str, Any]:
     file_rec = store.get_owned_file(file_id, owner_id)
@@ -340,6 +354,7 @@ def run_randomization(
         pa,
         pb,
         mask,
+        psf_px=psf_px if psf_px is not None else params.psf_px,
         block_size=block_size if block_size is not None else params.costes_block_size,
         iterations=iterations if iterations is not None else params.costes_rand_iterations,
         um_per_px=um,
@@ -604,6 +619,7 @@ def _metric_row(group: str, name: str, region_name: str, ch_a_name: str, ch_b_na
     thr = reg.get("thresholds") or {}
     ccf = reg.get("ccf") or {}
     rand = reg.get("randomization") or {}
+    warns = ";".join(str(w.get("code") or "") for w in (reg.get("warnings") or []) if w.get("code"))
     return [
         group,
         name,
@@ -612,8 +628,10 @@ def _metric_row(group: str, name: str, region_name: str, ch_a_name: str, ch_b_na
         ch_b_name,
         m.get("pearson_r", ""),
         m.get("pearson_r_above", ""),
+        m.get("pearson_r_below", ""),
         m.get("r2", ""),
         m.get("spearman_rho", ""),
+        m.get("kendall_tau", ""),
         m.get("overlap_r", ""),
         m.get("k1", ""),
         m.get("k2", ""),
@@ -624,12 +642,17 @@ def _metric_row(group: str, name: str, region_name: str, ch_a_name: str, ch_b_na
         thr.get("method_used", ""),
         thr.get("ta", ""),
         thr.get("tb", ""),
+        m.get("tls_slope", ""),
+        m.get("tls_intercept", ""),
         m.get("icq", ""),
         m.get("coloc_area_pct", ""),
         ccf.get("peak_dx_um") if ccf.get("peak_dx_um") is not None else ccf.get("peak_dx_px", ""),
         ccf.get("peak_r", ""),
+        rand.get("costes_p", ""),
         rand.get("p_value", ""),
+        rand.get("psf_px", ""),
         reg.get("pixel_count", ""),
+        warns,
     ]
 
 
@@ -641,8 +664,10 @@ _SUMMARY_HEADER = [
     "ChannelB",
     "Pearson_r",
     "Pearson_r_above",
+    "Pearson_r_below",
     "R2",
     "Spearman_rho",
+    "Kendall_tau",
     "Overlap_R",
     "k1",
     "k2",
@@ -653,12 +678,17 @@ _SUMMARY_HEADER = [
     "Threshold_Method",
     "Threshold_A",
     "Threshold_B",
+    "TLS_Slope",
+    "TLS_Intercept",
     "Li_ICQ",
     "Coloc_Area_Pct",
     "CCF_Peak_dx",
     "CCF_Peak_r",
-    "Costes_p_value",
+    "Costes_P_Value",
+    "Empirical_p_value",
+    "PSF_px",
     "Pixels",
+    "Warnings",
 ]
 
 

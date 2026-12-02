@@ -9,6 +9,7 @@ import {
   Export as ExportIcon,
   Eye,
   EyeSlash,
+  Info,
   LineSegment,
   LineSegments,
   PencilSimple,
@@ -44,7 +45,7 @@ import {
   fmt,
   useDraftPreview,
 } from "../components/analysis/shared";
-import { t } from "../i18n";
+import { t, type MsgKey } from "../i18n";
 import {
   COLOC_DEFAULTS,
   COLOC_PLOT_STYLE_DEFAULTS,
@@ -86,11 +87,14 @@ interface ChannelView extends Levels {
 
 const SUMMARY_METRICS = [
   { value: "pearson_r", label: "Pearson's r" },
+  { value: "pearson_r_above", label: "Pearson's r (above)" },
+  { value: "pearson_r_below", label: "Pearson's r (below)" },
   { value: "manders_tm1", label: "Manders' tM1" },
   { value: "manders_tm2", label: "Manders' tM2" },
-  { value: "overlap_r", label: "Overlap R" },
-  { value: "icq", label: "Li's ICQ" },
+  { value: "kendall_tau", label: "Kendall's τ-b" },
   { value: "spearman_rho", label: "Spearman's ρ" },
+  { value: "icq", label: "Li's ICQ" },
+  { value: "overlap_r", label: "Overlap R" },
   { value: "manders_m1", label: "Manders' M1" },
   { value: "manders_m2", label: "Manders' M2" },
 ] as const;
@@ -193,6 +197,7 @@ export function ColocDetail() {
   const [copiedMsg, setCopiedMsg] = useState<string | null>(null);
   const [icaOpen, setIcaOpen] = useState(false);
   const [ccfOpen, setCcfOpen] = useState(true);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
   const [groupDraftName, setGroupDraftName] = useState("");
 
@@ -570,8 +575,8 @@ export function ColocDetail() {
       await runCostesRandomization(analysisId, {
         file_id: selectedId,
         roi_id: activeRoiId,
-        iterations: draft?.costes_rand_iterations ?? 200,
-        block_size: draft?.costes_block_size ?? 0,
+        iterations: draft?.costes_rand_iterations ?? 100,
+        psf_px: draft?.psf_px ?? 3,
       });
       const updated = await getAnalysisResult<ColocResult>(analysisId, selectedId);
       if (updated) setResult(updated);
@@ -1101,41 +1106,44 @@ export function ColocDetail() {
                     </div>
 
                     {activeLine && (
-                      <div className="grid grid-cols-2 gap-2 rounded-xl bg-[var(--bg)] p-2.5 text-xs">
-                        <label className="grid gap-1 text-[var(--text-dim)]">
-                          <span>{t(lang, "colocLineWidth")} (px)</span>
-                          <select
-                            value={activeLine.line_width}
-                            onChange={(e) => {
-                              const lw = Number(e.target.value);
-                              const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, line_width: lw } : l));
-                              void saveAnnotations({ lines: next });
-                            }}
-                            className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
-                          >
-                            {[1, 2, 3, 5, 7, 10, 15, 21].map((n) => (
-                              <option key={n} value={n}>
-                                {n} px
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className="grid gap-1 text-[var(--text-dim)]">
-                          <span>{t(lang, "colocIntensityScale")}</span>
-                          <select
-                            value={activeLine.scale}
-                            onChange={(e) => {
-                              const sc = e.target.value as ColocLine["scale"];
-                              const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, scale: sc } : l));
-                              void saveAnnotations({ lines: next });
-                            }}
-                            className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
-                          >
-                            <option value="raw">{t(lang, "colocScaleRaw")}</option>
-                            <option value="8bit">{t(lang, "colocScale8bit")}</option>
-                            <option value="normalized">{t(lang, "colocScaleNorm")}</option>
-                          </select>
-                        </label>
+                      <div className="grid gap-1.5 rounded-xl bg-[var(--bg)] p-2.5 text-xs">
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="grid gap-1 text-[var(--text-dim)]" title={t(lang, "colocLineWidthHint")}>
+                            <span>{t(lang, "colocLineWidth")} (px)</span>
+                            <select
+                              value={activeLine.line_width}
+                              onChange={(e) => {
+                                const lw = Number(e.target.value);
+                                const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, line_width: lw } : l));
+                                void saveAnnotations({ lines: next });
+                              }}
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
+                            >
+                              {[1, 2, 3, 5, 7, 10, 15, 21].map((n) => (
+                                <option key={n} value={n}>
+                                  {n} px
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="grid gap-1 text-[var(--text-dim)]" title={t(lang, "colocScaleHint")}>
+                            <span>{t(lang, "colocIntensityScale")}</span>
+                            <select
+                              value={activeLine.scale}
+                              onChange={(e) => {
+                                const sc = e.target.value as ColocLine["scale"];
+                                const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, scale: sc } : l));
+                                void saveAnnotations({ lines: next });
+                              }}
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
+                            >
+                              <option value="raw">{t(lang, "colocScaleRaw")}</option>
+                              <option value="8bit">{t(lang, "colocScale8bit")}</option>
+                              <option value="normalized">{t(lang, "colocScaleNorm")}</option>
+                            </select>
+                          </label>
+                        </div>
+                        <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocScaleHint")}</p>
                       </div>
                     )}
 
@@ -1373,6 +1381,7 @@ export function ColocDetail() {
                           {t(lang, "colocExportCsv")}
                         </button>
                       </div>
+                      <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocPrismTip")}</p>
                     </div>
 
                     {/* Line-level correlation metrics */}
@@ -1403,9 +1412,29 @@ export function ColocDetail() {
               </div>
             )}
 
-            {/* TAB 2: JACoP Metrics, Thresholds & Scatter Plots */}
+            {/* TAB 2: Fiji Coloc 2 Metrics, Thresholds & Scatter Plots */}
             {tab === "jacop" && draft && (
               <div className="grid gap-3">
+                {/* Collapsible Coloc 2 Guide */}
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                  <button
+                    type="button"
+                    onClick={() => setGuideOpen((o) => !o)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-[var(--text-dim)] hover:text-[var(--text)]"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Info size={14} className="text-[var(--accent)]" />
+                      {t(lang, "colocGuideTitle")}
+                    </span>
+                    <span>{guideOpen ? "−" : "+"}</span>
+                  </button>
+                  {guideOpen && (
+                    <p className="border-t border-[var(--line)] px-3 py-2 text-xs leading-5 text-[var(--text-dim)]">
+                      {t(lang, "colocGuideBody")}
+                    </p>
+                  )}
+                </div>
+
                 {/* Parameters + live preview */}
                 <div className="grid gap-2">
                   <div className="grid grid-cols-2 gap-2">
@@ -1413,6 +1442,7 @@ export function ColocDetail() {
                       label={t(lang, "colocChannelA")}
                       value={draft.channel_a === null ? "" : String(draft.channel_a)}
                       onChange={(v) => setParam({ channel_a: v === "" ? null : Number(v) })}
+                      hint={t(lang, "colocChannelAHint")}
                       options={[
                         { value: "", label: t(lang, "channelAutoShort") },
                         ...channels.map((c) => ({ value: String(c.index), label: c.name })),
@@ -1422,6 +1452,7 @@ export function ColocDetail() {
                       label={t(lang, "colocChannelB")}
                       value={draft.channel_b === null ? "" : String(draft.channel_b)}
                       onChange={(v) => setParam({ channel_b: v === "" ? null : Number(v) })}
+                      hint={t(lang, "colocChannelBHint")}
                       options={[
                         { value: "", label: t(lang, "channelAutoShort") },
                         ...channels.map((c) => ({ value: String(c.index), label: c.name })),
@@ -1432,7 +1463,9 @@ export function ColocDetail() {
                     label={t(lang, "colocThreshMethod")}
                     value={draft.threshold_method}
                     onChange={(v) => setParam({ threshold_method: v as ColocThresholdMethod })}
+                    hint={t(lang, "colocThreshMethodHint")}
                     options={[
+                      { value: "bisection", label: t(lang, "colocThreshBisection") },
                       { value: "costes", label: t(lang, "colocThreshCostes") },
                       { value: "otsu", label: "Otsu" },
                       { value: "li", label: "Li" },
@@ -1459,7 +1492,35 @@ export function ColocDetail() {
                     </div>
                   )}
                   <Advanced onReset={() => setDraft({ ...COLOC_DEFAULTS })}>
-                    <ParamCheck label={t(lang, "colocBgSubtract")} checked={draft.background_subtract} onChange={(v) => setParam({ background_subtract: v })} />
+                    <ParamNumber
+                      label={t(lang, "colocPsfLabel")}
+                      value={draft.psf_px}
+                      min={1}
+                      max={50}
+                      step={0.5}
+                      unit="px"
+                      hint={
+                        shown?.suggested_psf_px
+                          ? `${t(lang, "colocPsfHint")} (${t(lang, "colocPsfAuto")}: ${shown.suggested_psf_px} px)`
+                          : t(lang, "colocPsfHint")
+                      }
+                      onChange={(v) => setParam({ psf_px: v })}
+                    />
+                    <ParamNumber
+                      label={t(lang, "colocRandIterLabel")}
+                      value={draft.costes_rand_iterations}
+                      min={10}
+                      max={2000}
+                      step={20}
+                      hint={t(lang, "colocRandIterHint")}
+                      onChange={(v) => setParam({ costes_rand_iterations: v })}
+                    />
+                    <ParamCheck
+                      label={t(lang, "colocBgSubtract")}
+                      checked={draft.background_subtract}
+                      onChange={(v) => setParam({ background_subtract: v })}
+                      hint={t(lang, "colocBgSubtractHint")}
+                    />
                     {draft.background_subtract && (
                       <ParamNumber
                         label={t(lang, "backgroundRadius")}
@@ -1472,7 +1533,12 @@ export function ColocDetail() {
                         onChange={(v) => setParam({ background_radius: v })}
                       />
                     )}
-                    <ParamCheck label={t(lang, "colocZeroZero")} checked={draft.zero_zero_exclude} onChange={(v) => setParam({ zero_zero_exclude: v })} />
+                    <ParamCheck
+                      label={t(lang, "colocZeroZero")}
+                      checked={draft.zero_zero_exclude}
+                      onChange={(v) => setParam({ zero_zero_exclude: v })}
+                      hint={t(lang, "colocZeroZeroHint")}
+                    />
                     <ParamNumber label={t(lang, "colocCcfShift")} value={draft.ccf_max_shift} min={5} max={100} step={5} unit="px" onChange={(v) => setParam({ ccf_max_shift: v })} />
                   </Advanced>
 
@@ -1526,36 +1592,75 @@ export function ColocDetail() {
                   </div>
                 )}
 
+                {/* Coloc 2 Diagnostic Warnings */}
+                {(currentRegion?.warnings?.length ?? 0) > 0 && (
+                  <div className="grid gap-1.5">
+                    {currentRegion?.warnings?.map((w, wi) => {
+                      const msgKey: MsgKey | null =
+                        w.code === "y_intercept_high"
+                          ? "colocWarnYIntercept"
+                          : w.code === "negative_correlation"
+                            ? "colocWarnNegCorr"
+                            : w.code === "threshold_not_converged"
+                              ? "colocWarnNotConverged"
+                              : w.code === "saturated_pixels"
+                                ? "colocWarnSaturated"
+                                : w.code === "zero_heavy_background"
+                                  ? "colocWarnZeroHeavy"
+                                  : null;
+                      if (!msgKey) return null;
+                      const isWarn = w.severity === "warning";
+                      return (
+                        <div
+                          key={`${w.code}-${wi}`}
+                          className={`flex items-start gap-2 rounded-xl px-3 py-2 text-xs leading-4 ${
+                            isWarn
+                              ? "bg-[color-mix(in_srgb,#f59e0b_14%,transparent)] text-amber-700 dark:text-amber-300"
+                              : "bg-[var(--bg)] text-[var(--text-dim)]"
+                          }`}
+                        >
+                          {isWarn ? <WarningCircle size={14} className="mt-0.5 shrink-0" /> : <Info size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" />}
+                          <span>{t(lang, msgKey)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 {/* Coefficients grid */}
                 {m && (
                   <div className="grid gap-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
                       <h3 className="text-xs font-semibold text-[var(--text-dim)]">{t(lang, "colocCoefficients")}</h3>
                       {thr && (
                         <span className="font-mono text-2xs text-[var(--text-dim)]">
-                          {thr.method_used} · TA={fmt(thr.ta, 1)} · TB={fmt(thr.tb, 1)}
+                          {thr.method_used} · T1={fmt(thr.ta, 1)} · T2={fmt(thr.tb, 1)}
+                          {m.tls_slope !== null ? ` · m=${fmt(m.tls_slope, 2)}` : ""}
+                          {m.tls_intercept !== null ? ` · b=${fmt(m.tls_intercept, 1)}` : ""}
                         </span>
                       )}
                     </div>
                     <div className="grid grid-cols-3 gap-1.5 text-xs">
-                      {[
-                        ["Pearson's r", m.pearson_r, 4],
-                        ["r (>thr)", m.pearson_r_above, 4],
-                        ["R²", m.r2, 4],
-                        ["Spearman ρ", m.spearman_rho, 4],
-                        ["Overlap R", m.overlap_r, 4],
-                        ["k1 / k2", `${fmt(m.k1, 2)} / ${fmt(m.k2, 2)}`, -1],
-                        ["Manders M1", m.manders_m1, 4],
-                        ["Manders M2", m.manders_m2, 4],
-                        ["Coloc Area", `${fmt(m.coloc_area_pct, 2)}%`, -1],
-                        ["tM1", m.manders_tm1, 4],
-                        ["tM2", m.manders_tm2, 4],
-                        ["Li's ICQ", m.icq, 4],
-                      ].map(([label, val, digits]) => (
-                        <div key={String(label)} className="rounded-lg bg-[var(--bg)] px-2.5 py-1.5">
+                      {(
+                        [
+                          ["Pearson's r", m.pearson_r, 4, t(lang, "colocHintPearson")],
+                          ["r (below thr)", m.pearson_r_below, 4, t(lang, "colocHintPearsonBelow")],
+                          ["r (above thr)", m.pearson_r_above, 4, t(lang, "colocHintPearsonAbove")],
+                          ["Spearman ρ", m.spearman_rho, 4, t(lang, "colocHintSpearman")],
+                          ["Kendall τ-b", m.kendall_tau, 4, t(lang, "colocHintKendall")],
+                          ["R²", m.r2, 4, t(lang, "colocHintPearson")],
+                          ["Manders M1", m.manders_m1, 4, t(lang, "colocHintM1M2")],
+                          ["Manders M2", m.manders_m2, 4, t(lang, "colocHintM1M2")],
+                          ["Coloc Area", `${fmt(m.coloc_area_pct, 2)}%`, -1, undefined],
+                          ["tM1", m.manders_tm1, 4, t(lang, "colocHintTm1")],
+                          ["tM2", m.manders_tm2, 4, t(lang, "colocHintTm2")],
+                          ["Li's ICQ", m.icq, 4, t(lang, "colocHintIcq")],
+                        ] as [string, number | string | null, number, string | undefined][]
+                      ).map(([label, val, digits, hint]) => (
+                        <div key={label} title={hint} className="rounded-lg bg-[var(--bg)] px-2.5 py-1.5">
                           <p className="text-2xs text-[var(--text-dim)]">{label}</p>
                           <p className="font-mono font-semibold">
-                            {digits === -1 ? String(val) : fmt(val as number | null, Number(digits))}
+                            {digits === -1 ? String(val) : fmt(val as number | null, digits)}
                           </p>
                           {label === "Li's ICQ" && icqStatus(m.icq) && (
                             <p className="text-[10px] text-[var(--accent)]">{icqStatus(m.icq)}</p>
@@ -1564,25 +1669,27 @@ export function ColocDetail() {
                       ))}
                     </div>
 
-                    {/* Costes Randomization p-value */}
-                    <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg)] px-3 py-2 text-xs">
-                      <div>
+                    {/* Coloc 2 Costes Significance Test */}
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--bg)] px-3 py-2 text-xs" title={t(lang, "colocHintCostesP")}>
+                      <div className="min-w-0">
                         <p className="font-medium">{t(lang, "colocRandomization")}</p>
                         {currentRegion?.randomization && !currentRegion.randomization.error ? (
                           <p className="font-mono text-2xs text-[var(--text-dim)]">
-                            p = {fmt(currentRegion.randomization.p_value, 4)} · r_rand = {fmt(currentRegion.randomization.r_rand_mean, 3)} ±{" "}
-                            {fmt(currentRegion.randomization.r_rand_sd, 3)} (
-                            {(currentRegion.randomization.p_value ?? 1) < 0.05 ? t(lang, "colocSignificant") : t(lang, "colocNotSignificant")})
+                            Costes P = {fmt(currentRegion.randomization.costes_p ?? (1 - (currentRegion.randomization.p_value ?? 1)), 2)} · PSF {currentRegion.randomization.psf_px ?? currentRegion.randomization.block_size} px · r_rand ={" "}
+                            {fmt(currentRegion.randomization.r_rand_mean, 3)} ± {fmt(currentRegion.randomization.r_rand_sd, 3)} (
+                            {(currentRegion.randomization.costes_p ?? 0) >= 0.95 ? t(lang, "colocSignificant") : t(lang, "colocNotSignificant")})
                           </p>
                         ) : currentRegion?.randomization?.error ? (
                           <p className="text-2xs text-[var(--danger)]">{currentRegion.randomization.error}</p>
-                        ) : null}
+                        ) : (
+                          <p className="text-2xs text-[var(--text-dim)]">{t(lang, "colocHintCostesP")}</p>
+                        )}
                       </div>
                       <button
                         type="button"
                         disabled={busyAction === "rand"}
                         onClick={() => void handleRandomization()}
-                        className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg-elev)] px-2.5 py-1 text-xs font-medium hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        className="shrink-0 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-elev)] px-2.5 py-1 text-xs font-medium hover:border-[var(--accent)] hover:text-[var(--accent)]"
                       >
                         {busyAction === "rand" ? "…" : t(lang, "colocRunRandomization")}
                       </button>

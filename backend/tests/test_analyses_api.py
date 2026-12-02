@@ -185,13 +185,16 @@ def _upload_multichannel_tiff(client, tmp_path, name, array, folder):
 def test_coloc_analysis_end_to_end(client, tmp_path):
     import numpy as np
 
+    rng = np.random.default_rng(11)
     yy, xx = np.mgrid[0:96, 0:96]
     spot1 = 200.0 * np.exp(-((yy - 40) ** 2 + (xx - 40) ** 2) / 32.0)
     spot2 = 180.0 * np.exp(-((yy - 70) ** 2 + (xx - 70) ** 2) / 32.0)
+    noise_a = rng.normal(10.0, 2.0, size=(96, 96)).clip(0, None)
+    noise_b = rng.normal(12.0, 2.0, size=(96, 96)).clip(0, None)
     ctrl_stack = np.stack(
         [
-            (10.0 + spot1 + spot2).astype(np.uint16),
-            (12.0 + 0.9 * spot1 + 0.85 * spot2).astype(np.uint16),
+            (noise_a + spot1 + spot2).astype(np.uint16),
+            (noise_b + 0.9 * spot1 + 0.85 * spot2).astype(np.uint16),
         ],
         axis=0,
     )
@@ -213,13 +216,18 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     aid = created.json()["id"]
     assert created.json()["type"] == "coloc"
 
-    # Preview before running
+    # Preview before running (default Bisection threshold regression)
     prev = client.post(
         f"/api/analyses/{aid}/preview",
-        json={"file_id": f_ctrl["id"], "params": {"threshold_method": "costes"}},
+        json={"file_id": f_ctrl["id"], "params": {"threshold_method": "bisection"}},
     )
     assert prev.status_code == 200, prev.text
-    assert prev.json()["global"]["metrics"]["pearson_r"] > 0.9
+    g_prev = prev.json()["global"]
+    assert g_prev["thresholds"]["method_used"] == "bisection"
+    assert g_prev["metrics"]["pearson_r"] > 0.9
+    assert g_prev["metrics"]["kendall_tau"] is not None
+    assert g_prev["metrics"]["pearson_r_below"] is not None and g_prev["metrics"]["pearson_r_below"] <= 0.05
+    assert isinstance(g_prev.get("warnings"), list)
 
     # Run batch
     assert client.post(f"/api/analyses/{aid}/run", json={}).status_code == 200
@@ -272,12 +280,13 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     lines = r_col.content.decode("utf-8-sig").splitlines()
     assert "coloc/Control" in lines[0] and "coloc/BX795" in lines[0]
 
-    # Costes randomization test
+    # Costes randomization test (with PSF = 3.0 px -> Costes P >= 0.95)
     r_rand = client.post(
         f"/api/analyses/{aid}/coloc/randomization",
-        json={"file_id": f_ctrl["id"], "iterations": 40},
+        json={"file_id": f_ctrl["id"], "iterations": 40, "psf_px": 3.0},
     )
     assert r_rand.status_code == 200, r_rand.text
+    assert r_rand.json()["costes_p"] >= 0.95
     assert r_rand.json()["p_value"] < 0.05
 
     # Full ZIP export

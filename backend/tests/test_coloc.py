@@ -20,23 +20,38 @@ def _synth_correlated(h: int = 128, w: int = 128, shift_x: int = 0, seed: int = 
     return a.astype(np.float32), b.astype(np.float32)
 
 
-def test_perfect_positive_coloc_and_costes():
+def test_perfect_positive_coloc_and_bisection():
     a, b = _synth_correlated(shift_x=0)
-    res = coloc.analyze_region(a, b, None, coloc.ColocParams(), um_per_px=0.2)
+    # Default threshold_method is Fiji Coloc 2's Bisection
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams(background_subtract=False), um_per_px=0.2)
     m = res["metrics"]
     assert m["pearson_r"] > 0.96
+    assert m["pearson_r_below"] is not None and m["pearson_r_below"] <= 0.05
     assert m["r2"] > 0.92
     assert m["spearman_rho"] > 0.5
+    assert m["kendall_tau"] > 0.35
     assert m["overlap_r"] > 0.96
-    assert m["manders_tm1"] > 0.85
-    assert m["manders_tm2"] > 0.85
     assert m["icq"] > 0.25
-    assert res["thresholds"]["method_used"] == "costes"
+    assert res["thresholds"]["method_used"] == "bisection"
     assert res["thresholds"]["costes_converged"] is True
     assert res["ccf"]["peak_dx_px"] == 0
 
-    rand = coloc.costes_randomization(a, b, None, iterations=60, um_per_px=0.2)
+    # With background subtracted, Coloc 2's tM1/tM2 approach 1.0 for co-localized spots
+    res_bg = coloc.analyze_region(
+        coloc.subtract_background(a, 20),
+        coloc.subtract_background(b, 20),
+        None,
+        coloc.ColocParams(threshold_method="costes"),
+        um_per_px=0.2,
+    )
+    assert res_bg["thresholds"]["method_used"] == "costes"
+    assert res_bg["metrics"]["manders_tm1"] > 0.75
+    assert res_bg["metrics"]["manders_tm2"] > 0.75
+
+    rand = coloc.costes_randomization(a, b, None, psf_px=3.0, iterations=60, um_per_px=0.2)
+    assert rand["costes_p"] >= 0.95
     assert rand["p_value"] < 0.05
+    assert rand["psf_px"] == 3.0
     assert rand["r_obs"] > 0.96
 
 
@@ -49,9 +64,13 @@ def test_mutually_exclusive_signals():
     res = coloc.analyze_region(a, b, None, coloc.ColocParams(threshold_method="otsu"))
     m = res["metrics"]
     assert m["pearson_r"] < -0.9
-    assert m["manders_tm1"] == 0.0
-    assert m["manders_tm2"] == 0.0
+    assert m["kendall_tau"] < -0.8
+    # Under Coloc 2's tM1 = sum(A where B > Tb) / sum(A), non-zero floor (5 vs 200) gives 5/205 ≈ 0.0244
+    assert m["manders_tm1"] == pytest.approx(5.0 / 205.0, abs=1e-3)
+    assert m["manders_tm2"] == pytest.approx(5.0 / 205.0, abs=1e-3)
     assert m["icq"] < -0.4
+    codes = {w_item["code"] for w_item in res["warnings"]}
+    assert "negative_correlation" in codes
 
 
 def test_independent_random_noise_not_significant():
@@ -60,9 +79,25 @@ def test_independent_random_noise_not_significant():
     b = rng.normal(50.0, 10.0, size=(96, 96)).clip(0, None).astype(np.float32)
     res = coloc.analyze_region(a, b, None, coloc.ColocParams())
     assert abs(res["metrics"]["pearson_r"]) < 0.1
+    assert abs(res["metrics"]["kendall_tau"]) < 0.1
     assert abs(res["metrics"]["icq"]) < 0.05
-    rand = coloc.costes_randomization(a, b, None, iterations=200)
+    rand = coloc.costes_randomization(a, b, None, psf_px=3.0, iterations=100)
+    assert rand["costes_p"] < 0.95
     assert rand["p_value"] > 0.05
+
+
+def test_coloc2_diagnostic_warnings():
+    h, w = 64, 64
+    yy, xx = np.mgrid[0:h, 0:w]
+    spot = 180.0 * np.exp(-((yy - 32) ** 2 + (xx - 32) ** 2) / 18.0)
+    # Large offset in B + saturation at 255 + zero-heavy background in A
+    a = np.where(spot > 10.0, np.minimum(255.0, spot * 3.0), 0.0).astype(np.float32)
+    b = np.where(spot > 10.0, 100.0 + spot * 0.5, 0.0).astype(np.float32)
+    res = coloc.analyze_region(a, b, None, coloc.ColocParams())
+    codes = {w_item["code"] for w_item in res["warnings"]}
+    assert "y_intercept_high" in codes
+    assert "saturated_pixels" in codes
+    assert "zero_heavy_background" in codes
 
 
 def test_partial_overlap_manders_and_ccf_shift():

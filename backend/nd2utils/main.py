@@ -2349,6 +2349,7 @@ class ColocRandBody(BaseModel):
     file_id: str
     roi_id: str | None = None
     iterations: int | None = None
+    psf_px: float | None = None
     block_size: int | None = None
 
 
@@ -2621,6 +2622,7 @@ def api_coloc_randomization(analysis_id: str, body: ColocRandBody, owner_id: Own
             body.file_id,
             roi_id=body.roi_id,
             iterations=body.iterations,
+            psf_px=body.psf_px,
             block_size=body.block_size,
         )
     except FileNotFoundError as exc:

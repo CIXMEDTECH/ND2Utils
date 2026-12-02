@@ -321,7 +321,8 @@ def draw_cytofluorogram(
     if style.show_stats or style.title == "":
         lines = [
             f"r = {_fmt_num(m.get('pearson_r'))}",
-            f"R² = {_fmt_num(m.get('r2'))}",
+            f"r (>thr) = {_fmt_num(m.get('pearson_r_above'))}",
+            f"τ-b = {_fmt_num(m.get('kendall_tau'))}",
             f"tM1 = {_fmt_num(m.get('manders_tm1'))}",
             f"tM2 = {_fmt_num(m.get('manders_tm2'))}",
             f"ICQ = {_fmt_num(m.get('icq'))}",

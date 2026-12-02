@@ -1,18 +1,18 @@
-"""JACoP-inspired fluorescence colocalization analysis and line-scan intensity profiling.
+"""Fiji Coloc 2-based fluorescence colocalization analysis and line-scan intensity profiling.
 
-Implements the intensity correlation, co-occurrence, automatic thresholding,
-cross-correlation and significance methods from ImageJ's JACoP plugin
-(Bolte & Cordelières, J. Microsc. 2006) plus multi-channel line-scan profiling:
+Implements the pixel-intensity correlation, thresholded Manders' co-occurrence,
+automatic threshold regression (Bisection & Costes), statistical significance testing
+(Costes randomization with PSF), and diagnostic checks of Fiji's Coloc 2 plugin
+(https://imagej.net/plugins/coloc-2), plus multi-channel line-scan profiling:
 
-- Pearson's correlation coefficient (overall r, above-threshold r_above, R², OLS & TLS/Deming fit)
-- Spearman's rank correlation (ρ)
-- Manders' overlap coefficient (R, k1, k2)
-- Manders' split colocalization coefficients (M1, M2 and thresholded tM1, tM2, coloc area %)
-- Costes' automatic thresholding (Costes et al., Biophys. J. 2004) + Otsu / Li / Triangle / Percentile / Manual
+- Pearson's correlation coefficient (unthresholded r, above-threshold r_above, below-threshold r_below, R², OLS & TLS fit)
+- Non-parametric rank correlations: Spearman's ρ and Kendall's τ-b
+- Manders' split coefficients (M1, M2 and thresholded tM1, tM2) & Overlap (R, k1, k2)
+- Auto threshold regression: Bisection (Coloc 2 default) & Costes + Otsu / Li / Triangle / Percentile / Manual
 - Li's intensity correlation analysis (ICA & ICQ)
 - Van Steensel's cross-correlation function (CCF)
-- Costes' block randomization significance test (p-value)
-- 2D cytofluorogram density histogram
+- Costes' PSF-block randomization significance test (Coloc 2 Costes P-Value ∈ [0, 1], ≥ 0.95 significant)
+- Diagnostic warnings (high y-intercept, negative correlation, non-convergence, saturation, zero-heavy background)
 - Sub-pixel multi-segment line-scan intensity profiles with orthogonal width averaging
 """
 
@@ -28,13 +28,15 @@ from PIL import Image, ImageDraw
 from scipy import ndimage, stats
 from skimage import filters
 
-THRESHOLD_METHODS = ("costes", "otsu", "li", "triangle", "percentile", "manual")
+THRESHOLD_METHODS = ("bisection", "costes", "otsu", "li", "triangle", "percentile", "manual")
 PROFILE_SCALES = ("raw", "8bit", "normalized")
 KEY_METRICS = (
     "pearson_r",
     "pearson_r_above",
+    "pearson_r_below",
     "r2",
     "spearman_rho",
+    "kendall_tau",
     "overlap_r",
     "manders_m1",
     "manders_m2",
@@ -55,7 +57,7 @@ class ColocParams:
     profile_channels: list[int] | None = None
     background_subtract: bool = False
     background_radius: float = 0.0
-    threshold_method: str = "costes"
+    threshold_method: str = "bisection"
     threshold_a: float = 0.0
     threshold_b: float = 0.0
     threshold_percentile: float = 50.0
@@ -63,7 +65,8 @@ class ColocParams:
     compute_ccf: bool = True
     ccf_max_shift: int = 20
     compute_costes_rand: bool = False
-    costes_rand_iterations: int = 200
+    costes_rand_iterations: int = 100
+    psf_px: float = 3.0
     costes_block_size: int = 0
     cyto_bins: int = 128
     line_width: int = 1
@@ -79,7 +82,8 @@ class ColocParams:
         "threshold_b": (0.0, 1e9, False),
         "threshold_percentile": (0.0, 99.9, False),
         "ccf_max_shift": (1, 200, True),
-        "costes_rand_iterations": (20, 2000, True),
+        "costes_rand_iterations": (10, 2000, True),
+        "psf_px": (1.0, 50.0, False),
         "costes_block_size": (0, 128, True),
         "cyto_bins": (32, 256, True),
         "line_width": (1, 21, True),
@@ -125,6 +129,8 @@ class ColocParams:
                 continue
             num = min(hi, max(lo, num))
             setattr(out, key, int(round(num)) if integer else num)
+        if "psf_px" not in raw and out.costes_block_size > 0:
+            out.psf_px = float(max(1.0, min(50.0, out.costes_block_size)))
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -273,6 +279,22 @@ def spearman_rho(a: np.ndarray, b: np.ndarray) -> float | None:
     return rho if math.isfinite(rho) else None
 
 
+def kendall_tau(a: np.ndarray, b: np.ndarray) -> float | None:
+    """Kendall's τ-b rank correlation coefficient (Fiji Coloc 2 metric)."""
+    n = a.size
+    if n < 3:
+        return None
+    if n > 30_000:
+        step = int(math.ceil(n / 30_000))
+        a = a[::step]
+        b = b[::step]
+    if float(np.ptp(a)) <= 1e-12 or float(np.ptp(b)) <= 1e-12:
+        return None
+    res = stats.kendalltau(a, b, variant="b")
+    tau = float(res.statistic)
+    return tau if math.isfinite(tau) else None
+
+
 def manders_overlap(a: np.ndarray, b: np.ndarray) -> dict[str, float | None]:
     """Manders' overall overlap coefficient R and split overlap factors k1, k2."""
     ap = np.maximum(np.asarray(a, dtype=np.float64), 0.0)
@@ -387,6 +409,92 @@ def costes_auto_threshold(a: np.ndarray, b: np.ndarray, n_steps: int = 256) -> d
     }
 
 
+def bisection_auto_threshold(a: np.ndarray, b: np.ndarray, max_iter: int = 32) -> dict[str, Any]:
+    """Fiji Coloc 2 Bisection threshold regression along orthogonal fit B = m*A + c.
+
+    Directly bisects the candidate interval [ta_floor, a_max] to locate the point where
+    Pearson's r of sub-threshold pixels (A <= Ta OR B <= Tb) crosses zero.
+    """
+    reg = pearson_and_regression(a, b)
+    r = reg["r"]
+    slope = reg["tls_slope"]
+    intercept = reg["tls_intercept"]
+    if r is None or r <= 0.0 or slope is None or intercept is None or slope <= 0.0:
+        return {"converged": False, "ta": None, "tb": None, "r_below": None, "slope": slope, "intercept": intercept}
+
+    af = np.asarray(a, dtype=np.float64)
+    bf = np.asarray(b, dtype=np.float64)
+    if af.size > 1_000_000:
+        step = int(math.ceil(af.size / 1_000_000))
+        af_s = af[::step]
+        bf_s = bf[::step]
+    else:
+        af_s = af
+        bf_s = bf
+
+    a_min, a_max = float(np.min(af_s)), float(np.max(af_s))
+    b_min = float(np.min(bf_s))
+    if a_max <= a_min:
+        return {"converged": False, "ta": None, "tb": None, "r_below": None, "slope": slope, "intercept": intercept}
+
+    ta_floor = max(a_min, (b_min - intercept) / slope)
+    if ta_floor >= a_max:
+        ta_floor = a_min
+
+    def eval_ta(ta_val: float) -> tuple[float | None, float]:
+        tb_val = slope * ta_val + intercept
+        below = (af_s <= ta_val) | (bf_s <= tb_val)
+        if int(below.sum()) < 10:
+            return None, tb_val
+        return _pearson_pair(af_s[below], bf_s[below]), tb_val
+
+    # Check if a crossing exists across [ta_floor, a_max]; start slightly below a_max so below is non-trivial
+    lo = ta_floor
+    hi = a_max
+    r_lo, _ = eval_ta(lo)
+    r_hi, tb_hi = eval_ta(hi)
+    if r_hi is None:
+        return {"converged": False, "ta": None, "tb": None, "r_below": None, "slope": slope, "intercept": intercept}
+    if r_lo is not None and r_lo > 0.0:
+        # Even at the floor, sub-threshold pixels remain positively correlated: fall back to step scan
+        return costes_auto_threshold(af_s, bf_s, n_steps=128)
+
+    best_ta: float | None = None
+    best_tb: float | None = None
+    best_r: float | None = None
+    if r_hi <= 0.0:
+        best_ta, best_tb, best_r = hi, tb_hi, r_hi
+    else:
+        tol = 1e-3 * max(1.0, a_max - a_min)
+        for _ in range(max_iter):
+            mid = 0.5 * (lo + hi)
+            rm, tbm = eval_ta(mid)
+            if rm is None:
+                lo = mid
+                continue
+            if rm <= 0.0:
+                best_ta, best_tb, best_r = mid, tbm, rm
+                lo = mid
+            else:
+                hi = mid
+            if abs(rm) <= 1e-3 or (hi - lo) <= tol:
+                break
+
+    if best_ta is None:
+        return costes_auto_threshold(af_s, bf_s, n_steps=128)
+
+    best_ta = max(a_min, best_ta)
+    best_tb = max(b_min, best_tb if best_tb is not None else b_min)
+    return {
+        "converged": True,
+        "ta": float(best_ta),
+        "tb": float(best_tb),
+        "r_below": float(best_r) if best_r is not None else None,
+        "slope": float(slope),
+        "intercept": float(intercept),
+    }
+
+
 def _skimage_threshold(arr: np.ndarray, method: str) -> float:
     if arr.size < 2 or float(np.ptp(arr)) <= 1e-12:
         return float(arr[0]) if arr.size else 0.0
@@ -400,32 +508,31 @@ def _skimage_threshold(arr: np.ndarray, method: str) -> float:
 def compute_thresholds(a: np.ndarray, b: np.ndarray, params: ColocParams) -> dict[str, Any]:
     """Compute intensity thresholds Ta, Tb for channels A and B using the configured method."""
     method = params.threshold_method
-    costes_info = costes_auto_threshold(a, b) if method == "costes" else None
-
-    if method == "costes":
-        if costes_info and costes_info["converged"]:
+    if method in ("bisection", "costes"):
+        info = bisection_auto_threshold(a, b) if method == "bisection" else costes_auto_threshold(a, b)
+        if info and info["converged"]:
             return {
-                "method_requested": "costes",
-                "method_used": "costes",
-                "ta": costes_info["ta"],
-                "tb": costes_info["tb"],
+                "method_requested": method,
+                "method_used": method,
+                "ta": info["ta"],
+                "tb": info["tb"],
                 "costes_converged": True,
-                "r_below": costes_info["r_below"],
-                "tls_slope": costes_info["slope"],
-                "tls_intercept": costes_info["intercept"],
+                "r_below": info["r_below"],
+                "tls_slope": info["slope"],
+                "tls_intercept": info["intercept"],
             }
-        # Safe fallback when correlation <= 0 or Costes didn't cross r=0
+        # Safe fallback when correlation <= 0 or regression threshold didn't converge
         ta = _skimage_threshold(a, "otsu")
         tb = _skimage_threshold(b, "otsu")
         return {
-            "method_requested": "costes",
+            "method_requested": method,
             "method_used": "otsu",
             "ta": ta,
             "tb": tb,
             "costes_converged": False,
             "r_below": None,
-            "tls_slope": costes_info["slope"] if costes_info else None,
-            "tls_intercept": costes_info["intercept"] if costes_info else None,
+            "tls_slope": info["slope"] if info else None,
+            "tls_intercept": info["intercept"] if info else None,
         }
     if method in ("otsu", "li", "triangle"):
         return {
@@ -458,7 +565,10 @@ def compute_thresholds(a: np.ndarray, b: np.ndarray, params: ColocParams) -> dic
 
 
 def manders_split(a: np.ndarray, b: np.ndarray, ta: float, tb: float) -> dict[str, Any]:
-    """Unthresholded Manders M1/M2 and thresholded tM1/tM2 plus area fractions."""
+    """Fiji Coloc 2 Manders' split coefficients:
+    - M1 / M2 (no threshold): fraction of Ch1 with Ch2 > 0, and Ch2 with Ch1 > 0
+    - tM1 / tM2 (thresholded): sum(A where B > Tb) / sum(A), and sum(B where A > Ta) / sum(B)
+    """
     ap = np.maximum(np.asarray(a, dtype=np.float64), 0.0)
     bp = np.maximum(np.asarray(b, dtype=np.float64), 0.0)
     sum_a = float(np.sum(ap))
@@ -470,10 +580,8 @@ def manders_split(a: np.ndarray, b: np.ndarray, ta: float, tb: float) -> dict[st
     mask_b = bp > tb
     both = mask_a & mask_b
 
-    sum_a_thr = float(np.sum(ap[mask_a]))
-    sum_b_thr = float(np.sum(bp[mask_b]))
-    tm1 = float(np.sum(ap[both])) / sum_a_thr if sum_a_thr > 1e-18 else None
-    tm2 = float(np.sum(bp[both])) / sum_b_thr if sum_b_thr > 1e-18 else None
+    tm1 = float(np.sum(ap[mask_b])) / sum_a if sum_a > 1e-18 else None
+    tm2 = float(np.sum(bp[mask_a])) / sum_b if sum_b > 1e-18 else None
 
     n = max(1, ap.size)
     coloc_px = int(both.sum())
@@ -577,19 +685,24 @@ def costes_randomization(
     plane_a: np.ndarray,
     plane_b: np.ndarray,
     mask: np.ndarray | None = None,
+    psf_px: float | None = None,
     block_size: int = 0,
-    iterations: int = 200,
+    iterations: int = 100,
     um_per_px: float | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Costes' block randomization significance test (returns empirical p-value)."""
+    """Fiji Coloc 2 Costes' PSF-block randomization significance test.
+
+    Returns Coloc 2's `costes_p` in [0, 1] (fraction of shuffled images with r_rand < r_obs;
+    >= 0.95 indicates statistically significant colocalization) as well as empirical `p_value`.
+    """
     a_arr = np.asarray(plane_a, dtype=np.float64)
     b_arr = np.asarray(plane_b, dtype=np.float64)
 
     if mask is not None:
         ys, xs = np.where(mask)
         if ys.size < 9:
-            return {"r_obs": None, "p_value": None, "iterations": 0, "block_size": 0, "error": "ROI too small."}
+            return {"r_obs": None, "p_value": None, "costes_p": None, "iterations": 0, "block_size": 0, "psf_px": 0.0, "error": "ROI too small."}
         y0, y1 = int(ys.min()), int(ys.max()) + 1
         x0, x1 = int(xs.min()), int(xs.max()) + 1
         a_arr = a_arr[y0:y1, x0:x1]
@@ -599,13 +712,8 @@ def costes_randomization(
         m_sub = None
 
     h, w = a_arr.shape
-    if block_size <= 0:
-        if um_per_px and um_per_px > 0:
-            bs = max(3, min(16, int(round(0.25 / um_per_px))))
-        else:
-            bs = max(3, min(12, min(h, w) // 24))
-    else:
-        bs = max(2, int(block_size))
+    eff_psf = psf_px if (psf_px is not None and psf_px > 0) else (float(block_size) if block_size > 0 else 3.0)
+    bs = max(2, int(round(eff_psf)))
     bs = min(bs, max(2, min(h, w) // 2))
 
     ny, nx = h // bs, w // bs
@@ -613,7 +721,7 @@ def costes_randomization(
         bs = max(2, min(h, w) // 4)
         ny, nx = h // bs, w // bs
     if ny * nx < 4:
-        return {"r_obs": None, "p_value": None, "iterations": 0, "block_size": bs, "error": "Region too small for block randomization."}
+        return {"r_obs": None, "p_value": None, "costes_p": None, "iterations": 0, "block_size": bs, "psf_px": round(eff_psf, 2), "error": "Region too small for block randomization."}
 
     hc, wc = ny * bs, nx * bs
     a_crop = a_arr[:hc, :wc]
@@ -628,12 +736,12 @@ def costes_randomization(
         r_obs = _pearson_pair(a_vec, b_crop.ravel())
 
     if r_obs is None:
-        return {"r_obs": None, "p_value": None, "iterations": 0, "block_size": bs, "error": "Constant signal."}
+        return {"r_obs": None, "p_value": None, "costes_p": None, "iterations": 0, "block_size": bs, "psf_px": round(eff_psf, 2), "error": "Constant signal."}
 
-    # Reshape into blocks (ny * nx, bs, bs) for fast permutation
+    # Reshape into PSF blocks (ny * nx, bs, bs) for fast permutation
     blocks_b = b_crop.reshape(ny, bs, nx, bs).transpose(0, 2, 1, 3).reshape(ny * nx, bs, bs)
     rng = np.random.default_rng(seed)
-    iters = max(20, min(2000, int(iterations)))
+    iters = max(10, min(2000, int(iterations)))
     r_rand = np.empty(iters, dtype=np.float64)
 
     ma = float(np.mean(a_vec))
@@ -650,6 +758,7 @@ def costes_randomization(
 
     ge_count = int(np.sum(r_rand >= r_obs))
     lt_count = int(np.sum(r_rand < r_obs))
+    costes_p = lt_count / float(iters)
     p_value = (1.0 + ge_count) / (iters + 1.0)
     counts, edges = np.histogram(r_rand, bins=20)
 
@@ -657,13 +766,84 @@ def costes_randomization(
         "r_obs": _clean_float(r_obs),
         "r_rand_mean": _clean_float(float(np.mean(r_rand))),
         "r_rand_sd": _clean_float(float(np.std(r_rand))),
+        "costes_p": _clean_float(costes_p, 4),
         "p_value": _clean_float(p_value),
-        "jacop_pct": round(100.0 * lt_count / iters, 2),
+        "jacop_pct": round(100.0 * costes_p, 2),
         "iterations": iters,
         "block_size": bs,
+        "psf_px": round(eff_psf, 2),
         "hist_edges": [round(float(v), 5) for v in edges],
         "hist_counts": [int(c) for c in counts],
     }
+
+
+def suggest_psf_px(file_rec: dict[str, Any] | None, ch_a: int = 0, ch_b: int = 1) -> float | None:
+    """Estimate optical PSF width in pixels from voxel size, objective NA, and emission nm."""
+    if not file_rec:
+        return None
+    voxel = file_rec.get("voxel_um") or []
+    um_per_px = float(voxel[0]) if voxel and voxel[0] and file_rec.get("calibrated") is not False else 0.0
+    na = float(file_rec.get("na") or 0.0)
+    if um_per_px <= 0.0 or na <= 0.0:
+        return None
+    channels = file_rec.get("channels") or []
+    ems = [float(channels[i]["emission_nm"]) for i in (ch_a, ch_b) if 0 <= i < len(channels) and channels[i].get("emission_nm")]
+    em_nm = sum(ems) / len(ems) if ems else 520.0
+    psf_um = 0.61 * (em_nm / 1000.0) / na
+    return round(max(1.5, min(25.0, psf_um / um_per_px)), 1)
+
+
+def diagnose_warnings(
+    a: np.ndarray,
+    b: np.ndarray,
+    reg: dict[str, Any],
+    thr: dict[str, Any],
+    has_mask: bool,
+) -> list[dict[str, Any]]:
+    """Generate Coloc 2 diagnostic warnings (high y-intercept, negative r, non-convergence, saturation, large background)."""
+    warnings: list[dict[str, Any]] = []
+    r_val = reg.get("r")
+    if r_val is not None and r_val <= 0.0:
+        warnings.append({"code": "negative_correlation", "severity": "info"})
+
+    if thr.get("method_requested") in ("bisection", "costes") and thr.get("costes_converged") is False:
+        warnings.append({"code": "threshold_not_converged", "severity": "warning", "fallback": thr.get("method_used")})
+
+    intercept = reg.get("tls_intercept")
+    mean_b = float(np.mean(b)) if b.size else 0.0
+    if intercept is not None and abs(mean_b) > 1e-6:
+        ratio = abs(float(intercept)) / abs(mean_b)
+        if ratio > 0.05 and r_val is not None and r_val > 0.1:
+            warnings.append(
+                {
+                    "code": "y_intercept_high",
+                    "severity": "warning",
+                    "ratio": round(ratio, 3),
+                    "intercept": round(float(intercept), 2),
+                }
+            )
+
+    def sat_pct(arr: np.ndarray) -> float:
+        if arr.size < 4:
+            return 0.0
+        mx = float(np.max(arr))
+        for ceil in (255.0, 4095.0, 65535.0):
+            if abs(mx - ceil) <= 0.5:
+                return 100.0 * float(np.mean(arr >= ceil - 0.5))
+        return 0.0
+
+    sa = sat_pct(a)
+    sb = sat_pct(b)
+    if sa >= 1.0 or sb >= 1.0:
+        warnings.append({"code": "saturated_pixels", "severity": "warning", "pct_a": round(sa, 2), "pct_b": round(sb, 2)})
+
+    if not has_mask and a.size > 0:
+        a_lo, b_lo = float(np.min(a)), float(np.min(b))
+        bg_frac = float(np.mean((a <= a_lo + 1e-6) & (b <= b_lo + 1e-6)))
+        if bg_frac >= 0.65:
+            warnings.append({"code": "zero_heavy_background", "severity": "info", "pct": round(100.0 * bg_frac, 1)})
+
+    return warnings
 
 
 def cytofluorogram_hist(a: np.ndarray, b: np.ndarray, bins: int = 128) -> dict[str, Any]:
@@ -809,6 +989,7 @@ def sample_line_profile(
             "pearson_r": _clean_float(reg["r"]),
             "r2": _clean_float(reg["r2"]),
             "spearman_rho": _clean_float(spearman_rho(pa, pb)),
+            "kendall_tau": _clean_float(kendall_tau(pa, pb)),
             "overlap_r": _clean_float(ov["overlap_r"]),
             "manders_m1": _clean_float(ms["manders_m1"]),
             "manders_m2": _clean_float(ms["manders_m2"]),
@@ -840,7 +1021,7 @@ def analyze_region(
     params: ColocParams,
     um_per_px: float | None = None,
 ) -> dict[str, Any]:
-    """Run the full JACoP colocalization suite on the whole image or a masked ROI."""
+    """Run the full Fiji Coloc 2 suite on the whole image or a masked ROI."""
     if mask is not None:
         sel = np.asarray(mask, dtype=bool)
         if params.zero_zero_exclude:
@@ -861,10 +1042,12 @@ def analyze_region(
             "pixel_count": int(a.size),
             "error": "Region contains too few pixels.",
             "metrics": {k: None for k in KEY_METRICS},
+            "warnings": [],
         }
 
     reg = pearson_and_regression(a, b)
     rho = spearman_rho(a, b)
+    tau = kendall_tau(a, b)
     ov = manders_overlap(a, b)
     thr = compute_thresholds(a, b, params)
     ta = float(thr["ta"])
@@ -872,7 +1055,9 @@ def analyze_region(
     ms = manders_split(a, b, ta, tb)
 
     above_mask = (a > ta) & (b > tb)
+    below_mask = (a <= ta) | (b <= tb)
     reg_above = pearson_and_regression(a[above_mask], b[above_mask]) if int(above_mask.sum()) >= 3 else {"r": None}
+    reg_below = pearson_and_regression(a[below_mask], b[below_mask]) if int(below_mask.sum()) >= 3 else {"r": None}
     ica = li_ica(a, b)
     cyto = cytofluorogram_hist(a, b, bins=params.cyto_bins)
     ccf = van_steensel_ccf(plane_a, plane_b, mask, params.ccf_max_shift, um_per_px) if params.compute_ccf else None
@@ -881,6 +1066,7 @@ def analyze_region(
             plane_a,
             plane_b,
             mask,
+            psf_px=params.psf_px,
             block_size=params.costes_block_size,
             iterations=params.costes_rand_iterations,
             um_per_px=um_per_px,
@@ -888,12 +1074,15 @@ def analyze_region(
         if params.compute_costes_rand
         else None
     )
+    warnings = diagnose_warnings(a, b, reg, thr, has_mask=mask is not None)
 
     metrics = {
         "pearson_r": _clean_float(reg["r"]),
         "pearson_r_above": _clean_float(reg_above["r"]),
+        "pearson_r_below": _clean_float(reg_below["r"]),
         "r2": _clean_float(reg["r2"]),
         "spearman_rho": _clean_float(rho),
+        "kendall_tau": _clean_float(tau),
         "overlap_r": _clean_float(ov["overlap_r"]),
         "k1": _clean_float(ov["k1"]),
         "k2": _clean_float(ov["k2"]),
@@ -921,8 +1110,9 @@ def analyze_region(
             "ta": _clean_float(ta, 4),
             "tb": _clean_float(tb, 4),
             "costes_converged": thr["costes_converged"],
-            "r_below": _clean_float(thr["r_below"]),
+            "r_below": _clean_float(thr["r_below"]) if thr.get("r_below") is not None else _clean_float(reg_below["r"]),
         },
+        "warnings": warnings,
         "cytofluorogram": cyto,
         "ica": ica,
         "ccf": ccf,

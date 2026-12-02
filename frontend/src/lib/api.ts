@@ -617,7 +617,7 @@ export const EDU_DEFAULTS: EduParams = {
 /** EdU parameters that only reclassify nuclei (no new segmentation). */
 export const EDU_CLASSIFY_KEYS = ["count_mode", "edu_method", "edu_threshold", "edu_scope"] as const;
 
-export type ColocThresholdMethod = "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
+export type ColocThresholdMethod = "bisection" | "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
 export type ColocProfileScale = "raw" | "8bit" | "normalized";
 export type ColocFigureFormat = "png" | "jpg" | "tiff" | "svg" | "pdf";
 export type ColocChartKind = "line_profile" | "cytofluorogram" | "ica" | "ccf" | "group_summary" | "composite";
@@ -638,6 +638,7 @@ export interface ColocParams {
   ccf_max_shift: number;
   compute_costes_rand: boolean;
   costes_rand_iterations: number;
+  psf_px: number;
   costes_block_size: number;
   cyto_bins: number;
   line_width: number;
@@ -650,7 +651,7 @@ export const COLOC_DEFAULTS: ColocParams = {
   profile_channels: null,
   background_subtract: false,
   background_radius: 0,
-  threshold_method: "costes",
+  threshold_method: "bisection",
   threshold_a: 0,
   threshold_b: 0,
   threshold_percentile: 50,
@@ -658,7 +659,8 @@ export const COLOC_DEFAULTS: ColocParams = {
   compute_ccf: true,
   ccf_max_shift: 20,
   compute_costes_rand: false,
-  costes_rand_iterations: 200,
+  costes_rand_iterations: 100,
+  psf_px: 3,
   costes_block_size: 0,
   cyto_bins: 128,
   line_width: 1,
@@ -668,8 +670,10 @@ export const COLOC_DEFAULTS: ColocParams = {
 export interface ColocMetrics {
   pearson_r: number | null;
   pearson_r_above: number | null;
+  pearson_r_below: number | null;
   r2: number | null;
   spearman_rho: number | null;
+  kendall_tau: number | null;
   overlap_r: number | null;
   k1: number | null;
   k2: number | null;
@@ -727,13 +731,26 @@ export interface ColocRandomization {
   r_obs: number | null;
   r_rand_mean?: number | null;
   r_rand_sd?: number | null;
+  costes_p?: number | null;
   p_value: number | null;
   jacop_pct?: number | null;
   iterations: number;
   block_size: number;
+  psf_px?: number;
   hist_edges?: number[];
   hist_counts?: number[];
   error?: string;
+}
+
+export interface ColocWarning {
+  code: "y_intercept_high" | "negative_correlation" | "threshold_not_converged" | "saturated_pixels" | "zero_heavy_background" | string;
+  severity: "warning" | "info";
+  ratio?: number;
+  intercept?: number;
+  pct?: number;
+  pct_a?: number;
+  pct_b?: number;
+  fallback?: string;
 }
 
 export interface ColocRegionResult {
@@ -743,6 +760,7 @@ export interface ColocRegionResult {
   error?: string;
   metrics: ColocMetrics;
   thresholds?: ColocThresholds;
+  warnings?: ColocWarning[];
   cytofluorogram?: ColocCytofluorogram;
   ica?: ColocIca;
   ccf?: ColocCcf | null;
@@ -843,6 +861,7 @@ export interface ColocResult {
   lines: ColocLine[];
   rois: ColocRoi[];
   plot_style: Partial<ColocPlotStyle>;
+  suggested_psf_px?: number | null;
   error: string | null;
   analyzed_at: number | null;
   params?: ColocParams;
@@ -1198,7 +1217,7 @@ export async function fetchColocTable(
 
 export async function runCostesRandomization(
   id: string,
-  body: { file_id: string; roi_id?: string | null; iterations?: number; block_size?: number },
+  body: { file_id: string; roi_id?: string | null; iterations?: number; psf_px?: number; block_size?: number },
 ): Promise<ColocRandomization> {
   return json(await send(`/api/analyses/${id}/coloc/randomization`, "POST", body));
 }
