@@ -213,3 +213,50 @@ def test_plot_renderer_all_formats(fmt, magic):
     }
     body, _, _ = coloc_plot.render_figure("group_summary", summary_payload, style, fmt)
     assert len(body) > 200
+
+
+def test_auto_default_line_smoothing_and_serif_plot():
+    a, b = _synth_correlated(64, 64)
+    # Add high-frequency jitter along horizontal middle row
+    rng = np.random.default_rng(7)
+    a_noisy = a + rng.normal(0.0, 8.0, size=a.shape).astype(np.float32)
+    b_noisy = b + rng.normal(0.0, 8.0, size=b.shape).astype(np.float32)
+
+    default_ln = coloc.auto_default_line([a_noisy, b_noisy], 0, 1, um_per_px=0.2)
+    assert default_ln["id"] == "l_auto"
+    assert default_ln["name"] == "L1"
+    assert len(default_ln["points"]) == 2
+    assert default_ln["smooth"] == pytest.approx(1.0, abs=0.05)
+
+    pts = default_ln["points"]
+    lp_raw = coloc.sample_line_profile(
+        [a_noisy, b_noisy],
+        [{"name": "red", "color": [220, 38, 38]}, {"name": "Green", "color": [22, 163, 74]}],
+        [0, 1],
+        pts,
+        um_per_px=0.2,
+        line_width=1,
+        smooth=0.0,
+    )
+    lp_smooth = coloc.sample_line_profile(
+        [a_noisy, b_noisy],
+        [{"name": "red", "color": [220, 38, 38]}, {"name": "Green", "color": [22, 163, 74]}],
+        [0, 1],
+        pts,
+        um_per_px=0.2,
+        line_width=1,
+        smooth=1.5,
+    )
+    assert lp_smooth["smooth"] == pytest.approx(1.5, abs=0.01)
+    diff_raw = np.std(np.diff(lp_raw["channels"][0]["values"]))
+    diff_smooth = np.std(np.diff(lp_smooth["channels"][0]["values"]))
+    assert diff_smooth < diff_raw
+
+    serif_style = coloc_plot.PlotStyle(title="Test", font_family="serif")
+    for fmt, magic in (("png", b"\x89PNG"), ("svg", b"<svg")):
+        body, _, ext = coloc_plot.render_figure("line_profile", {"line_profile": lp_smooth}, serif_style, fmt)
+        assert ext == fmt
+        if fmt == "svg":
+            assert magic in body[:512]
+        else:
+            assert body.startswith(magic)

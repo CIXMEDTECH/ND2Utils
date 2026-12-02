@@ -216,13 +216,16 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     aid = created.json()["id"]
     assert created.json()["type"] == "coloc"
 
-    # Preview before running (default Bisection threshold regression)
+    # Preview before running (default Bisection threshold regression + auto default line)
     prev = client.post(
         f"/api/analyses/{aid}/preview",
         json={"file_id": f_ctrl["id"], "params": {"threshold_method": "bisection"}},
     )
     assert prev.status_code == 200, prev.text
-    g_prev = prev.json()["global"]
+    prev_body = prev.json()
+    assert len(prev_body["lines"]) >= 1
+    assert len(prev_body["line_profiles"]) >= 1
+    g_prev = prev_body["global"]
     assert g_prev["thresholds"]["method_used"] == "bisection"
     assert g_prev["metrics"]["pearson_r"] > 0.9
     assert g_prev["metrics"]["kendall_tau"] is not None

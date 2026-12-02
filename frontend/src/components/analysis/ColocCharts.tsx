@@ -129,6 +129,7 @@ export function PrismLineProfileSvg({
       <svg
         viewBox={`0 0 ${w} ${h}`}
         className="w-full select-none"
+        style={{ fontFamily: style.font_family === "serif" ? "'Times New Roman', Georgia, serif" : undefined }}
         role="img"
         aria-label={style.title || profile.name}
         onPointerMove={onPointerMove}

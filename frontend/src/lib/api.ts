@@ -773,6 +773,7 @@ export interface ColocLine {
   points: number[][];
   line_width: number;
   scale: ColocProfileScale;
+  smooth?: number;
   channels: number[] | null;
 }
 
@@ -791,6 +792,7 @@ export interface ColocLineProfile {
   length_um: number | null;
   line_width: number;
   scale: ColocProfileScale;
+  smooth?: number;
   distances_px: number[];
   distances_um: number[] | null;
   channels: { index: number; name: string; color: number[]; values: number[]; min: number; max: number; mean: number }[];
@@ -815,6 +817,7 @@ export interface ColocPlotStyle {
   height_in: number;
   dpi: number;
   legend_pos: "outside right" | "upper right" | "upper left" | "none";
+  font_family: "sans" | "serif";
   show_stats: boolean;
   transparent: boolean;
   channel_labels: Record<string, string>;
@@ -839,6 +842,7 @@ export const COLOC_PLOT_STYLE_DEFAULTS: ColocPlotStyle = {
   height_in: 4.2,
   dpi: 300,
   legend_pos: "outside right",
+  font_family: "sans",
   show_stats: false,
   transparent: false,
   channel_labels: {},

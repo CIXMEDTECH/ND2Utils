@@ -78,6 +78,7 @@ def _sanitize_lines(raw_lines: list[dict[str, Any]] | None) -> list[dict[str, An
         lid = str(item.get("id") or f"line_{idx + 1}")[:64]
         lw = max(1, min(21, int(item.get("line_width") or 1)))
         sc = item.get("scale") if item.get("scale") in coloc.PROFILE_SCALES else "raw"
+        sm = round(max(0.0, min(5.0, float(item.get("smooth") or 0.0))), 2)
         chs = [int(c) for c in item["channels"]] if isinstance(item.get("channels"), list) else None
         out.append(
             {
@@ -86,6 +87,7 @@ def _sanitize_lines(raw_lines: list[dict[str, Any]] | None) -> list[dict[str, An
                 "points": pts,
                 "line_width": lw,
                 "scale": sc,
+                "smooth": sm,
                 "channels": chs,
             }
         )
@@ -129,12 +131,17 @@ def compute_preview(
     cache: bool = True,
 ) -> dict[str, Any]:
     prev = analyses.read_result(rec["id"], file_id) or {}
+    has_saved_lines = "lines" in prev
     lines = _sanitize_lines(prev.get("lines"))
     rois = _sanitize_rois(prev.get("rois"))
     plot_style = prev.get("plot_style") or {}
     planes = analyses.load_planes(file_id, file_rec, cache=cache)
     um = analyses.um_per_px(file_rec) or None
-    res = coloc.analyze_image(planes, file_rec.get("channels") or [], params, um, rois=rois, lines=lines)
+    channels_meta = file_rec.get("channels") or []
+    if not has_saved_lines and not lines and len(planes) >= 2:
+        ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
+        lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
+    res = coloc.analyze_image(planes, channels_meta, params, um, rois=rois, lines=lines)
     res.update(
         {
             "lines": lines,
@@ -153,6 +160,7 @@ def prepare_job(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any]) -> 
         "file_id": file_id,
         "file_rec": file_rec,
         "params_dict": params.to_dict(),
+        "has_saved_lines": "lines" in prev,
         "lines": _sanitize_lines(prev.get("lines")),
         "rois": _sanitize_rois(prev.get("rois")),
         "plot_style": prev.get("plot_style") or {},
@@ -170,14 +178,20 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
     try:
         planes = analyses.load_planes(file_id, file_rec, cache=False)
         um = analyses.um_per_px(file_rec) or None
+        channels_meta = file_rec.get("channels") or []
+        lines = job.get("lines") or []
+        if not job.get("has_saved_lines") and not lines and len(planes) >= 2:
+            ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
+            lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
         res = coloc.analyze_image(
             planes,
-            file_rec.get("channels") or [],
+            channels_meta,
             params,
             um,
             rois=job.get("rois") or [],
-            lines=job.get("lines") or [],
+            lines=lines,
         )
+        res["auto_lines"] = lines
         res["error"] = None
         return res
     except Exception as exc:
@@ -188,13 +202,14 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
 def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> None:
     file_id = job["file_id"]
     file_rec = job["file_rec"]
+    auto_lines = res.pop("auto_lines", None)
     res.update(
         {
             "file_id": file_id,
             "name": job["name"],
             "folder": file_rec.get("folder") or "",
             "params": job["params_dict"],
-            "lines": job.get("lines") or [],
+            "lines": auto_lines if auto_lines is not None else (job.get("lines") or []),
             "rois": job.get("rois") or [],
             "plot_style": job.get("plot_style") or {},
             "suggested_psf_px": coloc.suggest_psf_px(file_rec, res.get("channel_a", 0), res.get("channel_b", 1))
@@ -261,6 +276,10 @@ def set_annotations(
     um = analyses.um_per_px(file_rec) or None
     channels_meta = file_rec.get("channels") or []
 
+    if existing is None and lines is None and not clean_lines and len(planes) >= 2:
+        ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
+        clean_lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
+
     if existing and not existing.get("error") and existing.get("global"):
         res = dict(existing)
         ch_a, ch_b, prof_chs = coloc.resolve_channels(channels_meta, len(planes), params)
@@ -294,6 +313,7 @@ def set_annotations(
                     scale=ln["scale"],
                     channel_a=ch_a,
                     channel_b=ch_b,
+                    smooth=ln["smooth"],
                 )
                 lp["id"] = ln["id"]
                 lp["name"] = ln["name"]

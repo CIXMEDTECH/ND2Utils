@@ -280,7 +280,7 @@ export function ColocDetail() {
     fileId: selectedId,
     draft,
     saved,
-    hasResult: Boolean(selected?.analyzed),
+    hasResult: Boolean(selected?.analyzed || result),
     enabled: Boolean(selected),
   });
   const shown = preview.active && preview.preview ? preview.preview : result;
@@ -378,6 +378,7 @@ export function ColocDetail() {
         setResult(resp.result);
         setPlotStyle({ ...COLOC_PLOT_STYLE_DEFAULTS, ...(resp.result.plot_style ?? {}) });
       }
+      if (preview.active) preview.refresh();
       await load();
     } catch (err) {
       setError(detailMessage(err, lang));
@@ -429,8 +430,9 @@ export function ColocDetail() {
       id: nextId("line"),
       name: `L${savedLines.length + 1}`,
       points,
-      line_width: draft?.line_width ?? 1,
+      line_width: draft?.line_width ?? 3,
       scale: draft?.profile_scale ?? "raw",
+      smooth: 1.0,
       channels: draft?.profile_channels ?? null,
     };
     const next = [...savedLines, line];
@@ -438,6 +440,16 @@ export function ColocDetail() {
     setTab("profile");
     setDrawTool("pan");
     void saveAnnotations({ lines: next });
+  }
+
+  function addAutoCenterLine() {
+    const cx = Math.round(imgW / 2);
+    const cy = Math.round(imgH / 2);
+    const half = Math.max(12, Math.round(imgW * 0.2));
+    commitLine([
+      [Math.max(2, cx - half), cy],
+      [Math.min(imgW - 3, cx + half), cy],
+    ]);
   }
 
   function commitRoi(type: "rect" | "ellipse" | "polygon", points: [number, number][]) {
@@ -827,7 +839,7 @@ export function ColocDetail() {
                     title={t(lang, labelKey)}
                   >
                     <Icon size={13} />
-                    <span className="hidden xl:inline">{t(lang, labelKey)}</span>
+                    <span className="hidden sm:inline">{t(lang, labelKey)}</span>
                   </button>
                 ))}
                 {(drawTool === "polyline" || drawTool === "polygon") && polyPts.length >= 2 && (
@@ -870,6 +882,7 @@ export function ColocDetail() {
                   }}
                   className={`absolute inset-0 h-full w-full ${drawTool !== "pan" ? "pointer-events-auto cursor-crosshair" : "pointer-events-none"}`}
                 >
+                  {drawTool !== "pan" && <rect x={0} y={0} width={imgW} height={imgH} fill="transparent" />}
                   {/* Saved ROIs */}
                   {savedRois.map((roi) => {
                     const active = roi.id === activeRoiId;
@@ -1074,6 +1087,29 @@ export function ColocDetail() {
             {/* TAB 1: Line Profile & Direct Prism Figure Export */}
             {tab === "profile" && (
               <div className="grid gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDrawTool("line")}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                      drawTool === "line"
+                        ? "border-sky-400 bg-sky-400 text-slate-950"
+                        : "border-[var(--line-strong)] bg-[var(--bg)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    }`}
+                  >
+                    <LineSegment size={13} />
+                    {t(lang, "colocDrawNewLine")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={addAutoCenterLine}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                  >
+                    <Sparkle size={13} />
+                    {t(lang, "colocAutoLine")}
+                  </button>
+                </div>
+
                 {savedLines.length > 0 ? (
                   <>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1107,9 +1143,9 @@ export function ColocDetail() {
 
                     {activeLine && (
                       <div className="grid gap-1.5 rounded-xl bg-[var(--bg)] p-2.5 text-xs">
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className="grid grid-cols-3 gap-2">
                           <label className="grid gap-1 text-[var(--text-dim)]" title={t(lang, "colocLineWidthHint")}>
-                            <span>{t(lang, "colocLineWidth")} (px)</span>
+                            <span>{t(lang, "colocLineWidth")}</span>
                             <select
                               value={activeLine.line_width}
                               onChange={(e) => {
@@ -1117,7 +1153,7 @@ export function ColocDetail() {
                                 const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, line_width: lw } : l));
                                 void saveAnnotations({ lines: next });
                               }}
-                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-[var(--text)]"
                             >
                               {[1, 2, 3, 5, 7, 10, 15, 21].map((n) => (
                                 <option key={n} value={n}>
@@ -1135,15 +1171,33 @@ export function ColocDetail() {
                                 const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, scale: sc } : l));
                                 void saveAnnotations({ lines: next });
                               }}
-                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-[var(--text)]"
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-[var(--text)]"
                             >
                               <option value="raw">{t(lang, "colocScaleRaw")}</option>
                               <option value="8bit">{t(lang, "colocScale8bit")}</option>
                               <option value="normalized">{t(lang, "colocScaleNorm")}</option>
                             </select>
                           </label>
+                          <label className="grid gap-1 text-[var(--text-dim)]">
+                            <span>{t(lang, "colocSmooth")}</span>
+                            <select
+                              value={activeLine.smooth ?? 0}
+                              onChange={(e) => {
+                                const sm = Number(e.target.value);
+                                const next = savedLines.map((l) => (l.id === activeLine.id ? { ...l, smooth: sm } : l));
+                                void saveAnnotations({ lines: next });
+                              }}
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-[var(--text)]"
+                            >
+                              {[0, 0.8, 1.2, 2.0, 3.0].map((v) => (
+                                <option key={v} value={v}>
+                                  {v === 0 ? "0" : `σ=${v}`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
                         </div>
-                        <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocScaleHint")}</p>
+                        <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocDragEndpointsHint")}</p>
                       </div>
                     )}
 
@@ -1315,6 +1369,15 @@ export function ColocDetail() {
                               <option value="upper right">{t(lang, "colocLegendUpperRight")}</option>
                               <option value="upper left">{t(lang, "colocLegendUpperLeft")}</option>
                               <option value="none">{t(lang, "colocLegendNone")}</option>
+                            </select>
+                            <select
+                              value={plotStyle.font_family}
+                              onChange={(e) => setStyle({ font_family: e.target.value as ColocPlotStyle["font_family"] })}
+                              aria-label={t(lang, "colocFontFamily")}
+                              className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 text-xs text-[var(--text)]"
+                            >
+                              <option value="sans">{t(lang, "colocFontSans")}</option>
+                              <option value="serif">{t(lang, "colocFontSerif")}</option>
                             </select>
                             <label className="inline-flex items-center gap-1.5">
                               <input type="checkbox" checked={plotStyle.show_stats} onChange={(e) => setStyle({ show_stats: e.target.checked })} />

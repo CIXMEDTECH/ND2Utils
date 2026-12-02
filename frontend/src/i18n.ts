@@ -911,6 +911,13 @@ const dict = {
     colocWarnNotConverged: "警告：自动阈值回归未能收敛到 r ≤ 0 的临界点，已回退使用 Otsu 阈值；建议框选更清晰的 ROI 或改用手动阈值。",
     colocWarnSaturated: "警告：检测到过曝饱和像素（会导致相关系数与斜率失真），请在采集时降低曝光或避开过曝区域。",
     colocWarnZeroHeavy: "提示：当前全图背景/极暗像素占比较高，可能抬高整体 r 并干扰背景回归，强烈建议绘制细胞 ROI 后再分析。",
+    colocSmooth: "曲线平滑",
+    colocFontFamily: "字体风格",
+    colocFontSans: "无衬线 (Arial)",
+    colocFontSerif: "衬线 (Times)",
+    colocDrawNewLine: "画新剖面线",
+    colocAutoLine: "自动穿过亮区画线",
+    colocDragEndpointsHint: "提示：拖动图像上的黄色端点可随时微调剖面线位置，或点击“画新剖面线”重画。",
   },
   en: {
     app: "Lucida",
@@ -1822,6 +1829,13 @@ const dict = {
     colocWarnNotConverged: "Warning: auto-threshold regression did not converge to r ≤ 0; fell back to Otsu. Try a tighter cell ROI or manual threshold.",
     colocWarnSaturated: "Warning: saturated pixels detected (≥1% at bit ceiling), which distorts correlation coefficients and regression slope.",
     colocWarnZeroHeavy: "Note: image has a high proportion of dark/zero background pixels; consider drawing an ROI around the cells of interest.",
+    colocSmooth: "Smoothing",
+    colocFontFamily: "Font style",
+    colocFontSans: "Sans (Arial)",
+    colocFontSerif: "Serif (Times)",
+    colocDrawNewLine: "Draw new line",
+    colocAutoLine: "Auto line",
+    colocDragEndpointsHint: "Tip: drag the yellow handles on the image to reposition the line, or click Draw new line.",
   },
 } as const;
 

@@ -881,6 +881,55 @@ def _to_8bit_factor(plane: np.ndarray) -> tuple[float, float]:
     return lo, hi
 
 
+def auto_default_line(
+    planes: list[np.ndarray],
+    ch_a: int,
+    ch_b: int,
+    um_per_px: float | None = None,
+) -> dict[str, Any]:
+    """Place a default horizontal profile line across the image's brightest fluorescent region."""
+    pa = np.asarray(planes[ch_a], dtype=np.float32)
+    pb = np.asarray(planes[ch_b], dtype=np.float32)
+    h, w = pa.shape[-2], pa.shape[-1]
+
+    def norm01(arr: np.ndarray) -> np.ndarray:
+        lo = float(np.percentile(arr, 1.0)) if arr.size > 16 else float(np.min(arr))
+        hi = float(np.percentile(arr, 99.8)) if arr.size > 16 else float(np.max(arr))
+        return np.clip((arr - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+
+    comb = norm01(pa) + norm01(pb)
+    thr = float(np.percentile(comb, 95.0)) if comb.size > 16 else float(np.max(comb))
+    ys, xs = np.where(comb >= thr)
+    if ys.size > 0 and thr > 0:
+        cy = float(np.median(ys))
+        cx = float(np.median(xs))
+    else:
+        cy = h / 2.0
+        cx = w / 2.0
+
+    cy = max(2.0, min(max(2.0, h - 3.0), cy))
+    if um_per_px and um_per_px > 0:
+        half = min(w * 0.28, max(20.0, 10.0 / um_per_px))
+    else:
+        half = w * 0.22
+    half = max(8.0, min(half, w * 0.45))
+
+    x0 = max(2.0, cx - half)
+    x1 = min(max(4.0, w - 3.0), x0 + 2.0 * half)
+    if x1 - x0 < 2.0 * half and x1 >= w - 3.0:
+        x0 = max(2.0, x1 - 2.0 * half)
+
+    return {
+        "id": "l_auto",
+        "name": "L1",
+        "points": [[round(x0, 1), round(cy, 1)], [round(x1, 1), round(cy, 1)]],
+        "line_width": 3,
+        "scale": "raw",
+        "smooth": 1.0,
+        "channels": None,
+    }
+
+
 def sample_line_profile(
     planes: list[np.ndarray],
     channels_meta: list[dict[str, Any]],
@@ -891,6 +940,7 @@ def sample_line_profile(
     scale: str = "raw",
     channel_a: int = 0,
     channel_b: int = 1,
+    smooth: float = 0.0,
 ) -> dict[str, Any]:
     """Sample multi-channel intensity profiles along a straight line or polyline."""
     if len(points) < 2:
@@ -947,6 +997,7 @@ def sample_line_profile(
         prof_raw = sampled.reshape(n, lw).mean(axis=1)
         raw_by_idx[idx] = prof_raw
 
+    smooth_sigma = max(0.0, min(5.0, float(smooth or 0.0)))
     for idx in channel_indices:
         if idx not in raw_by_idx:
             continue
@@ -960,6 +1011,8 @@ def sample_line_profile(
             vals = (prof_raw - vmin) / max(vmax - vmin, 1e-9) * 100.0
         else:
             vals = prof_raw
+        if smooth_sigma > 0.0 and vals.size >= 4:
+            vals = ndimage.gaussian_filter1d(vals.astype(np.float64), sigma=smooth_sigma, mode="nearest")
 
         meta = channels_meta[idx] if idx < len(channels_meta) else {}
         channels_out.append(
@@ -1007,6 +1060,7 @@ def sample_line_profile(
         "length_um": round(total_len * um_per_px, 4) if um_per_px else None,
         "line_width": lw,
         "scale": scale_mode,
+        "smooth": round(smooth_sigma, 2),
         "distances_px": dist_px,
         "distances_um": dist_um,
         "channels": channels_out,
@@ -1170,6 +1224,7 @@ def analyze_image(
             use_chs = prof_chs
         lw = int(ln.get("line_width") or params.line_width or 1)
         sc = str(ln.get("scale") or params.profile_scale or "raw")
+        sm = float(ln.get("smooth") or 0.0)
         try:
             lp = sample_line_profile(
                 prof_source,
@@ -1181,6 +1236,7 @@ def analyze_image(
                 scale=sc,
                 channel_a=ch_a,
                 channel_b=ch_b,
+                smooth=sm,
             )
             lp["id"] = lid
             lp["name"] = str(ln.get("name") or lid)

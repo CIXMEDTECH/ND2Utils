@@ -24,6 +24,7 @@ matplotlib.rcParams["svg.fonttype"] = "none"
 matplotlib.rcParams["pdf.fonttype"] = 42
 matplotlib.rcParams["font.family"] = "sans-serif"
 matplotlib.rcParams["font.sans-serif"] = ["Arial", "Helvetica", "PingFang SC", "Noto Sans CJK SC", "DejaVu Sans"]
+matplotlib.rcParams["font.serif"] = ["Times New Roman", "Georgia", "Songti SC", "Noto Serif CJK SC", "DejaVu Serif"]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 import numpy as np
@@ -36,6 +37,7 @@ from PIL import Image
 
 FIGURE_FORMATS = ("png", "jpg", "tiff", "svg", "pdf")
 LEGEND_POSITIONS = ("outside right", "upper right", "upper left", "none")
+FONT_FAMILIES = ("sans", "serif")
 
 
 @dataclass
@@ -57,6 +59,7 @@ class PlotStyle:
     height_in: float = 4.2
     dpi: int = 300
     legend_pos: str = "outside right"
+    font_family: str = "sans"
     show_stats: bool = False
     transparent: bool = False
     channel_labels: dict[str, str] = field(default_factory=dict)
@@ -71,6 +74,8 @@ class PlotStyle:
                 setattr(out, key, str(raw[key])[:160])
         if raw.get("legend_pos") in LEGEND_POSITIONS:
             out.legend_pos = raw["legend_pos"]
+        if raw.get("font_family") in FONT_FAMILIES:
+            out.font_family = raw["font_family"]
         for key in ("show_stats", "transparent"):
             if key in raw and raw[key] is not None:
                 setattr(out, key, bool(raw[key]))
@@ -168,8 +173,10 @@ def _apply_prism_axes(ax, style: PlotStyle) -> None:
         labelsize=style.font_size - 1.0,
         pad=5,
     )
+    ff = "serif" if style.font_family == "serif" else "sans-serif"
     for lbl in ax.get_xticklabels() + ax.get_yticklabels():
         lbl.set_fontweight("bold")
+        lbl.set_fontfamily(ff)
     if style.x_step and style.x_step > 0:
         ax.xaxis.set_major_locator(MultipleLocator(style.x_step))
     if style.y_step and style.y_step > 0:
@@ -182,11 +189,13 @@ def _apply_legend(ax, style: PlotStyle) -> None:
     handles, labels = ax.get_legend_handles_labels()
     if not handles:
         return
+    ff = "serif" if style.font_family == "serif" else "sans-serif"
     kw = {
         "frameon": False,
         "fontsize": max(8.0, style.font_size - 1.0),
         "handlelength": 1.6,
         "handletextpad": 0.6,
+        "prop": {"family": ff, "size": max(8.0, style.font_size - 1.0)},
     }
     if style.legend_pos == "outside right":
         ax.legend(loc="upper left", bbox_to_anchor=(1.02, 0.98), borderaxespad=0.0, **kw)
@@ -232,14 +241,15 @@ def draw_line_profile(ax, line_profile: dict[str, Any], style: PlotStyle) -> Non
         top = max(all_y)
         ax.set_ylim(0.0, 105.0 if line_profile.get("scale") == "normalized" else max(1.0, top * 1.1))
 
+    ff = "serif" if style.font_family == "serif" else "sans-serif"
     default_x = "Distance (µm)" if is_um else "Distance (px)"
     scale = line_profile.get("scale")
     default_y = "Intensity (%)" if scale == "normalized" else "Fluorescence intensity"
-    ax.set_xlabel(style.x_label or default_x, fontsize=style.font_size + 0.5, fontweight="bold", labelpad=8, color="#000000")
-    ax.set_ylabel(style.y_label or default_y, fontsize=style.font_size + 0.5, fontweight="bold", labelpad=8, color="#000000")
+    ax.set_xlabel(style.x_label or default_x, fontsize=style.font_size + 0.5, fontweight="bold", fontfamily=ff, labelpad=8, color="#000000")
+    ax.set_ylabel(style.y_label or default_y, fontsize=style.font_size + 0.5, fontweight="bold", fontfamily=ff, labelpad=8, color="#000000")
 
     if style.title:
-        ax.set_title(style.title, fontsize=style.font_size + 2.0, fontweight="bold", pad=14, color="#000000")
+        ax.set_title(style.title, fontsize=style.font_size + 2.0, fontweight="bold", fontfamily=ff, pad=14, color="#000000")
 
     if style.show_stats:
         m = line_profile.get("metrics") or {}
