@@ -71,6 +71,7 @@ class ColocParams:
     cyto_bins: int = 128
     line_width: int = 1
     profile_scale: str = "raw"
+    um_per_px_override: float | None = None
 
     _CHOICES = {
         "threshold_method": THRESHOLD_METHODS,
@@ -131,6 +132,14 @@ class ColocParams:
             setattr(out, key, int(round(num)) if integer else num)
         if "psf_px" not in raw and out.costes_block_size > 0:
             out.psf_px = float(max(1.0, min(50.0, out.costes_block_size)))
+        raw_um = raw.get("um_per_px_override")
+        if raw_um is not None and raw_um != "":
+            try:
+                um_val = float(raw_um)
+                if math.isfinite(um_val) and um_val > 0:
+                    out.um_per_px_override = round(max(1e-4, min(100.0, um_val)), 6)
+            except (TypeError, ValueError):
+                pass
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -886,8 +895,18 @@ def auto_default_line(
     ch_a: int,
     ch_b: int,
     um_per_px: float | None = None,
+    *,
+    length_um: float | None = None,
+    length_px: float | None = None,
+    angle_deg: float = 0.0,
+    line_width: int = 3,
+    scale: str = "raw",
+    smooth: float = 1.0,
+    channels: list[int] | None = None,
+    line_id: str = "l_auto",
+    name: str = "L1",
 ) -> dict[str, Any]:
-    """Place a default horizontal profile line across the image's brightest fluorescent region."""
+    """Place a smart profile line centered on this image's own brightest colocalized region."""
     pa = np.asarray(planes[ch_a], dtype=np.float32)
     pb = np.asarray(planes[ch_b], dtype=np.float32)
     h, w = pa.shape[-2], pa.shape[-1]
@@ -897,36 +916,72 @@ def auto_default_line(
         hi = float(np.percentile(arr, 99.8)) if arr.size > 16 else float(np.max(arr))
         return np.clip((arr - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
 
-    comb = norm01(pa) + norm01(pb)
-    thr = float(np.percentile(comb, 95.0)) if comb.size > 16 else float(np.max(comb))
-    ys, xs = np.where(comb >= thr)
-    if ys.size > 0 and thr > 0:
-        cy = float(np.median(ys))
-        cx = float(np.median(xs))
+    na = norm01(pa)
+    nb = norm01(pb)
+    score = 0.65 * np.sqrt(na * nb) + 0.35 * 0.5 * (na + nb)
+    sigma = max(2.0, min(h, w) / 64.0)
+    blurred = ndimage.gaussian_filter(score, sigma=sigma)
+    if float(np.max(blurred)) > 1e-6:
+        idx_y, idx_x = np.unravel_index(int(np.argmax(blurred)), blurred.shape)
+        cy, cx = float(idx_y), float(idx_x)
     else:
-        cy = h / 2.0
-        cx = w / 2.0
+        cy, cx = h / 2.0, w / 2.0
 
-    cy = max(2.0, min(max(2.0, h - 3.0), cy))
-    if um_per_px and um_per_px > 0:
-        half = min(w * 0.28, max(20.0, 10.0 / um_per_px))
+    if length_um is not None and length_um > 0 and um_per_px and um_per_px > 0:
+        target_len = float(length_um) / float(um_per_px)
+    elif length_px is not None and length_px > 0:
+        target_len = float(length_px)
+    elif um_per_px and um_per_px > 0:
+        target_len = min(w * 0.56, max(40.0, 20.0 / um_per_px))
     else:
-        half = w * 0.22
-    half = max(8.0, min(half, w * 0.45))
+        target_len = w * 0.44
 
-    x0 = max(2.0, cx - half)
-    x1 = min(max(4.0, w - 3.0), x0 + 2.0 * half)
-    if x1 - x0 < 2.0 * half and x1 >= w - 3.0:
-        x0 = max(2.0, x1 - 2.0 * half)
+    rad = math.radians(float(angle_deg))
+    ux, uy = math.cos(rad), math.sin(rad)
+    min_x, max_x = 1.0, max(1.0, w - 2.0)
+    min_y, max_y = 1.0, max(1.0, h - 2.0)
+    span_x = (max_x - min_x) / abs(ux) if abs(ux) > 1e-6 else float("inf")
+    span_y = (max_y - min_y) / abs(uy) if abs(uy) > 1e-6 else float("inf")
+    max_len = max(1.0, min(span_x, span_y))
+    use_len = max(min(4.0, max_len), min(target_len, max_len))
+    half = use_len / 2.0
+
+    x0, x1 = cx - ux * half, cx + ux * half
+    y0, y1 = cy - uy * half, cy + uy * half
+
+    min_xs, max_xs = min(x0, x1), max(x0, x1)
+    if min_xs < min_x:
+        shift_x = min_x - min_xs
+        x0 += shift_x
+        x1 += shift_x
+    elif max_xs > max_x:
+        shift_x = max_xs - max_x
+        x0 -= shift_x
+        x1 -= shift_x
+
+    min_ys, max_ys = min(y0, y1), max(y0, y1)
+    if min_ys < min_y:
+        shift_y = min_y - min_ys
+        y0 += shift_y
+        y1 += shift_y
+    elif max_ys > max_y:
+        shift_y = max_ys - max_y
+        y0 -= shift_y
+        y1 -= shift_y
+
+    x0 = max(0.0, min(max(0.0, w - 1.0), x0))
+    x1 = max(0.0, min(max(0.0, w - 1.0), x1))
+    y0 = max(0.0, min(max(0.0, h - 1.0), y0))
+    y1 = max(0.0, min(max(0.0, h - 1.0), y1))
 
     return {
-        "id": "l_auto",
-        "name": "L1",
-        "points": [[round(x0, 1), round(cy, 1)], [round(x1, 1), round(cy, 1)]],
-        "line_width": 3,
-        "scale": "raw",
-        "smooth": 1.0,
-        "channels": None,
+        "id": line_id,
+        "name": name,
+        "points": [[round(x0, 1), round(y0, 1)], [round(x1, 1), round(y1, 1)]],
+        "line_width": max(1, min(21, int(line_width))),
+        "scale": scale if scale in PROFILE_SCALES else "raw",
+        "smooth": round(max(0.0, min(5.0, float(smooth))), 2),
+        "channels": channels,
     }
 
 

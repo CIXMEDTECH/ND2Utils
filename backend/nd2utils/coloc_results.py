@@ -123,6 +123,13 @@ def _sanitize_rois(raw_rois: list[dict[str, Any]] | None) -> list[dict[str, Any]
     return out
 
 
+def effective_um_per_px(file_rec: dict[str, Any], params: coloc.ColocParams | None = None) -> float | None:
+    if params is not None and params.um_per_px_override is not None and params.um_per_px_override > 0:
+        return float(params.um_per_px_override)
+    um = analyses.um_per_px(file_rec)
+    return float(um) if um and um > 0 else None
+
+
 def compute_preview(
     rec: dict[str, Any],
     file_id: str,
@@ -131,19 +138,17 @@ def compute_preview(
     cache: bool = True,
 ) -> dict[str, Any]:
     prev = analyses.read_result(rec["id"], file_id) or {}
-    has_saved_lines = "lines" in prev
     lines = _sanitize_lines(prev.get("lines"))
     rois = _sanitize_rois(prev.get("rois"))
     plot_style = prev.get("plot_style") or {}
     planes = analyses.load_planes(file_id, file_rec, cache=cache)
-    um = analyses.um_per_px(file_rec) or None
+    um = effective_um_per_px(file_rec, params)
     channels_meta = file_rec.get("channels") or []
-    if not has_saved_lines and not lines and len(planes) >= 2:
-        ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
-        lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
     res = coloc.analyze_image(planes, channels_meta, params, um, rois=rois, lines=lines)
     res.update(
         {
+            "file_id": file_id,
+            "file_um_per_px": (analyses.um_per_px(file_rec) or None),
             "lines": lines,
             "rois": rois,
             "plot_style": plot_style,
@@ -160,7 +165,6 @@ def prepare_job(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any]) -> 
         "file_id": file_id,
         "file_rec": file_rec,
         "params_dict": params.to_dict(),
-        "has_saved_lines": "lines" in prev,
         "lines": _sanitize_lines(prev.get("lines")),
         "rois": _sanitize_rois(prev.get("rois")),
         "plot_style": prev.get("plot_style") or {},
@@ -177,12 +181,9 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
     file_rec = job["file_rec"]
     try:
         planes = analyses.load_planes(file_id, file_rec, cache=False)
-        um = analyses.um_per_px(file_rec) or None
+        um = effective_um_per_px(file_rec, params)
         channels_meta = file_rec.get("channels") or []
         lines = job.get("lines") or []
-        if not job.get("has_saved_lines") and not lines and len(planes) >= 2:
-            ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
-            lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
         res = coloc.analyze_image(
             planes,
             channels_meta,
@@ -191,7 +192,6 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
             rois=job.get("rois") or [],
             lines=lines,
         )
-        res["auto_lines"] = lines
         res["error"] = None
         return res
     except Exception as exc:
@@ -202,14 +202,14 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
 def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> None:
     file_id = job["file_id"]
     file_rec = job["file_rec"]
-    auto_lines = res.pop("auto_lines", None)
     res.update(
         {
             "file_id": file_id,
+            "file_um_per_px": (analyses.um_per_px(file_rec) or None),
             "name": job["name"],
             "folder": file_rec.get("folder") or "",
             "params": job["params_dict"],
-            "lines": auto_lines if auto_lines is not None else (job.get("lines") or []),
+            "lines": job.get("lines") or [],
             "rois": job.get("rois") or [],
             "plot_style": job.get("plot_style") or {},
             "suggested_psf_px": coloc.suggest_psf_px(file_rec, res.get("channel_a", 0), res.get("channel_b", 1))
@@ -273,12 +273,8 @@ def set_annotations(
     style_obj = coloc_plot.PlotStyle.from_dict(plot_style if plot_style is not None else (existing or {}).get("plot_style"))
 
     planes = analyses.load_planes(file_id, file_rec, cache=True)
-    um = analyses.um_per_px(file_rec) or None
+    um = effective_um_per_px(file_rec, params)
     channels_meta = file_rec.get("channels") or []
-
-    if existing is None and lines is None and not clean_lines and len(planes) >= 2:
-        ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
-        clean_lines = [coloc.auto_default_line(planes, ch_a, ch_b, um)]
 
     if existing and not existing.get("error") and existing.get("global"):
         res = dict(existing)
@@ -326,6 +322,7 @@ def set_annotations(
     res.update(
         {
             "file_id": file_id,
+            "file_um_per_px": (analyses.um_per_px(file_rec) or None),
             "name": file_rec.get("name"),
             "folder": file_rec.get("folder") or "",
             "params": params.to_dict(),
@@ -512,7 +509,7 @@ def overlay_rgb(rec: dict[str, Any], owner_id: str, file_id: str, res: dict[str,
             draw.line(pts, fill=(250, 204, 21), width=lw + 1)
             draw.text((pts[0][0] + 4, max(2.0, pts[0][1] - 18)), str(ln.get("name") or f"L{idx + 1}"), fill=(250, 204, 21), font=font)
 
-    um = analyses.um_per_px(file_rec)
+    um = effective_um_per_px(file_rec, analyses.file_params(rec, file_id)) or 0.0
     sb = scalebar.auto_scale_um(um, w, file_rec.get("magnification"), file_rec.get("zoom")) if um > 0 else None
     if sb:
         bar_um, bar_px = sb
@@ -721,6 +718,7 @@ def prism_table(
     roi_id: str | None = None,
     metric: str = "pearson_r",
     fmt: str = "csv",
+    distance_unit: str | None = None,
 ) -> tuple[bytes, str, str, str]:
     """Generate Prism-ready CSV/TSV tables. Returns (bytes, mime, ext, filename)."""
     if kind == "line_profile":
@@ -733,9 +731,11 @@ def prism_table(
         lp = profiles.get(line_id) if line_id else next(iter(profiles.values()))
         if not lp:
             raise ValueError("Line profile not found.")
-        dist = lp.get("distances_um") or lp.get("distances_px") or []
-        dist_hdr = "Distance (um)" if lp.get("distances_um") else "Distance (px)"
         style = coloc_plot.PlotStyle.from_dict(res.get("plot_style"))
+        unit = distance_unit if distance_unit in coloc_plot.DISTANCE_UNITS else style.distance_unit
+        use_um = (unit != "px") and bool(lp.get("distances_um"))
+        dist = (lp.get("distances_um") if use_um else lp.get("distances_px")) or []
+        dist_hdr = "Distance (um)" if use_um else "Distance (px)"
         chs = lp.get("channels") or []
         headers = [dist_hdr] + [coloc_plot._resolve_channel_label(int(c["index"]), str(c["name"]), style) for c in chs]  # noqa: SLF001
         rows: list[list[Any]] = [headers]
@@ -782,12 +782,14 @@ def prism_table(
         stem = Path(str(res.get("name") or file_id)).stem
         if kind == "ccf":
             ccf = region.get("ccf") or {}
-            pxs = ccf.get("shifts_px") or []
-            ums = ccf.get("shifts_um")
+            style = coloc_plot.PlotStyle.from_dict(res.get("plot_style"))
+            unit = distance_unit if distance_unit in coloc_plot.DISTANCE_UNITS else style.distance_unit
+            use_um = (unit != "px") and bool(ccf.get("shifts_um"))
+            xs = (ccf.get("shifts_um") if use_um else ccf.get("shifts_px")) or []
             rs = ccf.get("r_values") or []
-            rows = [["Shift_px", "Shift_um", "Pearson_r"]]
-            for i, px in enumerate(pxs):
-                rows.append([px, ums[i] if ums and i < len(ums) else "", rs[i] if i < len(rs) else ""])
+            rows = [["Shift_dx (um)" if use_um else "Shift_dx (px)", "Pearson_r"]]
+            for i, xv in enumerate(xs):
+                rows.append([xv, rs[i] if i < len(rs) else ""])
             body, mime, ext = _table_bytes(rows, fmt)
             return body, mime, ext, f"{stem}_ccf.{ext}"
         cyto = region.get("cytofluorogram") or {}
@@ -899,3 +901,105 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
 
             if progress:
                 progress((idx + 1) / total)
+
+
+def apply_batch_lines(
+    rec: dict[str, Any],
+    owner_id: str,
+    *,
+    mode: str,
+    file_ids: list[str] | None = None,
+    source_file_id: str | None = None,
+    line_id: str | None = None,
+    length_um: float | None = None,
+    length_px: float | None = None,
+    angle_deg: float = 0.0,
+    line_width: int = 3,
+    scale: str = "raw",
+    smooth: float = 1.0,
+    replace: bool = True,
+    selected_file_id: str | None = None,
+) -> dict[str, Any]:
+    """Batch-manage profile lines per image (independent auto placement, copy-to-all, or clear)."""
+    if mode not in ("auto_per_image", "copy_to_all", "clear"):
+        raise ValueError(f"Unsupported batch line mode: {mode}")
+
+    allowed = set(rec.get("file_ids") or [])
+    targets = [fid for fid in (file_ids or rec.get("file_ids") or []) if fid in allowed]
+    if not targets:
+        raise ValueError("No matching images in this analysis.")
+
+    source_line: dict[str, Any] | None = None
+    if mode == "copy_to_all":
+        if not source_file_id or source_file_id not in allowed:
+            raise FileNotFoundError(source_file_id or "")
+        src_res = analyses.read_result(rec["id"], source_file_id) or {}
+        src_lines = _sanitize_lines(src_res.get("lines"))
+        if line_id:
+            source_line = next((ln for ln in src_lines if ln["id"] == line_id), None)
+        elif src_lines:
+            source_line = src_lines[0]
+        if source_line is None:
+            raise ValueError("Source line not found on the selected image.")
+
+    updated_count = 0
+    selected_result: dict[str, Any] | None = None
+    for fid in targets:
+        file_rec = store.get_owned_file(fid, owner_id)
+        if file_rec is None:
+            continue
+        existing = analyses.read_result(rec["id"], fid) or {}
+        existing_lines = _sanitize_lines(existing.get("lines"))
+
+        if mode == "clear":
+            next_lines: list[dict[str, Any]] = []
+        elif mode == "copy_to_all":
+            assert source_line is not None
+            w = float(file_rec.get("width") or 0)
+            h = float(file_rec.get("height") or 0)
+            if w <= 0 or h <= 0:
+                planes = analyses.load_planes(fid, file_rec, cache=True)
+                h, w = float(planes[0].shape[-2]), float(planes[0].shape[-1])
+            clamped_pts = [
+                [round(max(0.0, min(w - 1.0, float(p[0]))), 2), round(max(0.0, min(h - 1.0, float(p[1]))), 2)]
+                for p in source_line["points"]
+            ]
+            copied = {
+                **source_line,
+                "id": source_line["id"] if replace else f"l_copy_{fid[:6]}_{len(existing_lines) + 1}",
+                "name": source_line["name"] if replace else f"L{len(existing_lines) + 1}",
+                "points": clamped_pts,
+            }
+            next_lines = [copied] if replace else [*existing_lines, copied]
+        else:
+            planes = analyses.load_planes(fid, file_rec, cache=True)
+            if len(planes) < 2:
+                continue
+            params = analyses.file_params(rec, fid)
+            um = effective_um_per_px(file_rec, params)
+            channels_meta = file_rec.get("channels") or []
+            ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
+            lid = "l_auto" if replace else f"l_auto_{fid[:6]}_{len(existing_lines) + 1}"
+            lname = "L1" if replace else f"L{len(existing_lines) + 1}"
+            auto_ln = coloc.auto_default_line(
+                planes,
+                ch_a,
+                ch_b,
+                um,
+                length_um=length_um,
+                length_px=length_px,
+                angle_deg=angle_deg,
+                line_width=line_width,
+                scale=scale,
+                smooth=smooth,
+                line_id=lid,
+                name=lname,
+            )
+            next_lines = [auto_ln] if replace else [*existing_lines, auto_ln]
+
+        saved_res = set_annotations(rec, owner_id, fid, next_lines, None, None)
+        updated_count += 1
+        if fid == selected_file_id:
+            selected_result = saved_res
+
+    return {"updated": updated_count, "selected_result": selected_result}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from io import BytesIO
 from zipfile import ZipFile
@@ -216,15 +217,15 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     aid = created.json()["id"]
     assert created.json()["type"] == "coloc"
 
-    # Preview before running (default Bisection threshold regression + auto default line)
+    # Preview before running (default Bisection threshold regression + per-image line isolation)
     prev = client.post(
         f"/api/analyses/{aid}/preview",
         json={"file_id": f_ctrl["id"], "params": {"threshold_method": "bisection"}},
     )
     assert prev.status_code == 200, prev.text
     prev_body = prev.json()
-    assert len(prev_body["lines"]) >= 1
-    assert len(prev_body["line_profiles"]) >= 1
+    assert prev_body["lines"] == []
+    assert prev_body["line_profiles"] == {}
     g_prev = prev_body["global"]
     assert g_prev["thresholds"]["method_used"] == "bisection"
     assert g_prev["metrics"]["pearson_r"] > 0.9
@@ -237,8 +238,10 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     rec = _wait(client, aid)
     assert rec["files"][0]["coloc"]["pearson_r"] > 0.9
     assert rec["files"][1]["coloc"]["pearson_r"] < 0.0
+    assert rec["files"][0]["line_count"] == 0
+    assert rec["files"][1]["line_count"] == 0
 
-    # Patch lines, ROIs, and Prism plot style
+    # Patch lines, ROIs, and Prism plot style onto f_ctrl only
     patched = client.patch(
         f"/api/analyses/{aid}/results/{f_ctrl['id']}",
         json={
@@ -252,6 +255,11 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     assert "l1" in res_ctrl["line_profiles"]
     assert "r1" in res_ctrl["roi_results"]
     assert res_ctrl["roi_results"]["r1"]["metrics"]["pearson_r"] > 0.9
+
+    # Verify f_treat remains untouched and has 0 lines
+    res_treat_only = client.get(f"/api/analyses/{aid}/results/{f_treat['id']}").json()
+    assert res_treat_only["lines"] == []
+    assert res_treat_only["line_profiles"] == {}
 
     # Direct figure export in all 5 formats
     for fmt, prefix in (("png", b"\x89PNG"), ("jpg", b"\xff\xd8\xff"), ("tiff", b"II*"), ("svg", b"<svg"), ("pdf", b"%PDF-")):
@@ -291,6 +299,77 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     assert r_rand.status_code == 200, r_rand.text
     assert r_rand.json()["costes_p"] >= 0.95
     assert r_rand.json()["p_value"] < 0.05
+
+    # Batch per-image smart auto-line (independent hotspot per image, fixed length = 30 px)
+    r_auto = client.post(
+        f"/api/analyses/{aid}/coloc/batch-lines",
+        json={"mode": "auto_per_image", "length_px": 30.0, "replace": True, "selected_file_id": f_ctrl["id"]},
+    )
+    assert r_auto.status_code == 200, r_auto.text
+    assert r_auto.json()["updated"] == 2
+    res_c_auto = client.get(f"/api/analyses/{aid}/results/{f_ctrl['id']}").json()
+    res_t_auto = client.get(f"/api/analyses/{aid}/results/{f_treat['id']}").json()
+    assert len(res_c_auto["lines"]) == 1 and len(res_t_auto["lines"]) == 1
+    pts_c = res_c_auto["lines"][0]["points"]
+    pts_t = res_t_auto["lines"][0]["points"]
+    assert abs(math.hypot(pts_c[1][0] - pts_c[0][0], pts_c[1][1] - pts_c[0][1]) - 30.0) <= 0.5
+    assert abs(math.hypot(pts_t[1][0] - pts_t[0][0], pts_t[1][1] - pts_t[0][1]) - 30.0) <= 0.5
+
+    # Optional copy_to_all replicates selected line cleanly while preserving subsequent per-image edits
+    client.patch(
+        f"/api/analyses/{aid}/results/{f_ctrl['id']}",
+        json={"lines": [{"id": "l_shared", "name": "L1", "points": [[5, 10], [45, 10]], "line_width": 3, "scale": "raw"}]},
+    )
+    r_copy = client.post(
+        f"/api/analyses/{aid}/coloc/batch-lines",
+        json={
+            "mode": "copy_to_all",
+            "source_file_id": f_ctrl["id"],
+            "line_id": "l_shared",
+            "replace": True,
+            "selected_file_id": f_ctrl["id"],
+        },
+    )
+    assert r_copy.status_code == 200, r_copy.text
+    assert r_copy.json()["updated"] == 2
+    res_t_copy = client.get(f"/api/analyses/{aid}/results/{f_treat['id']}").json()
+    assert res_t_copy["lines"][0]["points"] == [[5.0, 10.0], [45.0, 10.0]]
+
+    # Editing f_ctrl afterwards does NOT affect f_treat
+    client.patch(
+        f"/api/analyses/{aid}/results/{f_ctrl['id']}",
+        json={"lines": [{"id": "l1", "name": "L1", "points": [[10, 40], [80, 40]], "line_width": 3, "scale": "raw"}]},
+    )
+    res_t_after = client.get(f"/api/analyses/{aid}/results/{f_treat['id']}").json()
+    assert res_t_after["lines"][0]["points"] == [[5.0, 10.0], [45.0, 10.0]]
+
+    # Manual pixel-size calibration override + explicit distance_unit switching on Prism table export
+    prev_cal = client.post(
+        f"/api/analyses/{aid}/preview",
+        json={"file_id": f_ctrl["id"], "params": {"um_per_px_override": 0.25}},
+    )
+    assert prev_cal.status_code == 200, prev_cal.text
+    prev_cal_json = prev_cal.json()
+    assert prev_cal_json["um_per_px"] == 0.25
+    assert prev_cal_json["line_profiles"]["l1"]["distances_um"] is not None
+
+    assert client.patch(
+        f"/api/analyses/{aid}/results/{f_ctrl['id']}",
+        json={"params": {"um_per_px_override": 0.25}},
+    ).status_code == 200
+    _wait(client, aid)
+    tbl_um = client.post(
+        f"/api/analyses/{aid}/coloc/table",
+        json={"kind": "line_profile", "file_id": f_ctrl["id"], "line_id": "l1", "format": "tsv", "distance_unit": "um"},
+    )
+    assert tbl_um.status_code == 200
+    assert "Distance (um)" in tbl_um.text.splitlines()[0]
+    tbl_px = client.post(
+        f"/api/analyses/{aid}/coloc/table",
+        json={"kind": "line_profile", "file_id": f_ctrl["id"], "line_id": "l1", "format": "tsv", "distance_unit": "px"},
+    )
+    assert tbl_px.status_code == 200
+    assert "Distance (px)" in tbl_px.text.splitlines()[0]
 
     # Full ZIP export
     job = wait_job(client, client.post(f"/api/analyses/{aid}/export").json()["id"])

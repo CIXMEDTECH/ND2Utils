@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -260,3 +262,40 @@ def test_auto_default_line_smoothing_and_serif_plot():
             assert magic in body[:512]
         else:
             assert body.startswith(magic)
+
+
+def test_auto_default_line_per_image_hotspot_and_fixed_length():
+    h, w = 80, 80
+    yy, xx = np.mgrid[0:h, 0:w]
+    spot1 = 220.0 * np.exp(-((yy - 16) ** 2 + (xx - 18) ** 2) / 14.0).astype(np.float32)
+    spot2 = 220.0 * np.exp(-((yy - 60) ** 2 + (xx - 62) ** 2) / 14.0).astype(np.float32)
+
+    ln1 = coloc.auto_default_line([spot1, spot1], 0, 1, um_per_px=0.2, length_um=6.0)
+    ln2 = coloc.auto_default_line([spot2, spot2], 0, 1, um_per_px=0.2, length_px=24.0)
+
+    mid_y1 = (ln1["points"][0][1] + ln1["points"][1][1]) / 2.0
+    mid_y2 = (ln2["points"][0][1] + ln2["points"][1][1]) / 2.0
+    assert abs(mid_y1 - 16.0) <= 3.0
+    assert abs(mid_y2 - 60.0) <= 3.0
+    assert abs(mid_y2 - mid_y1) > 30.0
+
+    len1_px = math.hypot(ln1["points"][1][0] - ln1["points"][0][0], ln1["points"][1][1] - ln1["points"][0][1])
+    len2_px = math.hypot(ln2["points"][1][0] - ln2["points"][0][0], ln2["points"][1][1] - ln2["points"][0][1])
+    assert len1_px == pytest.approx(30.0, abs=0.5)
+    assert len2_px == pytest.approx(24.0, abs=0.5)
+
+
+def test_distance_unit_switching_in_plot():
+    a, b = _synth_correlated(64, 64)
+    lp = coloc.sample_line_profile(
+        [a, b],
+        [{"name": "Ch1", "color": [255, 0, 0]}, {"name": "Ch2", "color": [0, 255, 0]}],
+        [0, 1],
+        [[5, 32], [55, 32]],
+        um_per_px=0.25,
+    )
+    assert lp["distances_um"] is not None
+    svg_auto, _, _ = coloc_plot.render_figure("line_profile", {"line_profile": lp}, coloc_plot.PlotStyle(distance_unit="auto"), "svg")
+    svg_px, _, _ = coloc_plot.render_figure("line_profile", {"line_profile": lp}, coloc_plot.PlotStyle(distance_unit="px"), "svg")
+    assert b"Distance (" in svg_auto and b"\xc2\xb5m)" in svg_auto
+    assert b"Distance (px)" in svg_px

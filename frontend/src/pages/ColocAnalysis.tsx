@@ -50,6 +50,7 @@ import {
   COLOC_DEFAULTS,
   COLOC_PLOT_STYLE_DEFAULTS,
   analysisImageUrl,
+  batchColocLines,
   colocSummary,
   exportAnalysis,
   exportColocFigure,
@@ -169,6 +170,60 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function clampNum(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function constrainLineEnd(
+  start: [number, number],
+  rawCur: [number, number],
+  fixedPx: number | null,
+  lockH: boolean,
+  w: number,
+  h: number,
+): [number, number] {
+  const dx = rawCur[0] - start[0];
+  const dy = lockH ? 0 : rawCur[1] - start[1];
+  const dist = Math.hypot(dx, dy);
+  if (fixedPx && fixedPx > 0) {
+    const ux = dist > 1e-4 ? dx / dist : 1;
+    const uy = dist > 1e-4 ? dy / dist : 0;
+    return [
+      Number(clampNum(start[0] + ux * fixedPx, 0, Math.max(0, w - 1)).toFixed(1)),
+      Number(clampNum(start[1] + uy * fixedPx, 0, Math.max(0, h - 1)).toFixed(1)),
+    ];
+  }
+  if (lockH) {
+    return [Number(clampNum(rawCur[0], 0, Math.max(0, w - 1)).toFixed(1)), Number(start[1].toFixed(1))];
+  }
+  return rawCur;
+}
+
+function translatePointsInBounds(
+  origPoints: [number, number][],
+  dx: number,
+  dy: number,
+  w: number,
+  h: number,
+): [number, number][] {
+  if (!origPoints.length) return origPoints;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const [px, py] of origPoints) {
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+  const maxW = Math.max(0, w - 1);
+  const maxH = Math.max(0, h - 1);
+  const clampedDx = clampNum(dx, -minX, maxW - maxX);
+  const clampedDy = clampNum(dy, -minY, maxH - maxY);
+  return origPoints.map(([px, py]) => [Number((px + clampedDx).toFixed(1)), Number((py + clampedDy).toFixed(1))]);
+}
+
 export function ColocDetail() {
   const { analysisId = "" } = useParams();
   const lang = useApp((s) => s.lang);
@@ -201,13 +256,25 @@ export function ColocDetail() {
   const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
   const [groupDraftName, setGroupDraftName] = useState("");
 
-  // Interactive drawing state in image coordinates
+  // Interactive drawing & fixed-length controls
   const [dragShape, setDragShape] = useState<{ start: [number, number]; cur: [number, number] } | null>(null);
   const [polyPts, setPolyPts] = useState<[number, number][]>([]);
   const [dragEndpoint, setDragEndpoint] = useState<{ lineId: string; idx: number; pt: [number, number] } | null>(null);
+  const [dragLineMove, setDragLineMove] = useState<{
+    lineId: string;
+    origin: [number, number];
+    origPoints: [number, number][];
+    curPoints: [number, number][];
+  } | null>(null);
+  const [fixedLenEnabled, setFixedLenEnabled] = useState(false);
+  const [fixedLenValue, setFixedLenValue] = useState("10");
+  const [fixedLenUnit, setFixedLenUnit] = useState<"um" | "px">("um");
+  const [lockHorizontal, setLockHorizontal] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const svgOverlayRef = useRef<SVGSVGElement>(null);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
 
   const busy = info?.status === "running" || info?.status === "queued";
   const files = useMemo(() => info?.files ?? [], [info]);
@@ -243,8 +310,12 @@ export function ColocDetail() {
   const selectedVersion = selected?.analyzed_at;
   useEffect(() => {
     setResult(null);
+    setActiveLineId(null);
+    setActiveRoiId(null);
     setPolyPts([]);
     setDragShape(null);
+    setDragEndpoint(null);
+    setDragLineMove(null);
     if (!selectedId) return;
     let cancelled = false;
     void getAnalysisResult<ColocResult>(analysisId, selectedId)
@@ -275,16 +346,31 @@ export function ColocDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analysisId, doneKey]);
 
+  const ownResult = result && result.file_id === selectedId ? result : null;
   const preview = useDraftPreview<ColocResult>({
     analysisId,
     fileId: selectedId,
     draft,
     saved,
-    hasResult: Boolean(selected?.analyzed || result),
+    hasResult: Boolean(selected?.analyzed || ownResult),
     enabled: Boolean(selected),
   });
-  const shown = preview.active && preview.preview ? preview.preview : result;
-  const isPreview = preview.active && Boolean(preview.preview);
+  const ownPreview =
+    preview.active && preview.preview && (!preview.preview.file_id || preview.preview.file_id === selectedId)
+      ? preview.preview
+      : null;
+  const shown = ownPreview ?? ownResult;
+  const isPreview = Boolean(ownPreview);
+  const umPerPx = shown?.um_per_px ?? null;
+  const displayUseUm = plotStyle.distance_unit !== "px" && Boolean(umPerPx && umPerPx > 0);
+  const effectiveLenUnit: "um" | "px" = fixedLenUnit === "um" && umPerPx && umPerPx > 0 ? "um" : "px";
+  const fixedLenNum = Number(fixedLenValue);
+  const fixedLenPx =
+    fixedLenEnabled && Number.isFinite(fixedLenNum) && fixedLenNum > 0
+      ? effectiveLenUnit === "um" && umPerPx && umPerPx > 0
+        ? fixedLenNum / umPerPx
+        : fixedLenNum
+      : null;
 
   const channels = useMemo<ChannelBrief[]>(() => {
     if (shown?.channels?.length) return shown.channels;
@@ -370,11 +456,12 @@ export function ColocDetail() {
   // --- persistence helpers --------------------------------------------------------------------
 
   async function saveAnnotations(patch: { lines?: ColocLine[]; rois?: ColocRoi[]; plot_style?: Partial<ColocPlotStyle> }) {
-    if (!selectedId) return;
+    const targetId = selectedId;
+    if (!targetId) return;
     try {
       setError(null);
-      const resp = await patchAnalysisResult(analysisId, selectedId, patch);
-      if (resp.result) {
+      const resp = await patchAnalysisResult(analysisId, targetId, patch);
+      if (resp.result && selectedIdRef.current === targetId) {
         setResult(resp.result);
         setPlotStyle({ ...COLOC_PLOT_STYLE_DEFAULTS, ...(resp.result.plot_style ?? {}) });
       }
@@ -442,14 +529,113 @@ export function ColocDetail() {
     void saveAnnotations({ lines: next });
   }
 
-  function addAutoCenterLine() {
-    const cx = Math.round(imgW / 2);
-    const cy = Math.round(imgH / 2);
-    const half = Math.max(12, Math.round(imgW * 0.2));
-    commitLine([
-      [Math.max(2, cx - half), cy],
-      [Math.min(imgW - 3, cx + half), cy],
-    ]);
+  function formatSegmentLen(pts: number[][]): string {
+    if (pts.length < 2) return "";
+    let px = 0;
+    for (let i = 1; i < pts.length; i += 1) {
+      px += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    }
+    if (displayUseUm && umPerPx && umPerPx > 0) return `${(px * umPerPx).toFixed(1)} µm`;
+    return `${Math.round(px)} px`;
+  }
+
+  function applyFixedLengthToActiveLine(overrideLenPx?: number) {
+    if (!activeLine || activeLine.points.length < 2) return;
+    const targetPx = overrideLenPx ?? fixedLenPx;
+    if (!targetPx || targetPx <= 0) return;
+    const pts = activeLine.points as [number, number][];
+    const p0 = pts[0];
+    const p1 = pts[pts.length - 1];
+    const midX = (p0[0] + p1[0]) / 2;
+    const midY = (p0[1] + p1[1]) / 2;
+    const dx = p1[0] - p0[0];
+    const dy = lockHorizontal ? 0 : p1[1] - p0[1];
+    const dist = Math.hypot(dx, dy);
+    const ux = dist > 1e-4 ? dx / dist : 1;
+    const uy = dist > 1e-4 ? dy / dist : 0;
+    const maxX = Math.max(0, imgW - 1);
+    const maxY = Math.max(0, imgH - 1);
+    const spanX = Math.abs(ux) > 1e-6 ? maxX / Math.abs(ux) : Infinity;
+    const spanY = Math.abs(uy) > 1e-6 ? maxY / Math.abs(uy) : Infinity;
+    const clampedPx = Math.min(targetPx, spanX, spanY);
+    const half = clampedPx / 2;
+    const raw: [number, number][] = [
+      [midX - ux * half, midY - uy * half],
+      [midX + ux * half, midY + uy * half],
+    ];
+    const fitPts = translatePointsInBounds(raw, 0, 0, imgW, imgH);
+    const nextLines = savedLines.map((l) => (l.id === activeLine.id ? { ...l, points: fitPts } : l));
+    void saveAnnotations({ lines: nextLines });
+  }
+
+  async function handleAutoLineThis() {
+    if (!selectedId) return;
+    const targetId = selectedId;
+    setBusyAction("auto-this");
+    setError(null);
+    try {
+      const lenNum = Number(fixedLenValue);
+      const lenValid = fixedLenEnabled && Number.isFinite(lenNum) && lenNum > 0;
+      const resp = await batchColocLines(analysisId, {
+        mode: "auto_per_image",
+        file_ids: [targetId],
+        selected_file_id: targetId,
+        length_um: lenValid && effectiveLenUnit === "um" ? lenNum : null,
+        length_px: lenValid && effectiveLenUnit === "px" ? lenNum : null,
+        angle_deg: 0,
+        line_width: activeLine?.line_width ?? draft?.line_width ?? 3,
+        scale: activeLine?.scale ?? draft?.profile_scale ?? "raw",
+        smooth: activeLine?.smooth ?? 1.0,
+        replace: savedLines.length === 0,
+      });
+      if (resp.selected_result && selectedIdRef.current === targetId) {
+        setResult(resp.selected_result);
+        const added = resp.selected_result.lines?.at(-1);
+        if (added) setActiveLineId(added.id);
+      }
+      setTab("profile");
+      if (preview.active) preview.refresh();
+      await load();
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleBatchLines(mode: "auto_per_image" | "copy_to_all") {
+    if (!selectedId) return;
+    const targetId = selectedId;
+    setBusyAction(`batch:${mode}`);
+    setError(null);
+    try {
+      const lenNum = Number(fixedLenValue);
+      const lenValid = fixedLenEnabled && Number.isFinite(lenNum) && lenNum > 0;
+      const resp = await batchColocLines(analysisId, {
+        mode,
+        source_file_id: mode === "copy_to_all" ? targetId : null,
+        line_id: mode === "copy_to_all" ? (activeLine?.id ?? null) : null,
+        selected_file_id: targetId,
+        length_um: lenValid && effectiveLenUnit === "um" ? lenNum : null,
+        length_px: lenValid && effectiveLenUnit === "px" ? lenNum : null,
+        angle_deg: 0,
+        line_width: activeLine?.line_width ?? draft?.line_width ?? 3,
+        scale: activeLine?.scale ?? draft?.profile_scale ?? "raw",
+        smooth: activeLine?.smooth ?? 1.0,
+        replace: true,
+      });
+      if (resp.selected_result && selectedIdRef.current === targetId) {
+        setResult(resp.selected_result);
+        setActiveLineId(resp.selected_result.lines?.[0]?.id ?? null);
+      }
+      setTab("profile");
+      if (preview.active) preview.refresh();
+      await load();
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    } finally {
+      setBusyAction(null);
+    }
   }
 
   function commitRoi(type: "rect" | "ellipse" | "polygon", points: [number, number][]) {
@@ -477,23 +663,61 @@ export function ColocDetail() {
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDragShape({ start: pt, cur: pt });
+    const initEnd =
+      drawTool === "line" ? constrainLineEnd(pt, [pt[0] + 1, pt[1]], fixedLenPx, lockHorizontal, imgW, imgH) : pt;
+    setDragShape({ start: pt, cur: fixedLenPx && drawTool === "line" ? initEnd : pt });
   }
 
   function onOverlayPointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    if (dragLineMove) {
+      e.stopPropagation();
+      const pt = clientToImage(e.clientX, e.clientY);
+      if (pt) {
+        const curPoints = translatePointsInBounds(
+          dragLineMove.origPoints,
+          pt[0] - dragLineMove.origin[0],
+          pt[1] - dragLineMove.origin[1],
+          imgW,
+          imgH,
+        );
+        setDragLineMove({ ...dragLineMove, curPoints });
+      }
+      return;
+    }
     if (dragEndpoint) {
       e.stopPropagation();
       const pt = clientToImage(e.clientX, e.clientY);
-      if (pt) setDragEndpoint({ ...dragEndpoint, pt });
+      if (pt) {
+        const targetLine = savedLines.find((l) => l.id === dragEndpoint.lineId);
+        let constrained = pt;
+        if (targetLine && targetLine.points.length === 2) {
+          const anchorIdx = dragEndpoint.idx === 0 ? 1 : 0;
+          const anchor = targetLine.points[anchorIdx] as [number, number];
+          constrained = constrainLineEnd(anchor, pt, fixedLenPx, lockHorizontal, imgW, imgH);
+        }
+        setDragEndpoint({ ...dragEndpoint, pt: constrained });
+      }
       return;
     }
     if (!dragShape) return;
     e.stopPropagation();
     const pt = clientToImage(e.clientX, e.clientY);
-    if (pt) setDragShape({ ...dragShape, cur: pt });
+    if (pt) {
+      const nextCur =
+        drawTool === "line" ? constrainLineEnd(dragShape.start, pt, fixedLenPx, lockHorizontal, imgW, imgH) : pt;
+      setDragShape({ ...dragShape, cur: nextCur });
+    }
   }
 
   function onOverlayPointerUp(e: React.PointerEvent<SVGSVGElement>) {
+    if (dragLineMove) {
+      e.stopPropagation();
+      const { lineId, curPoints } = dragLineMove;
+      setDragLineMove(null);
+      const nextLines = savedLines.map((l) => (l.id === lineId ? { ...l, points: curPoints } : l));
+      void saveAnnotations({ lines: nextLines });
+      return;
+    }
     if (dragEndpoint) {
       e.stopPropagation();
       const targetLine = savedLines.find((l) => l.id === dragEndpoint.lineId);
@@ -565,6 +789,7 @@ export function ColocDetail() {
         roi_id: activeRoiId,
         metric: groupMetric,
         format: mode === "copy" ? "tsv" : "csv",
+        distance_unit: plotStyle.distance_unit,
       });
       if (mode === "copy") {
         await navigator.clipboard.writeText(text);
@@ -930,20 +1155,47 @@ export function ColocDetail() {
                     return null;
                   })}
 
-                  {/* Saved Lines + draggable endpoints */}
+                  {/* Saved Lines + whole-line drag + draggable endpoints */}
                   {savedLines.map((line) => {
                     const active = line.id === activeLine?.id;
-                    const pts = line.points.map((p, idx) =>
-                      dragEndpoint && dragEndpoint.lineId === line.id && dragEndpoint.idx === idx ? dragEndpoint.pt : p,
-                    );
+                    const pts =
+                      dragLineMove && dragLineMove.lineId === line.id
+                        ? dragLineMove.curPoints
+                        : line.points.map((p, idx) =>
+                            dragEndpoint && dragEndpoint.lineId === line.id && dragEndpoint.idx === idx ? dragEndpoint.pt : (p as [number, number]),
+                          );
                     const sw = Math.max(1.8, imgW / 400);
                     const ptsStr = pts.map((p) => `${p[0]},${p[1]}`).join(" ");
+                    const isMovingThis =
+                      (dragLineMove && dragLineMove.lineId === line.id) || (dragEndpoint && dragEndpoint.lineId === line.id);
+                    const lenLabel = formatSegmentLen(pts);
                     return (
                       <g key={line.id}>
                         <polyline points={ptsStr} fill="none" stroke={active ? "#facc15" : "rgba(250,204,21,0.7)"} strokeWidth={sw} />
+                        {drawTool === "pan" && (
+                          <polyline
+                            points={ptsStr}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={Math.max(12, imgW / 48)}
+                            data-no-pan="true"
+                            className="pointer-events-auto cursor-move"
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              const pt = clientToImage(e.clientX, e.clientY);
+                              if (!pt) return;
+                              setActiveLineId(line.id);
+                              svgOverlayRef.current?.setPointerCapture(e.pointerId);
+                              const orig = line.points.map((p) => [p[0], p[1]] as [number, number]);
+                              setDragLineMove({ lineId: line.id, origin: pt, origPoints: orig, curPoints: orig });
+                            }}
+                          />
+                        )}
                         {pts[0] && (
                           <text x={pts[0][0] + 5} y={Math.max(14, pts[0][1] - 5)} fontSize={Math.max(12, imgW / 50)} fill="#facc15" fontWeight={700}>
                             {line.name}
+                            {isMovingThis && lenLabel ? ` (${lenLabel})` : ""}
                           </text>
                         )}
                         {drawTool === "pan" &&
@@ -974,15 +1226,26 @@ export function ColocDetail() {
                   {dragShape && (
                     <g pointerEvents="none">
                       {drawTool === "line" && (
-                        <line
-                          x1={dragShape.start[0]}
-                          y1={dragShape.start[1]}
-                          x2={dragShape.cur[0]}
-                          y2={dragShape.cur[1]}
-                          stroke="#facc15"
-                          strokeWidth={Math.max(2, imgW / 380)}
-                          strokeDasharray="4 3"
-                        />
+                        <>
+                          <line
+                            x1={dragShape.start[0]}
+                            y1={dragShape.start[1]}
+                            x2={dragShape.cur[0]}
+                            y2={dragShape.cur[1]}
+                            stroke="#facc15"
+                            strokeWidth={Math.max(2, imgW / 380)}
+                            strokeDasharray="4 3"
+                          />
+                          <text
+                            x={dragShape.cur[0] + 6}
+                            y={Math.max(14, dragShape.cur[1] - 6)}
+                            fontSize={Math.max(11, imgW / 52)}
+                            fill="#facc15"
+                            fontWeight={700}
+                          >
+                            {formatSegmentLen([dragShape.start, dragShape.cur])}
+                          </text>
+                        </>
                       )}
                       {drawTool === "rect" && (
                         <rect
@@ -1102,13 +1365,184 @@ export function ColocDetail() {
                   </button>
                   <button
                     type="button"
-                    onClick={addAutoCenterLine}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                    disabled={busyAction !== null || !selectedId}
+                    onClick={() => void handleAutoLineThis()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--text-dim)] hover:border-[var(--accent)] hover:text-[var(--text)] disabled:opacity-50"
                   >
                     <Sparkle size={13} />
-                    {t(lang, "colocAutoLine")}
+                    {t(lang, "colocAutoLineThis")}
                   </button>
                 </div>
+
+                {/* Distance unit & pixel-size calibration */}
+                <div className="grid gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[var(--text-dim)]">
+                      {t(lang, "colocCalibration")}:{" "}
+                      <b className="font-mono text-[var(--text)]">
+                        {umPerPx && umPerPx > 0 ? `${Number(umPerPx.toFixed(4))} µm/px` : t(lang, "colocUncalibrated")}
+                      </b>
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-[var(--text-dim)]">
+                      <span>{t(lang, "colocDistanceUnit")}</span>
+                      <select
+                        value={plotStyle.distance_unit}
+                        onChange={(e) => {
+                          const unit = e.target.value as ColocPlotStyle["distance_unit"];
+                          setStyle({ distance_unit: unit });
+                          if (unit === "px") setFixedLenUnit("px");
+                          else if (unit === "um" && umPerPx && umPerPx > 0) setFixedLenUnit("um");
+                        }}
+                        className="h-7 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-xs text-[var(--text)]"
+                      >
+                        <option value="auto">{t(lang, "colocUnitAuto")}</option>
+                        <option value="um">{t(lang, "colocUnitUm")}</option>
+                        <option value="px">{t(lang, "colocUnitPx")}</option>
+                      </select>
+                    </label>
+                  </div>
+                  {draft && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[var(--text-dim)]">{t(lang, "colocManualUmPlaceholder")}:</span>
+                      <input
+                        type="number"
+                        min={0.001}
+                        step={0.01}
+                        value={draft.um_per_px_override ?? ""}
+                        placeholder={shown?.file_um_per_px ? String(Number(shown.file_um_per_px.toFixed(4))) : "0.1625"}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          setParam({ um_per_px_override: raw === "" ? null : Number(raw) });
+                        }}
+                        className="h-7 w-24 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 font-mono text-xs text-[var(--text)]"
+                        aria-label={t(lang, "colocManualUmPlaceholder")}
+                      />
+                      {(draft.um_per_px_override ?? null) !== (saved?.um_per_px_override ?? null) && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy || !selectedId}
+                            onClick={() => void applyImage()}
+                            className="rounded-lg border border-[var(--line-strong)] bg-[var(--bg-elev)] px-2 py-0.5 text-[11px] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                          >
+                            {t(lang, "colocApplyCalibrationThis")}
+                          </button>
+                          {files.length > 1 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void applyAll()}
+                              className="rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]"
+                            >
+                              {t(lang, "colocApplyCalibrationAll")}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {plotStyle.distance_unit === "um" && (!umPerPx || umPerPx <= 0) && (
+                    <p className="text-[11px] leading-4 text-amber-600 dark:text-amber-300">{t(lang, "colocNeedCalibrationHint")}</p>
+                  )}
+                </div>
+
+                {/* Fixed-length & horizontal constraint controls */}
+                <div className="grid gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
+                      <input
+                        type="checkbox"
+                        checked={fixedLenEnabled}
+                        onChange={(e) => setFixedLenEnabled(e.target.checked)}
+                      />
+                      {t(lang, "colocFixedLength")}
+                    </label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      step={effectiveLenUnit === "um" ? 0.5 : 5}
+                      value={fixedLenValue}
+                      onChange={(e) => setFixedLenValue(e.target.value)}
+                      className="h-7 w-16 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 font-mono text-xs text-[var(--text)]"
+                      aria-label={t(lang, "colocFixedLength")}
+                    />
+                    <select
+                      value={effectiveLenUnit}
+                      onChange={(e) => setFixedLenUnit(e.target.value as "um" | "px")}
+                      className="h-7 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-xs text-[var(--text)]"
+                    >
+                      {umPerPx && umPerPx > 0 && <option value="um">µm</option>}
+                      <option value="px">px</option>
+                    </select>
+                    <label className="inline-flex items-center gap-1 text-[var(--text-dim)]">
+                      <input
+                        type="checkbox"
+                        checked={lockHorizontal}
+                        onChange={(e) => setLockHorizontal(e.target.checked)}
+                      />
+                      {t(lang, "colocLockHorizontal")}
+                    </label>
+                    {activeLine && activeLine.points.length === 2 && fixedLenEnabled && fixedLenPx && (
+                      <button
+                        type="button"
+                        onClick={() => applyFixedLengthToActiveLine()}
+                        className="ml-auto rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
+                      >
+                        {t(lang, "colocApplyLength")}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(effectiveLenUnit === "um" ? [3, 5, 10, 15, 20] : [50, 100, 150, 200]).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setFixedLenEnabled(true);
+                          setFixedLenValue(String(preset));
+                          if (activeLine && activeLine.points.length === 2) {
+                            const pxVal = effectiveLenUnit === "um" && umPerPx && umPerPx > 0 ? preset / umPerPx : preset;
+                            applyFixedLengthToActiveLine(pxVal);
+                          }
+                        }}
+                        className={`rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${
+                          fixedLenEnabled && Number(fixedLenValue) === preset
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--line)] bg-[var(--bg-elev)] text-[var(--text-dim)] hover:text-[var(--text)]"
+                        }`}
+                      >
+                        {preset} {effectiveLenUnit === "um" ? "µm" : "px"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Multi-image line actions */}
+                {files.length > 1 && (
+                  <div className="grid gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleBatchLines("auto_per_image")}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-elev)] px-2 py-1 text-xs font-medium hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                      >
+                        <Sparkle size={13} />
+                        {t(lang, "colocAutoLineAll")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null || !activeLine}
+                        onClick={() => void handleBatchLines("copy_to_all")}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 py-1 text-xs text-[var(--text-dim)] hover:border-[var(--accent)] hover:text-[var(--text)] disabled:opacity-50"
+                      >
+                        <Copy size={13} />
+                        {t(lang, "colocCopyLineAll")}
+                      </button>
+                    </div>
+                    <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocBatchLinesHint")}</p>
+                  </div>
+                )}
 
                 {savedLines.length > 0 ? (
                   <>
@@ -1123,7 +1557,7 @@ export function ColocDetail() {
                           }`}
                         >
                           <button type="button" onClick={() => setActiveLineId(ln.id)} className="font-medium">
-                            {ln.name}
+                            {ln.name} ({formatSegmentLen(ln.points)})
                           </button>
                           <button
                             type="button"
@@ -1197,7 +1631,7 @@ export function ColocDetail() {
                             </select>
                           </label>
                         </div>
-                        <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocDragEndpointsHint")}</p>
+                        <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocDragMoveHint")}</p>
                       </div>
                     )}
 
@@ -1469,7 +1903,7 @@ export function ColocDetail() {
                 ) : (
                   <div className="rounded-xl border border-dashed border-[var(--line-strong)] p-5 text-center text-xs leading-6 text-[var(--text-dim)]">
                     <LineSegment size={26} className="mx-auto mb-2 text-[var(--accent)]" />
-                    <p>{t(lang, "colocDrawFirstLine")}</p>
+                    <p>{t(lang, "colocNoLineEmpty")}</p>
                   </div>
                 )}
               </div>
@@ -1847,7 +2281,7 @@ export function ColocDetail() {
                     </div>
                     {ccfOpen && (
                       <div className="border-t border-[var(--line)] p-2">
-                        <CcfChartSvg region={currentRegion} />
+                        <CcfChartSvg region={currentRegion} distanceUnit={plotStyle.distance_unit} />
                       </div>
                     )}
                   </div>

@@ -38,6 +38,7 @@ from PIL import Image
 FIGURE_FORMATS = ("png", "jpg", "tiff", "svg", "pdf")
 LEGEND_POSITIONS = ("outside right", "upper right", "upper left", "none")
 FONT_FAMILIES = ("sans", "serif")
+DISTANCE_UNITS = ("auto", "um", "px")
 
 
 @dataclass
@@ -60,6 +61,7 @@ class PlotStyle:
     dpi: int = 300
     legend_pos: str = "outside right"
     font_family: str = "sans"
+    distance_unit: str = "auto"
     show_stats: bool = False
     transparent: bool = False
     channel_labels: dict[str, str] = field(default_factory=dict)
@@ -76,6 +78,8 @@ class PlotStyle:
             out.legend_pos = raw["legend_pos"]
         if raw.get("font_family") in FONT_FAMILIES:
             out.font_family = raw["font_family"]
+        if raw.get("distance_unit") in DISTANCE_UNITS:
+            out.distance_unit = raw["distance_unit"]
         for key in ("show_stats", "transparent"):
             if key in raw and raw[key] is not None:
                 setattr(out, key, bool(raw[key]))
@@ -211,9 +215,13 @@ def _fmt_num(val: float | None, digits: int = 3) -> str:
     return f"{val:.{digits}f}"
 
 
+def _use_um(has_um: bool, unit: str) -> bool:
+    return False if unit == "px" else bool(has_um)
+
+
 def draw_line_profile(ax, line_profile: dict[str, Any], style: PlotStyle) -> None:
-    dist = line_profile.get("distances_um") or line_profile.get("distances_px") or []
-    is_um = bool(line_profile.get("distances_um"))
+    is_um = _use_um(bool(line_profile.get("distances_um")), style.distance_unit)
+    dist = (line_profile.get("distances_um") if is_um else line_profile.get("distances_px")) or []
     channels = line_profile.get("channels") or []
 
     all_y: list[float] = []
@@ -379,8 +387,8 @@ def draw_ica(fig: Figure, region: dict[str, Any], ch_a: dict[str, Any], ch_b: di
 
 def draw_ccf(ax, region: dict[str, Any], style: PlotStyle) -> None:
     ccf = region.get("ccf") or {}
-    is_um = bool(ccf.get("shifts_um"))
-    xs = ccf.get("shifts_um") or ccf.get("shifts_px") or []
+    is_um = _use_um(bool(ccf.get("shifts_um")), style.distance_unit)
+    xs = (ccf.get("shifts_um") if is_um else ccf.get("shifts_px")) or []
     ys = ccf.get("r_values") or []
     valid_pts = [(x, y) for x, y in zip(xs, ys) if y is not None]
     if valid_pts:

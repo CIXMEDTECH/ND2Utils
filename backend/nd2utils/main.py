@@ -2343,6 +2343,7 @@ class ColocTableBody(BaseModel):
     roi_id: str | None = None
     metric: str = "pearson_r"
     format: Literal["csv", "tsv"] = "csv"
+    distance_unit: Literal["auto", "um", "px"] | None = None
 
 
 class ColocRandBody(BaseModel):
@@ -2351,6 +2352,21 @@ class ColocRandBody(BaseModel):
     iterations: int | None = None
     psf_px: float | None = None
     block_size: int | None = None
+
+
+class ColocBatchLinesBody(BaseModel):
+    mode: Literal["auto_per_image", "copy_to_all", "clear"]
+    file_ids: list[str] | None = None
+    source_file_id: str | None = None
+    line_id: str | None = None
+    selected_file_id: str | None = None
+    length_um: float | None = None
+    length_px: float | None = None
+    angle_deg: float = 0.0
+    line_width: int = 3
+    scale: str = "raw"
+    smooth: float = 1.0
+    replace: bool = True
 
 
 def _need_analysis(analysis_id: str, owner_id: str) -> dict[str, Any]:
@@ -2596,6 +2612,7 @@ def api_coloc_table(analysis_id: str, body: ColocTableBody, owner_id: Owner) -> 
             roi_id=body.roi_id,
             metric=body.metric,
             fmt=body.format,
+            distance_unit=body.distance_unit,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
@@ -2624,6 +2641,36 @@ def api_coloc_randomization(analysis_id: str, body: ColocRandBody, owner_id: Own
             iterations=body.iterations,
             psf_px=body.psf_px,
             block_size=body.block_size,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/batch-lines")
+def api_coloc_batch_lines(analysis_id: str, body: ColocBatchLinesBody, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        return coloc_results.apply_batch_lines(
+            rec,
+            owner_id,
+            mode=body.mode,
+            file_ids=body.file_ids,
+            source_file_id=body.source_file_id,
+            line_id=body.line_id,
+            length_um=body.length_um,
+            length_px=body.length_px,
+            angle_deg=body.angle_deg,
+            line_width=body.line_width,
+            scale=body.scale,
+            smooth=body.smooth,
+            replace=body.replace,
+            selected_file_id=body.selected_file_id,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc

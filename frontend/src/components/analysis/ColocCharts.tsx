@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChannelBrief,
+  ColocDistanceUnit,
   ColocLineProfile,
   ColocPlotStyle,
   ColocRegionResult,
@@ -71,8 +72,8 @@ export function PrismLineProfileSvg({
   style: Partial<ColocPlotStyle>;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const dist = profile.distances_um ?? profile.distances_px;
-  const isUm = Boolean(profile.distances_um);
+  const isUm = style.distance_unit !== "px" && Boolean(profile.distances_um);
+  const dist = isUm ? (profile.distances_um ?? profile.distances_px) : profile.distances_px;
   const channels = profile.channels;
 
   const w = 460;
@@ -437,11 +438,11 @@ export function IcaChartSvg({
   );
 }
 
-export function CcfChartSvg({ region }: { region: ColocRegionResult }) {
+export function CcfChartSvg({ region, distanceUnit = "auto" }: { region: ColocRegionResult; distanceUnit?: ColocDistanceUnit }) {
   const ccf = region.ccf;
   if (!ccf || !ccf.shifts_px.length) return null;
-  const xs = ccf.shifts_um ?? ccf.shifts_px;
-  const isUm = Boolean(ccf.shifts_um);
+  const isUm = distanceUnit !== "px" && Boolean(ccf.shifts_um);
+  const xs = isUm ? (ccf.shifts_um ?? ccf.shifts_px) : ccf.shifts_px;
   const w = 360;
   const h = 150;
   const padL = 38;

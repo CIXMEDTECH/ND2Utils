@@ -619,6 +619,7 @@ export const EDU_CLASSIFY_KEYS = ["count_mode", "edu_method", "edu_threshold", "
 
 export type ColocThresholdMethod = "bisection" | "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
 export type ColocProfileScale = "raw" | "8bit" | "normalized";
+export type ColocDistanceUnit = "auto" | "um" | "px";
 export type ColocFigureFormat = "png" | "jpg" | "tiff" | "svg" | "pdf";
 export type ColocChartKind = "line_profile" | "cytofluorogram" | "ica" | "ccf" | "group_summary" | "composite";
 export type ColocTableKind = "line_profile" | "group_column" | "summary" | "ccf" | "cytofluorogram";
@@ -643,6 +644,7 @@ export interface ColocParams {
   cyto_bins: number;
   line_width: number;
   profile_scale: ColocProfileScale;
+  um_per_px_override: number | null;
 }
 
 export const COLOC_DEFAULTS: ColocParams = {
@@ -665,6 +667,7 @@ export const COLOC_DEFAULTS: ColocParams = {
   cyto_bins: 128,
   line_width: 1,
   profile_scale: "raw",
+  um_per_px_override: null,
 };
 
 export interface ColocMetrics {
@@ -818,6 +821,7 @@ export interface ColocPlotStyle {
   dpi: number;
   legend_pos: "outside right" | "upper right" | "upper left" | "none";
   font_family: "sans" | "serif";
+  distance_unit: ColocDistanceUnit;
   show_stats: boolean;
   transparent: boolean;
   channel_labels: Record<string, string>;
@@ -843,6 +847,7 @@ export const COLOC_PLOT_STYLE_DEFAULTS: ColocPlotStyle = {
   dpi: 300,
   legend_pos: "outside right",
   font_family: "sans",
+  distance_unit: "auto",
   show_stats: false,
   transparent: false,
   channel_labels: {},
@@ -855,6 +860,7 @@ export interface ColocResult {
   width: number;
   height: number;
   um_per_px: number | null;
+  file_um_per_px?: number | null;
   channels: ChannelBrief[];
   channel_a: number;
   channel_b: number;
@@ -1204,6 +1210,7 @@ export async function fetchColocTable(
     roi_id?: string | null;
     metric?: string;
     format?: "csv" | "tsv";
+    distance_unit?: ColocDistanceUnit;
   },
 ): Promise<{ text: string; blob: Blob; filename: string }> {
   const res = await fetch(`/api/analyses/${id}/coloc/table`, {
@@ -1224,6 +1231,26 @@ export async function runCostesRandomization(
   body: { file_id: string; roi_id?: string | null; iterations?: number; psf_px?: number; block_size?: number },
 ): Promise<ColocRandomization> {
   return json(await send(`/api/analyses/${id}/coloc/randomization`, "POST", body));
+}
+
+export async function batchColocLines(
+  id: string,
+  body: {
+    mode: "auto_per_image" | "copy_to_all" | "clear";
+    file_ids?: string[] | null;
+    source_file_id?: string | null;
+    line_id?: string | null;
+    selected_file_id?: string | null;
+    length_um?: number | null;
+    length_px?: number | null;
+    angle_deg?: number;
+    line_width?: number;
+    scale?: ColocProfileScale;
+    smooth?: number;
+    replace?: boolean;
+  },
+): Promise<{ updated: number; selected_result?: ColocResult | null }> {
+  return json(await send(`/api/analyses/${id}/coloc/batch-lines`, "POST", body));
 }
 
 export async function exportAnalysis(id: string): Promise<{ id: string }> {
