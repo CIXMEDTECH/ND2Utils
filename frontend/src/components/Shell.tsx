@@ -15,7 +15,7 @@ import {
   Translate,
 } from "@phosphor-icons/react";
 import { t } from "../i18n";
-import { clientSettings } from "../lib/api";
+import { clientSettings, peekClientSettings } from "../lib/api";
 import { APP_VERSION } from "../lib/version";
 import { useActivityTracker } from "../lib/activity";
 import { ActivityIndicator, ActivityLine } from "./Activity";
@@ -47,17 +47,26 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
   );
   const dark = theme === "dark" || (theme === "system" && systemDark);
-  const [version, setVersion] = useState(APP_VERSION);
+  const [version, setVersion] = useState(() => peekClientSettings()?.version ?? APP_VERSION);
+  const [dupelensConfigured, setDupelensConfigured] = useState(
+    () => peekClientSettings()?.dupelens_configured ?? false,
+  );
 
   useEffect(() => {
     let alive = true;
     clientSettings()
-      .then((s) => alive && s.version && setVersion(s.version))
+      .then((s) => {
+        if (!alive) return;
+        if (s.version) setVersion(s.version);
+        setDupelensConfigured(Boolean(s.dupelens_configured));
+      })
       .catch(() => {});
     return () => {
       alive = false;
     };
   }, []);
+
+  const navItems = nav.filter((item) => item.to !== "/dedupe" || dupelensConfigured);
 
   useEffect(() => {
     const query = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -83,7 +92,7 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
           </Link>
 
           <nav className="hidden items-center gap-1 md:flex" aria-label={lang === "zh" ? "主导航" : "Primary navigation"}>
-            {nav.map(({ to, key, Icon }) => (
+            {navItems.map(({ to, key, Icon }) => (
               <NavLink key={to} to={to} className="nav-link">
                 {({ isActive }) => (
                   <>
@@ -154,10 +163,10 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
         as="nav"
         shape="dock"
         className="mobile-nav md:hidden"
-        style={{ "--nav-count": nav.length } as CSSProperties}
+        style={{ "--nav-count": navItems.length } as CSSProperties}
         aria-label={lang === "zh" ? "主导航" : "Primary navigation"}
       >
-        {nav.map(({ to, key, Icon }) => (
+        {navItems.map(({ to, key, Icon }) => (
           <NavLink key={to} to={to} className="mobile-nav-link">
             {({ isActive }) => (
               <>

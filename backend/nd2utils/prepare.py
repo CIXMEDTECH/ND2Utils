@@ -276,7 +276,7 @@ def _build(rec: dict[str, Any], handle: OpenNd2, coords: tuple[int, int, int]) -
 
 
 def is_slide(rec: dict[str, Any]) -> bool:
-    return rec.get("format") in ("ome-tiff", "tiff") and not rec.get("cropped")
+    return rec.get("format") in ("ome-tiff", "tiff") and not rec.get("cropped") and not rec.get("merged")
 
 
 def ensure_slide(file_id: str, source: Path) -> ometiff.Slide:
@@ -571,9 +571,9 @@ def _optics_of(file_id: str, rec: dict[str, Any]) -> dict[str, Any]:
 
 # Version of the metadata readers. Records below it are re-read at startup: 2 = TIFF
 # descriptions with OME-XML the TIFF library missed, vendor JSON (EVOS), palette colours and
-# file-name hints.
-META_REV = 2
-_TIFF_FIELDS = ("channels", "voxel_um", "calibrated", "objective", "magnification", "na", "instrument", "software", "acquired")
+# file-name hints; 3 = CompositeGroupId extraction.
+META_REV = 3
+_TIFF_FIELDS = ("channels", "voxel_um", "calibrated", "objective", "magnification", "na", "instrument", "software", "acquired", "composite_group_id")
 
 
 def _tiff_metadata(file_id: str, rec: dict[str, Any]) -> dict[str, Any] | None:
@@ -628,7 +628,7 @@ def backfill_metadata() -> int:
         if "calibrated" not in rec:
             update.update(_optics_of(file_id, rec))
         if int(rec.get("meta_rev") or 0) < META_REV:
-            if rec.get("format") in ("tiff", "ome-tiff") and not rec.get("cropped"):
+            if rec.get("format") in ("tiff", "ome-tiff") and not rec.get("cropped") and not rec.get("merged"):
                 update.update(_tiff_metadata(file_id, rec) or {})
             else:
                 hinted = naming.enrich({k: rec.get(k) for k in ("name", "magnification", "channels", "is_rgb")})

@@ -5,6 +5,7 @@ import type {
   BatchApplyRequest,
   CodeKind,
   CropRequest,
+  DedupeGroupPreview,
   DedupeJob,
   DupeLensConfig,
   DupeLensEngine,
@@ -100,11 +101,19 @@ export async function serverSettings(): Promise<ServerSettings> {
 }
 
 let cachedSettings: Promise<ServerSettings> | null = null;
+let resolvedSettings: ServerSettings | null = null;
+
+export function peekClientSettings(): ServerSettings | null {
+  return resolvedSettings;
+}
 
 /** Server settings, fetched once per page load (refreshed after an admin changes them). */
 export function clientSettings(refresh = false): Promise<ServerSettings> {
   if (!cachedSettings || refresh) {
-    cachedSettings = serverSettings();
+    cachedSettings = serverSettings().then((next) => {
+      resolvedSettings = next;
+      return next;
+    });
     cachedSettings.catch(() => {
       cachedSettings = null;
     });
@@ -423,6 +432,52 @@ export async function organizeByMagnification(body: {
   regroup?: boolean;
 }): Promise<OrganizeResult> {
   return json(await send("/api/organize/magnification", "POST", body));
+}
+
+export interface MergeChannelMember {
+  file_id: string;
+  file_name: string;
+  key: string;
+  name: string;
+  color: number[];
+  emission_nm: number | null;
+}
+
+export interface MergeChannelGroup {
+  id: string;
+  name: string;
+  output_name: string;
+  folder: string;
+  match_reason: "metadata_group_id" | "filename_and_channel" | "prefix_and_metadata" | string;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  file_ids: string[];
+  channels: MergeChannelMember[];
+}
+
+export interface MergeChannelsResult {
+  groups: MergeChannelGroup[];
+  group_count: number;
+  source_file_count: number;
+  skipped_count: number;
+  created?: FileSummary[];
+  created_count?: number;
+  source_count?: number;
+  source_action?: "archive" | "keep" | "delete";
+  undo?: MoveUndo | null;
+}
+
+export async function mergeChannels(body: {
+  folder?: string;
+  file_ids?: string[];
+  recursive?: boolean;
+  apply?: boolean;
+  group_ids?: string[];
+  source_action?: "archive" | "keep" | "delete";
+  archive_folder?: string;
+}): Promise<MergeChannelsResult> {
+  return json(await send("/api/organize/merge-channels", "POST", body));
 }
 
 export async function undoMove(undo: MoveUndo): Promise<{ restored: number; skipped: number }> {
@@ -1289,12 +1344,21 @@ export async function listDedupeJobs(): Promise<DedupeJob[]> {
   return (await json<{ jobs: DedupeJob[] }>(await fetch("/api/dedupe"))).jobs;
 }
 
+export async function previewDedupeGroups(body: {
+  file_ids?: string[];
+  folders?: string[];
+  auto_group?: boolean;
+}): Promise<DedupeGroupPreview> {
+  return json(await send("/api/dedupe/preview", "POST", body));
+}
+
 export async function createDedupeJob(body: {
   name?: string;
   file_ids?: string[];
   folders?: string[];
   engine_ids?: string[];
   upload_mode?: "channels" | "composite";
+  auto_group?: boolean;
 }): Promise<DedupeJob> {
   return json(await send("/api/dedupe", "POST", body));
 }
@@ -1329,7 +1393,7 @@ export async function reviewDedupeFinding(
 
 export async function applyDedupe(
   jobId: string,
-  body: { remove_file_ids: string[]; action: "move" | "delete"; target_folder?: string },
+  body: { remove_file_ids?: string[]; remove_group_ids?: string[]; action: "move" | "delete"; target_folder?: string },
 ): Promise<{
   action: "move" | "delete";
   count: number;

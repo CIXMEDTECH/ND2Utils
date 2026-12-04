@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from nd2utils import __version__, analyses, auth, dupelens, lifio, naming, ometiff, perf, prepare, slide_render
+from nd2utils import __version__, analyses, auth, dupelens, lifio, merge_channels, naming, ometiff, perf, prepare, slide_render
 from nd2utils.config import ensure_dirs, repo_root, settings
 from nd2utils.export_jobs import _write_ome_tiff, new_job_id, run_export
 from nd2utils.models import (
@@ -799,6 +799,7 @@ _SUMMARY_KEYS = (
     "objective", "magnification", "zoom", "calibrated", "na", "acquired", "instrument",
     "software", "bits_significant", "is_rgb", "created_at", "prepare", "prepared_at",
     "cropped", "crop", "edited", "edits", "orig_width", "orig_height",
+    "composite_group_id", "merged", "merge_sources",
 )
 
 
@@ -1043,6 +1044,41 @@ def api_organize_by_magnification(body: OrganizeBody, owner_id: Owner) -> dict[s
     return result
 
 
+class MergeChannelsBody(BaseModel):
+    folder: str = ""
+    file_ids: list[str] | None = None
+    recursive: bool = True
+    apply: bool = False
+    group_ids: list[str] | None = None
+    source_action: Literal["archive", "keep", "delete"] = "archive"
+    archive_folder: str = merge_channels.DEFAULT_ARCHIVE_FOLDER
+
+
+@app.post("/api/organize/merge-channels")
+def api_merge_channels(body: MergeChannelsBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        if not body.apply:
+            return merge_channels.plan_merge(
+                owner_id,
+                folder=body.folder,
+                file_ids=body.file_ids,
+                recursive=body.recursive,
+            )
+        return merge_channels.apply_merge(
+            owner_id,
+            folder=body.folder,
+            file_ids=body.file_ids,
+            recursive=body.recursive,
+            group_ids=body.group_ids,
+            source_action=body.source_action,
+            archive_folder=body.archive_folder,
+        )
+    except PathError as exc:
+        raise _bad_path(exc) from exc
+    except merge_channels.MergeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
+
 class UndoMoveBody(BaseModel):
     files: list[dict[str, str]] = []
     folders_removed: list[str] = []
@@ -1170,7 +1206,7 @@ def api_update_file(file_id: str, body: FilePatch, owner_id: Owner) -> dict[str,
             raise _bad_path(exc) from exc
     else:
         name = _source_name(body.name) if body.name is not None else rec.get("name")
-        if not rec.get("cropped") and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name)):
+        if not rec.get("cropped") and not rec.get("merged") and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name)):
             raise HTTPException(status_code=400, detail={"code": "bad_extension", "message": "Keep the file extension when renaming."})
     folder = _folder_arg(body.folder) if body.folder is not None else rec.get("folder") or ""
     clash = find_file(owner_id, folder, name)
@@ -2831,12 +2867,19 @@ def _raise_dupelens(exc: dupelens.DupeLensError) -> None:
     raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
+class DedupePreviewBody(BaseModel):
+    file_ids: list[str] = []
+    folders: list[str] = []
+    auto_group: bool = True
+
+
 class DedupeCreateBody(BaseModel):
     name: str = ""
     file_ids: list[str] = []
     folders: list[str] = []
     engine_ids: list[str] = []
     upload_mode: Literal["channels", "composite"] = "channels"
+    auto_group: bool = True
 
 
 class DedupeReviewBody(BaseModel):
@@ -2845,7 +2888,8 @@ class DedupeReviewBody(BaseModel):
 
 
 class DedupeApplyBody(BaseModel):
-    remove_file_ids: list[str]
+    remove_file_ids: list[str] = []
+    remove_group_ids: list[str] = []
     action: Literal["move", "delete"] = "move"
     target_folder: str = dupelens.DEFAULT_TARGET_FOLDER
 
@@ -2874,14 +2918,24 @@ def api_list_dedupe(owner_id: Owner) -> dict[str, Any]:
     return {"jobs": [dupelens.job_view(rec, owner_id, full=False) for rec in dupelens.list_jobs(owner_id)]}
 
 
+@app.post("/api/dedupe/preview")
+def api_preview_dedupe(body: DedupePreviewBody, owner_id: Owner) -> dict[str, Any]:
+    if not body.file_ids and not body.folders:
+        return {"file_count": 0, "group_count": 0, "multi_file_groups": 0, "groups": []}
+    ids: list[str] = list(body.file_ids)
+    for folder in body.folders:
+        ids.extend(rec["id"] for rec in files_in_folder(owner_id, _folder_arg(folder)))
+    unique_ids = list(dict.fromkeys(ids))
+    if not unique_ids:
+        return {"file_count": 0, "group_count": 0, "multi_file_groups": 0, "groups": []}
+    for fid in unique_ids:
+        _need(fid, owner_id)
+    return dupelens.preview_groups(owner_id, unique_ids, auto_group=body.auto_group)
+
+
 @app.post("/api/dedupe")
 def api_create_dedupe(body: DedupeCreateBody, owner_id: Owner) -> dict[str, Any]:
     ids = _analysis_file_ids(owner_id, body.file_ids, body.folders)
-    if len(ids) < 2:
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "dupelens_too_few", "message": "Select at least 2 images to check for duplicates."},
-        )
     try:
         rec = dupelens.create_job(
             owner_id,
@@ -2889,6 +2943,7 @@ def api_create_dedupe(body: DedupeCreateBody, owner_id: Owner) -> dict[str, Any]
             file_ids=ids,
             engine_ids=body.engine_ids,
             upload_mode=body.upload_mode,
+            auto_group=body.auto_group,
         )
     except dupelens.DupeLensError as exc:
         _raise_dupelens(exc)
@@ -2955,6 +3010,7 @@ def api_apply_dedupe(job_id: str, body: DedupeApplyBody, owner_id: Owner) -> dic
             job_id,
             owner_id,
             remove_file_ids=body.remove_file_ids,
+            remove_group_ids=body.remove_group_ids,
             action=body.action,
             target_folder=body.target_folder,
         )

@@ -67,6 +67,11 @@ export interface FileSummary {
   cropped?: boolean | null;
   /** True when modified by in-place or studio channel/crop edits. */
   edited?: boolean | null;
+  /** EVOS / vendor metadata group ID linking split channels of one field. */
+  composite_group_id?: string | null;
+  /** True when created by merging split single-channel files into a composite OME-TIFF. */
+  merged?: boolean | null;
+  merge_sources?: { id: string; name: string; channel: string }[] | null;
   orig_width?: number | null;
   orig_height?: number | null;
   crop?: {
@@ -422,8 +427,42 @@ export interface DedupePairEngineEntry {
   review?: DedupeReview | null;
 }
 
+export interface DedupeFieldGroup {
+  id: string;
+  name: string;
+  folder: string;
+  file_ids: string[];
+  file_channels?: Record<string, string>;
+  channels: string[];
+  primary_file_id: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  cropped: boolean;
+  created_at: number | null;
+  acquired: string | null;
+  live_file_ids?: string[];
+  exists?: boolean;
+  current_folder?: string | null;
+}
+
+export interface DedupeGroupPreview {
+  file_count: number;
+  group_count: number;
+  multi_file_groups: number;
+  groups: {
+    id: string;
+    name: string;
+    folder: string;
+    file_count: number;
+    channels: string[];
+  }[];
+}
+
 export interface DedupePair {
   id: string;
+  group_a_id?: string;
+  group_b_id?: string;
   file_a_id: string;
   file_b_id: string;
   status: "high_confidence" | "needs_review";
@@ -441,6 +480,8 @@ export interface DedupePair {
 
 export interface DedupeCluster {
   id: string;
+  group_ids?: string[];
+  recommended_keep_group?: string;
   file_ids: string[];
   recommended_keep: string;
   max_status: "high_confidence" | "needs_review";
@@ -450,11 +491,13 @@ export interface DedupeCluster {
 
 export interface DedupeSummary {
   total_files: number;
+  total_groups?: number;
   duplicate_pairs: number;
   high_confidence_pairs: number;
   needs_review_pairs: number;
   cluster_count: number;
   high_confidence_cluster_count: number;
+  redundant_groups?: number;
   redundant_count: number;
   total_redundant_count: number;
 }
@@ -485,6 +528,9 @@ export interface DedupeJob {
   error_code?: string | null;
   file_ids: string[];
   file_count: number;
+  group_count?: number;
+  auto_group?: boolean;
+  field_groups?: Record<string, DedupeFieldGroup>;
   file_snapshots?: Record<string, DedupeFileSnapshot>;
   engine_ids: string[];
   upload_mode: "channels" | "composite";

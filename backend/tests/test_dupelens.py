@@ -389,3 +389,147 @@ def test_end_to_end_dedupe_and_isolation(client, configure_dupelens, monkeypatch
     # Delete dedupe job
     assert client.delete(f"/api/dedupe/{job_id}").status_code == 200
     assert client.get(f"/api/dedupe/{job_id}").status_code == 404
+
+
+def test_field_grouping_by_filename_rules():
+    # Single-channel split files in same folder merge into 1 group
+    records = [
+        {"id": "1", "name": "0163_DAPI.tif", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+        {"id": "2", "name": "0163_GFP.tif", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+        {"id": "3", "name": "0163_RFP.ome.tiff", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+        # Different folder with same name -> separate group so cross-folder duplicates are compared
+        {"id": "4", "name": "0163_DAPI.tif", "folder": "b", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+        # Same channel collision in same folder -> separate group
+        {"id": "5", "name": "0163_GFP.tiff", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+        # Multi-channel file -> standalone
+        {"id": "6", "name": "0163_DAPI.nd2", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "DAPI"}, {"name": "GFP"}], "size_bytes": 200},
+        # No channel token -> standalone
+        {"id": "7", "name": "sample_image.tif", "folder": "a", "width": 512, "height": 512, "channels": [{"name": "C0"}], "size_bytes": 100},
+    ]
+    groups = dupelens.group_files(records, auto_group=True)
+    # Expected 5 groups: {1,2,3}, {4}, {5}, {6}, {7}
+    assert len(groups) == 5
+    multi = [g for g in groups.values() if len(g["file_ids"]) > 1]
+    assert len(multi) == 1
+    assert set(multi[0]["file_ids"]) == {"1", "2", "3"}
+    assert multi[0]["name"] == "0163"
+    assert multi[0]["channels"] == ["DAPI", "GFP", "RFP"]
+
+    # auto_group=False keeps all 7 separate
+    assert len(dupelens.group_files(records, auto_group=False)) == 7
+
+
+def test_grouped_upload_respects_group_limit_and_moves_all_channels(client, configure_dupelens, monkeypatch, tmp_path):
+    dapi_arr = np.zeros((64, 64), dtype=np.uint16)
+    dapi_arr[10:30, 10:30] = 30000
+    gfp_arr = np.zeros((64, 64), dtype=np.uint16)
+    gfp_arr[20:45, 20:45] = 45000
+
+    files_meta = []
+    for folder in ("exp1", "exp2"):
+        p_dapi = tmp_path / f"{folder}_001_DAPI.tif"
+        p_gfp = tmp_path / f"{folder}_001_GFP.tif"
+        tifffile.imwrite(p_dapi, dapi_arr)
+        tifffile.imwrite(p_gfp, gfp_arr)
+        # Upload with identical field names across two folders: 001_DAPI.tif & 001_GFP.tif
+        with p_dapi.open("rb") as fh:
+            r1 = client.post("/api/files", params={"folder": folder}, files={"file": ("001_DAPI.tif", fh)})
+        with p_gfp.open("rb") as fh:
+            r2 = client.post("/api/files", params={"folder": folder}, files={"file": ("001_GFP.tif", fh)})
+        assert r1.status_code == 200 and r2.status_code == 200
+        files_meta.append((folder, r1.json(), r2.json()))
+
+    # Preview for exp1 alone -> 2 files, 1 field group
+    pv1 = client.post("/api/dedupe/preview", json={"folders": ["exp1"], "auto_group": True}).json()
+    assert pv1["file_count"] == 2
+    assert pv1["group_count"] == 1
+    assert pv1["multi_file_groups"] == 1
+
+    # Submitting exp1 alone fails because 2 channel files = only 1 field group
+    bad = client.post("/api/dedupe", json={"folders": ["exp1"], "auto_group": True})
+    assert bad.status_code == 400
+    assert bad.json()["detail"]["code"] == "dupelens_too_few"
+
+    # Preview across exp1 + exp2 -> 4 files, 2 field groups
+    pv2 = client.post("/api/dedupe/preview", json={"folders": ["exp1", "exp2"], "auto_group": True}).json()
+    assert pv2["file_count"] == 4
+    assert pv2["group_count"] == 2
+    assert pv2["multi_file_groups"] == 2
+
+    submitted_groups: list[dict] = []
+
+    def mock_dupelens_grouped(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/auth/verify":
+            # max_groups = 2, while total files = 4! Must succeed because group_count == 2.
+            return httpx.Response(200, json={"authenticated": True, "max_groups": 2, "max_images_per_group": 8, "quota_exhausted": False})
+        if path == "/v1/jobs" and request.method == "POST":
+            body_text = request.content.decode("latin-1")
+            # Extract groups JSON from multipart body
+            import re
+
+            m = re.search(r'name="groups"\r\n\r\n(\[.*?\])\r\n', body_text, re.S)
+            assert m, "groups field missing from multipart upload"
+            submitted_groups.extend(json.loads(m.group(1)))
+            return httpx.Response(202, json={"analysis_id": "remote-g2", "status": "queued"})
+        if path == "/v1/analyses/remote-g2/wait":
+            return httpx.Response(200, json={"id": "remote-g2", "status": "completed", "progress": 1.0})
+        if path == "/v1/analyses/remote-g2/results":
+            gids = sorted({g["field_group"] for g in submitted_groups})
+            assert len(gids) == 2
+            return httpx.Response(
+                200,
+                json={
+                    "analysis_id": "remote-g2",
+                    "status": "completed",
+                    "groups": gids,
+                    "engine_results": [
+                        {
+                            "run": {"engine_id": "dupelens-scientific", "duration_ms": 90},
+                            "pair_results": [
+                                {
+                                    "group_a": gids[0],
+                                    "group_b": gids[1],
+                                    "status": "high_confidence",
+                                    "score": 0.995,
+                                    "findings": [{"id": "fg-1", "overlap_fraction": 1.0, "used_channels": ["DAPI", "GFP"], "visuals": {}}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        dupelens,
+        "_CLIENT_FACTORY",
+        lambda **kw: httpx.Client(transport=httpx.MockTransport(mock_dupelens_grouped), **kw),
+    )
+
+    created = client.post("/api/dedupe", json={"folders": ["exp1", "exp2"], "auto_group": True})
+    assert created.status_code == 200, created.text
+    assert created.json()["group_count"] == 2
+    job = _wait_dedupe(client, created.json()["id"])
+    assert job["status"] == "done", job
+    assert len(submitted_groups) == 4
+    assert len({g["field_group"] for g in submitted_groups}) == 2
+    assert {g["channel"] for g in submitted_groups} == {"DAPI", "GFP"}
+
+    cluster = job["clusters"][0]
+    assert len(cluster["group_ids"]) == 2
+    keep_gid = cluster["recommended_keep_group"]
+    remove_gid = [g for g in cluster["group_ids"] if g != keep_gid][0]
+
+    # Moving the duplicate group moves BOTH its DAPI and GFP files together
+    moved = client.post(
+        f"/api/dedupe/{job['id']}/apply",
+        json={"remove_group_ids": [remove_gid], "action": "move", "target_folder": "_duplicates"},
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["count"] == 2
+    for fid in job["field_groups"][remove_gid]["file_ids"]:
+        assert client.get(f"/api/files/{fid}").json()["folder"] == "_duplicates"
+    for fid in job["field_groups"][keep_gid]["file_ids"]:
+        assert client.get(f"/api/files/{fid}").json()["folder"] != "_duplicates"
+

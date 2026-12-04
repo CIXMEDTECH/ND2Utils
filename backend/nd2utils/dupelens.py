@@ -26,7 +26,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from nd2utils import jsoncache, prepare, store
+from nd2utils import field_groups, jsoncache, prepare, store
 from nd2utils.config import ensure_dirs, settings
 
 log = logging.getLogger("nd2utils.dupelens")
@@ -329,13 +329,53 @@ def _fit_max_edge(img: Image.Image, max_edge: int = MAX_IMAGE_EDGE) -> Image.Ima
     return img.resize((nw, nh), Image.Resampling.LANCZOS)
 
 
+def extract_field_and_channel(rec: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    """Delegate field stem and channel extraction to shared field_groups module."""
+    return field_groups.extract_field_stem(rec)
+
+
+def group_files(
+    file_records: list[dict[str, Any]],
+    *,
+    auto_group: bool = True,
+    max_per_group: int = 8,
+) -> dict[str, dict[str, Any]]:
+    """Group split single-channel files of the same field of view into DupeLens field groups."""
+    return field_groups.group_files(file_records, auto_group=auto_group, max_per_group=max_per_group, for_merge=False)
+
+
+def preview_groups(owner_id: str, file_ids: list[str], *, auto_group: bool = True) -> dict[str, Any]:
+    records = [r for r in (store.get_owned_file(fid, owner_id) for fid in dict.fromkeys(file_ids)) if r]
+    groups = group_files(records, auto_group=auto_group)
+    multi = sum(1 for g in groups.values() if len(g["file_ids"]) > 1)
+    return {
+        "file_count": len(records),
+        "group_count": len(groups),
+        "multi_file_groups": multi,
+        "groups": [
+            {
+                "id": g["id"],
+                "name": g["name"],
+                "folder": g["folder"],
+                "file_count": len(g["file_ids"]),
+                "channels": g["channels"],
+                "match_reason": g.get("match_reason", "single"),
+            }
+            for g in groups.values()
+        ],
+    }
+
+
 def _render_file_for_upload(
     file_id: str,
     rec: dict[str, Any],
     mode: str,
     max_images_per_group: int,
     out_dir: Path,
+    *,
+    field_group: str | None = None,
 ) -> list[tuple[Path, dict[str, str]]]:
+    group_id = field_group or file_id
     compressed = prepare.get(file_id, rec, store.source_path(file_id), "display", prepare.DEFAULT, wait=True)
     raw = gzip.decompress(compressed)
     planes, colors = prepare._unpack_display(raw)  # noqa: SLF001
@@ -362,7 +402,7 @@ def _render_file_for_upload(
         img = _fit_max_edge(Image.fromarray(arr, mode="RGB"))
         path = out_dir / f"{file_id}_merge.png"
         img.save(path, format="PNG")
-        return [(path, {"filename": path.name, "field_group": file_id, "channel": "Merge"})]
+        return [(path, {"filename": path.name, "field_group": group_id, "channel": "Merge"})]
 
     limit = max(1, min(len(planes), int(max_images_per_group or 8)))
     used: set[str] = set()
@@ -373,7 +413,58 @@ def _render_file_for_upload(
         img = _fit_max_edge(Image.fromarray(np.asarray(planes[i], dtype=np.uint8), mode="L"))
         path = out_dir / f"{file_id}_c{i}.png"
         img.save(path, format="PNG")
-        out.append((path, {"filename": path.name, "field_group": file_id, "channel": ch_name}))
+        out.append((path, {"filename": path.name, "field_group": group_id, "channel": ch_name}))
+    return out
+
+
+def _render_group_for_upload(
+    group: dict[str, Any],
+    owner_id: str,
+    mode: str,
+    max_images_per_group: int,
+    out_dir: Path,
+) -> list[tuple[Path, dict[str, str]]]:
+    fids: list[str] = list(group["file_ids"])
+    if len(fids) == 1:
+        fid = fids[0]
+        rec = store.get_owned_file(fid, owner_id)
+        if not rec:
+            raise DupeLensError("not_found", 404, f"File {fid} no longer exists.")
+        return _render_file_for_upload(fid, rec, mode, max_images_per_group, out_dir, field_group=group["id"])
+
+    limit = max(1, int(max_images_per_group or 8))
+    used: set[str] = set()
+    out: list[tuple[Path, dict[str, str]]] = []
+    file_channels = group.get("file_channels") or {}
+    for idx, fid in enumerate(fids[:limit]):
+        rec = store.get_owned_file(fid, owner_id)
+        if not rec:
+            raise DupeLensError("not_found", 404, f"File {fid} no longer exists.")
+        compressed = prepare.get(fid, rec, store.source_path(fid), "display", prepare.DEFAULT, wait=True)
+        raw = gzip.decompress(compressed)
+        planes, colors = prepare._unpack_display(raw)  # noqa: SLF001
+        if not planes:
+            raise DupeLensError("dupelens_error", 400, f"No image planes for {rec.get('name') or fid}")
+        ch_hint = str(file_channels.get(fid) or "")
+        if ch_hint and ch_hint not in used:
+            used.add(ch_hint)
+            ch_name = ch_hint
+        else:
+            meta = (rec.get("channels") or [{}])[0] if rec.get("channels") else {}
+            ch_name = normalize_channel_name(meta, idx, used)
+
+        if bool(rec.get("is_rgb")) and len(planes) == 3:
+            h, w = planes[0].shape
+            acc = np.zeros((h, w, 3), dtype=np.float32)
+            for i in range(3):
+                color = colors[i] if i < len(colors) else [255, 255, 255]
+                acc += planes[i][..., None].astype(np.float32) * (np.asarray(color[:3], dtype=np.float32) / 255.0)
+            img = _fit_max_edge(Image.fromarray(np.clip(acc + 0.5, 0, 255).astype(np.uint8), mode="RGB"))
+        else:
+            img = _fit_max_edge(Image.fromarray(np.asarray(planes[0], dtype=np.uint8), mode="L"))
+        path = out_dir / f"{fid}_g{idx}.png"
+        img.save(path, format="PNG")
+        out.append((path, {"filename": path.name, "field_group": group["id"], "channel": ch_name}))
     return out
 
 
@@ -454,8 +545,29 @@ def _snapshot_file(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def parse_results(raw_results: dict[str, Any], file_snapshots: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    valid_ids = set(file_snapshots.keys())
+def _synthesize_groups(file_snapshots: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        fid: {
+            "id": fid,
+            "name": snap.get("name") or fid,
+            "folder": snap.get("folder") or "",
+            "file_ids": [fid],
+            "file_channels": {},
+            "channels": [str(c.get("name") or "") for c in (snap.get("channels") or []) if isinstance(c, dict)],
+            "primary_file_id": fid,
+            "size_bytes": int(snap.get("size_bytes") or 0),
+            "width": snap.get("width"),
+            "height": snap.get("height"),
+            "cropped": bool(snap.get("cropped")),
+            "created_at": float(snap.get("created_at") or 0.0),
+            "acquired": snap.get("acquired"),
+        }
+        for fid, snap in file_snapshots.items()
+    }
+
+
+def parse_results(raw_results: dict[str, Any], field_groups: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    valid_ids = set(field_groups.keys())
     by_pair: dict[tuple[str, str], dict[str, Any]] = {}
 
     for engine in raw_results.get("engine_results") or []:
@@ -494,10 +606,14 @@ def parse_results(raw_results: dict[str, Any], file_snapshots: dict[str, dict[st
             }
             existing = by_pair.get(key)
             if existing is None:
+                fa = str(field_groups[a].get("primary_file_id") or a)
+                fb = str(field_groups[b].get("primary_file_id") or b)
                 by_pair[key] = {
                     "id": f"{a}:{b}",
-                    "file_a_id": a,
-                    "file_b_id": b,
+                    "group_a_id": a,
+                    "group_b_id": b,
+                    "file_a_id": fa,
+                    "file_b_id": fb,
                     "status": status,
                     "score": score,
                     "evidence_insufficient": entry["evidence_insufficient"],
@@ -535,19 +651,19 @@ def parse_results(raw_results: dict[str, Any], file_snapshots: dict[str, dict[st
     return pairs
 
 
-def _choose_recommended_keep(member_ids: list[str], file_snapshots: dict[str, dict[str, Any]]) -> str:
-    def _rank(fid: str) -> tuple[Any, ...]:
-        snap = file_snapshots.get(fid) or {}
+def _choose_recommended_keep(member_ids: list[str], groups: dict[str, dict[str, Any]]) -> str:
+    def _rank(gid: str) -> tuple[Any, ...]:
+        g = groups.get(gid) or {}
         return (
-            1 if snap.get("cropped") else 0,
-            -(int(snap.get("width") or 0) * int(snap.get("height") or 0)),
-            -len(snap.get("channels") or []),
-            -int(snap.get("size_bytes") or 0),
-            str(snap.get("acquired") or "9999"),
-            float(snap.get("created_at") or 0.0),
-            len(str(snap.get("folder") or "")),
-            str(snap.get("name") or fid).lower(),
-            fid,
+            1 if g.get("cropped") else 0,
+            -(int(g.get("width") or 0) * int(g.get("height") or 0)),
+            -len(g.get("channels") or []),
+            -int(g.get("size_bytes") or 0),
+            str(g.get("acquired") or "9999"),
+            float(g.get("created_at") or 0.0),
+            len(str(g.get("folder") or "")),
+            str(g.get("name") or gid).lower(),
+            gid,
         )
 
     return min(member_ids, key=_rank)
@@ -555,8 +671,14 @@ def _choose_recommended_keep(member_ids: list[str], file_snapshots: dict[str, di
 
 def compute_clusters(
     pairs: list[dict[str, Any]],
-    file_snapshots: dict[str, dict[str, Any]],
+    entities: dict[str, dict[str, Any]],
+    file_snapshots: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    # Support both field_groups dicts and legacy file_snapshots dicts.
+    is_group_map = any(isinstance(v, dict) and "file_ids" in v for v in entities.values())
+    groups = entities if is_group_map else _synthesize_groups(entities)
+    snapshots = file_snapshots if file_snapshots is not None else ({} if is_group_map else entities)
+
     active_pairs = [p for p in pairs if ((p.get("review") or {}).get("decision") != "excluded")]
     parent: dict[str, str] = {}
 
@@ -575,46 +697,70 @@ def compute_clusters(
                 parent[ra] = rb
 
     for p in active_pairs:
-        union(p["file_a_id"], p["file_b_id"])
+        ga = str(p.get("group_a_id") or p["file_a_id"])
+        gb = str(p.get("group_b_id") or p["file_b_id"])
+        union(ga, gb)
 
-    groups: dict[str, list[str]] = {}
-    for fid in parent:
-        groups.setdefault(find(fid), []).append(fid)
+    components: dict[str, list[str]] = {}
+    for gid in parent:
+        components.setdefault(find(gid), []).append(gid)
 
     clusters: list[dict[str, Any]] = []
-    for root, members in groups.items():
+    for root, members in components.items():
         if len(members) < 2:
             continue
         member_set = set(members)
-        cluster_pairs = [p for p in active_pairs if p["file_a_id"] in member_set and p["file_b_id"] in member_set]
-        keep = _choose_recommended_keep(members, file_snapshots)
-        ordered_members = [keep] + sorted([m for m in members if m != keep], key=lambda fid: str((file_snapshots.get(fid) or {}).get("name") or fid).lower())
+        cluster_pairs = [
+            p
+            for p in active_pairs
+            if str(p.get("group_a_id") or p["file_a_id"]) in member_set
+            and str(p.get("group_b_id") or p["file_b_id"]) in member_set
+        ]
+        keep_group = _choose_recommended_keep(members, groups)
+        ordered_groups = [keep_group] + sorted(
+            [m for m in members if m != keep_group],
+            key=lambda gid: str((groups.get(gid) or {}).get("name") or gid).lower(),
+        )
+        ordered_files: list[str] = []
+        for gid in ordered_groups:
+            ordered_files.extend(groups.get(gid, {}).get("file_ids") or [gid])
+        keep_primary = str(groups.get(keep_group, {}).get("primary_file_id") or keep_group)
         has_high = any(p["status"] == "high_confidence" for p in cluster_pairs)
         max_score = max((float(p.get("score") or 0.0) for p in cluster_pairs), default=0.0)
         clusters.append(
             {
                 "id": f"cluster-{root[:12]}",
-                "file_ids": ordered_members,
-                "recommended_keep": keep,
+                "group_ids": ordered_groups,
+                "recommended_keep_group": keep_group,
+                "file_ids": ordered_files,
+                "recommended_keep": keep_primary,
                 "max_status": "high_confidence" if has_high else "needs_review",
                 "max_score": max_score,
                 "pair_ids": [p["id"] for p in cluster_pairs],
             }
         )
 
-    clusters.sort(key=lambda c: (0 if c["max_status"] == "high_confidence" else 1, -c["max_score"], -len(c["file_ids"])))
+    clusters.sort(key=lambda c: (0 if c["max_status"] == "high_confidence" else 1, -c["max_score"], -len(c["group_ids"])))
     high_pairs = sum(1 for p in active_pairs if p["status"] == "high_confidence")
     review_pairs = sum(1 for p in active_pairs if p["status"] == "needs_review")
     high_clusters = [c for c in clusters if c["max_status"] == "high_confidence"]
+
+    def _redundant_files(c: dict[str, Any]) -> int:
+        keep_g = c["recommended_keep_group"]
+        return sum(len(groups.get(gid, {}).get("file_ids") or [gid]) for gid in c["group_ids"] if gid != keep_g)
+
+    total_files = len(snapshots) if snapshots else sum(len(g.get("file_ids") or [gid]) for gid, g in groups.items())
     summary = {
-        "total_files": len(file_snapshots),
+        "total_files": total_files,
+        "total_groups": len(groups),
         "duplicate_pairs": len(active_pairs),
         "high_confidence_pairs": high_pairs,
         "needs_review_pairs": review_pairs,
         "cluster_count": len(clusters),
         "high_confidence_cluster_count": len(high_clusters),
-        "redundant_count": sum(max(0, len(c["file_ids"]) - 1) for c in high_clusters),
-        "total_redundant_count": sum(max(0, len(c["file_ids"]) - 1) for c in clusters),
+        "redundant_groups": sum(max(0, len(c["group_ids"]) - 1) for c in high_clusters),
+        "redundant_count": sum(_redundant_files(c) for c in high_clusters),
+        "total_redundant_count": sum(_redundant_files(c) for c in clusters),
     }
     return clusters, summary
 
@@ -626,13 +772,15 @@ def create_job(
     file_ids: list[str],
     engine_ids: list[str] | None = None,
     upload_mode: str = "channels",
+    auto_group: bool = True,
 ) -> dict[str, Any]:
     if not is_configured():
         raise DupeLensError("dupelens_unconfigured", 400, "DupeLens is not configured.")
     unique_ids = list(dict.fromkeys(file_ids))
     if len(unique_ids) < 2:
-        raise DupeLensError("dupelens_too_few", 400, "Select at least 2 images to check for duplicates.")
+        raise DupeLensError("dupelens_too_few", 400, "Select at least 2 field groups to check for duplicates.")
 
+    records: list[dict[str, Any]] = []
     snapshots: dict[str, dict[str, Any]] = {}
     for fid in unique_ids:
         rec = store.get_owned_file(fid, owner_id)
@@ -640,7 +788,16 @@ def create_job(
             raise DupeLensError("not_found", 404, f"File {fid} not found.")
         if rec.get("status") != "ready":
             raise DupeLensError("not_ready", 409, rec.get("error") or "File is not ready.")
+        records.append(rec)
         snapshots[fid] = _snapshot_file(rec)
+
+    field_groups = group_files(records, auto_group=auto_group)
+    if len(field_groups) < 2:
+        raise DupeLensError(
+            "dupelens_too_few",
+            400,
+            "At least 2 distinct field groups are required (all selected files belong to the same field group).",
+        )
 
     clean_mode = "composite" if upload_mode == "composite" else "channels"
     chosen_engines = [str(e).strip() for e in (engine_ids or []) if str(e).strip()]
@@ -651,7 +808,7 @@ def create_job(
     job_id = uuid.uuid4().hex
     record: dict[str, Any] = {
         "id": job_id,
-        "name": (name or "").strip()[:120] or f"Dedupe ({len(unique_ids)})",
+        "name": (name or "").strip()[:120] or f"Dedupe ({len(field_groups)})",
         "status": "queued",
         "stage": "queued",
         "progress": 0.0,
@@ -659,6 +816,9 @@ def create_job(
         "error": None,
         "error_code": None,
         "file_ids": unique_ids,
+        "group_count": len(field_groups),
+        "auto_group": bool(auto_group),
+        "field_groups": field_groups,
         "file_snapshots": snapshots,
         "engine_ids": chosen_engines,
         "upload_mode": clean_mode,
@@ -671,11 +831,13 @@ def create_job(
         "clusters": [],
         "summary": {
             "total_files": len(unique_ids),
+            "total_groups": len(field_groups),
             "duplicate_pairs": 0,
             "high_confidence_pairs": 0,
             "needs_review_pairs": 0,
             "cluster_count": 0,
             "high_confidence_cluster_count": 0,
+            "redundant_groups": 0,
             "redundant_count": 0,
             "total_redundant_count": 0,
         },
@@ -698,8 +860,8 @@ def _run_job(job_id: str) -> None:
     if not rec:
         return
     owner_id = rec[store.OWNER_FIELD]
-    file_ids: list[str] = list(rec["file_ids"])
     snapshots: dict[str, dict[str, Any]] = dict(rec.get("file_snapshots") or {})
+    field_groups: dict[str, dict[str, Any]] = dict(rec.get("field_groups") or _synthesize_groups(snapshots))
     engine_ids: list[str] = list(rec.get("engine_ids") or [])
     upload_mode: str = rec.get("upload_mode") or "channels"
     staging_dir = _job_dir(job_id) / "staging"
@@ -720,26 +882,24 @@ def _run_job(job_id: str) -> None:
             raise DupeLensError("dupelens_quota", 403, "DupeLens task quota is exhausted.")
         max_groups = int(verify_data.get("max_groups") or verify_data.get("max_images") or 100)
         max_per_group = int(verify_data.get("max_images_per_group") or 8)
-        if len(file_ids) > max_groups:
+        if len(field_groups) > max_groups:
             raise DupeLensError(
                 "dupelens_too_many",
                 413,
-                f"Selected {len(file_ids)} images, exceeding DupeLens max_groups limit ({max_groups}).",
+                f"Selected {len(field_groups)} field groups, exceeding DupeLens max_groups limit ({max_groups}).",
             )
 
         staging_dir.mkdir(parents=True, exist_ok=True)
         upload_items: list[tuple[Path, dict[str, str]]] = []
-        total = max(1, len(file_ids))
-        for idx, fid in enumerate(file_ids):
+        group_list = list(field_groups.values())
+        total = max(1, len(group_list))
+        for idx, grp in enumerate(group_list):
             if _is_cancelled(job_id):
                 _patch(job_id, {"status": "cancelled", "stage": "cancelled", "message": "Cancelled"})
                 return
-            file_rec = store.get_owned_file(fid, owner_id)
-            if not file_rec:
-                raise DupeLensError("not_found", 404, f"File {fid} no longer exists.")
-            upload_items.extend(_render_file_for_upload(fid, file_rec, upload_mode, max_per_group, staging_dir))
+            upload_items.extend(_render_group_for_upload(grp, owner_id, upload_mode, max_per_group, staging_dir))
             progress = 0.05 + 0.35 * ((idx + 1) / total)
-            _patch(job_id, {"progress": round(progress, 3), "message": f"Preparing images ({idx + 1}/{total})"})
+            _patch(job_id, {"progress": round(progress, 3), "message": f"Preparing field groups ({idx + 1}/{total})"})
 
         if _is_cancelled(job_id):
             _patch(job_id, {"status": "cancelled", "stage": "cancelled", "message": "Cancelled"})
@@ -839,8 +999,8 @@ def _run_job(job_id: str) -> None:
         job_dir.mkdir(parents=True, exist_ok=True)
         (job_dir / "results.json").write_text(json.dumps(raw_results, ensure_ascii=False), encoding="utf-8")
 
-        pairs = parse_results(raw_results, snapshots)
-        clusters, summary = compute_clusters(pairs, snapshots)
+        pairs = parse_results(raw_results, field_groups)
+        clusters, summary = compute_clusters(pairs, field_groups, snapshots)
         warnings = list(dict.fromkeys([*(rec.get("warnings") or []), *(raw_results.get("warnings") or [])]))
 
         _patch(
@@ -1045,7 +1205,8 @@ def review_finding(
         if not matched:
             raise DupeLensError("not_found", 404, "Finding not found in this dedupe job.")
         snapshots = dict(rec.get("file_snapshots") or {})
-        clusters, summary = compute_clusters(pairs, snapshots)
+        field_groups = dict(rec.get("field_groups") or _synthesize_groups(snapshots))
+        clusters, summary = compute_clusters(pairs, field_groups, snapshots)
         rec["pairs"] = pairs
         rec["clusters"] = clusters
         rec["summary"] = summary
@@ -1070,7 +1231,8 @@ def apply_dedupe(
     job_id: str,
     owner_id: str,
     *,
-    remove_file_ids: list[str],
+    remove_file_ids: list[str] | None = None,
+    remove_group_ids: list[str] | None = None,
     action: str,
     target_folder: str = DEFAULT_TARGET_FOLDER,
 ) -> dict[str, Any]:
@@ -1080,8 +1242,17 @@ def apply_dedupe(
     if rec is None:
         raise DupeLensError("not_found", 404, "Dedupe job not found.")
 
+    field_groups = rec.get("field_groups") or {}
+    expanded: list[str] = list(remove_file_ids or [])
+    for gid in remove_group_ids or []:
+        grp = field_groups.get(gid)
+        if grp:
+            expanded.extend(grp.get("file_ids") or [])
+        else:
+            expanded.append(gid)
+
     allowed = set(rec.get("file_ids") or [])
-    requested = [fid for fid in dict.fromkeys(remove_file_ids) if fid in allowed]
+    requested = [fid for fid in dict.fromkeys(expanded) if fid in allowed]
     if not requested:
         raise DupeLensError("empty", 400, "Select duplicate files to process.")
 
@@ -1151,15 +1322,21 @@ def apply_dedupe(
 
 def job_view(rec: dict[str, Any], owner_id: str, *, full: bool = False) -> dict[str, Any]:
     out = {k: v for k, v in rec.items() if not k.startswith("_")}
+    snapshots = rec.get("file_snapshots") or {}
+    raw_groups = rec.get("field_groups") or _synthesize_groups(snapshots)
+    group_count = int(rec.get("group_count") or len(raw_groups) or len(rec.get("file_ids") or []))
+    out["group_count"] = group_count
+    out["file_count"] = len(rec.get("file_ids") or [])
+
     if not full:
         out.pop("pairs", None)
         out.pop("clusters", None)
         out.pop("file_snapshots", None)
-        out["file_count"] = len(rec.get("file_ids") or [])
+        out.pop("field_groups", None)
         return out
 
     live_snapshots: dict[str, dict[str, Any]] = {}
-    for fid, snap in (rec.get("file_snapshots") or {}).items():
+    for fid, snap in snapshots.items():
         cur = store.get_owned_file(fid, owner_id)
         live_snapshots[fid] = {
             **snap,
@@ -1167,6 +1344,18 @@ def job_view(rec: dict[str, Any], owner_id: str, *, full: bool = False) -> dict[
             "current_folder": cur.get("folder") if cur else None,
             "current_name": cur.get("name") if cur else None,
         }
+
+    live_groups: dict[str, dict[str, Any]] = {}
+    for gid, grp in raw_groups.items():
+        fids = list(grp.get("file_ids") or [gid])
+        live_fids = [fid for fid in fids if live_snapshots.get(fid, {}).get("exists")]
+        live_groups[gid] = {
+            **grp,
+            "live_file_ids": live_fids,
+            "exists": len(live_fids) > 0,
+            "current_folder": (live_snapshots.get(live_fids[0]) or {}).get("current_folder") if live_fids else grp.get("folder"),
+        }
+
     out["file_snapshots"] = live_snapshots
-    out["file_count"] = len(rec.get("file_ids") or [])
+    out["field_groups"] = live_groups
     return out

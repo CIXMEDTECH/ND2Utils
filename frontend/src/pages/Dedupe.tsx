@@ -35,6 +35,7 @@ import {
   getDedupeJob,
   getDupeLensEngines,
   listDedupeJobs,
+  previewDedupeGroups,
   reviewDedupeFinding,
   thumbUrl,
   undoMove,
@@ -42,7 +43,16 @@ import {
 } from "../lib/api";
 import { detailMessage, formatBytes, formatDateTime, rgbCss } from "../lib/format";
 import { showToast } from "../lib/moves";
-import type { DedupeCluster, DedupeFileSnapshot, DedupeJob, DedupePair, DupeLensEngine, Lang } from "../lib/types";
+import type {
+  DedupeCluster,
+  DedupeFieldGroup,
+  DedupeFileSnapshot,
+  DedupeGroupPreview,
+  DedupeJob,
+  DedupePair,
+  DupeLensEngine,
+  Lang,
+} from "../lib/types";
 import { useApp } from "../store";
 
 interface DedupeLaunchState {
@@ -66,16 +76,53 @@ function stageLabel(status: DedupeJob["status"], lang: Lang): string {
   return t(lang, map[status] ?? "dedupeStageQueued");
 }
 
-function defaultRemovalSet(job: DedupeJob, includeReview: boolean): Set<string> {
+function resolveGroupMap(job: DedupeJob | null): Record<string, DedupeFieldGroup> {
+  if (!job) return {};
+  if (job.field_groups && Object.keys(job.field_groups).length > 0) return job.field_groups;
+  const snapshots = job.file_snapshots ?? {};
+  const fallback: Record<string, DedupeFieldGroup> = {};
+  for (const [fid, snap] of Object.entries(snapshots)) {
+    fallback[fid] = {
+      id: fid,
+      name: snap.current_name || snap.name,
+      folder: snap.current_folder ?? snap.folder,
+      file_ids: [fid],
+      live_file_ids: snap.exists !== false ? [fid] : [],
+      exists: snap.exists !== false,
+      channels: (snap.channels ?? []).map((c) => c.name),
+      primary_file_id: fid,
+      size_bytes: snap.size_bytes,
+      width: snap.width,
+      height: snap.height,
+      cropped: snap.cropped,
+      created_at: snap.created_at,
+      acquired: snap.acquired,
+    };
+  }
+  return fallback;
+}
+
+function groupLiveFileIds(group: DedupeFieldGroup, snapshots: Record<string, DedupeFileSnapshot>): string[] {
+  if (group.live_file_ids) return group.live_file_ids;
+  return group.file_ids.filter((fid) => snapshots[fid]?.exists !== false);
+}
+
+function defaultRemovalGroupSet(job: DedupeJob, includeReview: boolean): Set<string> {
   const out = new Set<string>();
+  const groups = resolveGroupMap(job);
   const snapshots = job.file_snapshots ?? {};
   for (const cluster of job.clusters ?? []) {
     if (!includeReview && cluster.max_status !== "high_confidence") continue;
-    const liveIds = cluster.file_ids.filter((id) => snapshots[id]?.exists !== false);
-    if (liveIds.length < 2) continue;
-    const keepId = liveIds.includes(cluster.recommended_keep) ? cluster.recommended_keep : liveIds[0];
-    for (const fid of liveIds) {
-      if (fid !== keepId) out.add(fid);
+    const memberGroups = cluster.group_ids?.length ? cluster.group_ids : cluster.file_ids;
+    const liveGroups = memberGroups.filter((gid) => {
+      const grp = groups[gid];
+      return grp ? groupLiveFileIds(grp, snapshots).length > 0 : snapshots[gid]?.exists !== false;
+    });
+    if (liveGroups.length < 2) continue;
+    const preferredKeep = cluster.recommended_keep_group || cluster.recommended_keep;
+    const keepId = liveGroups.includes(preferredKeep) ? preferredKeep : liveGroups[0];
+    for (const gid of liveGroups) {
+      if (gid !== keepId) out.add(gid);
     }
   }
   return out;
@@ -135,6 +182,8 @@ export function DedupeHub() {
   const [name, setName] = useState(() => launch?.name ?? "");
   const [pickedFolders, setPickedFolders] = useState<Set<string>>(() => new Set(launch?.folders ?? []));
   const [preselectedIds, setPreselectedIds] = useState<string[]>(() => launch?.fileIds ?? []);
+  const [autoGroup, setAutoGroup] = useState(true);
+  const [groupPreview, setGroupPreview] = useState<DedupeGroupPreview | null>(null);
   const [selectedEngines, setSelectedEngines] = useState<string[]>([]);
   const [uploadMode, setUploadMode] = useState<"channels" | "composite">("channels");
   const [submitting, setSubmitting] = useState(false);
@@ -188,7 +237,6 @@ export function DedupeHub() {
     };
   }, []);
 
-  // Folder -> direct + recursive file counts
   const folderCounts = useMemo(() => {
     const map = new Map<string, number>();
     const allFolders = ["", ...folders.filter((f) => f !== "")];
@@ -199,7 +247,6 @@ export function DedupeHub() {
     return map;
   }, [files, folders]);
 
-  // Direct folder list (root + subfolders that contain files)
   const selectableFolders = useMemo(() => {
     const list: string[] = [];
     if (files.some((f) => !f.folder)) list.push("");
@@ -225,10 +272,36 @@ export function DedupeHub() {
     return files.filter((f) => folderList.some((dir) => !dir || f.folder === dir || f.folder.startsWith(`${dir}/`))).length;
   }, [files, pickedFolders, preselectedIds]);
 
+  const selectionKey = `${preselectedIds.join(",")}|${[...pickedFolders].sort().join(",")}|${autoGroup}|${files.length}`;
+  useEffect(() => {
+    if (resolvedSelectedCount === 0) {
+      setGroupPreview(null);
+      return;
+    }
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      void previewDedupeGroups({
+        file_ids: preselectedIds,
+        folders: [...pickedFolders],
+        auto_group: autoGroup,
+      })
+        .then((res) => {
+          if (!cancelled) setGroupPreview(res);
+        })
+        .catch(() => undefined);
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionKey]);
+
   const configured = serverInfo?.dupelens_configured ?? true;
+  const effectiveGroupCount = groupPreview ? groupPreview.group_count : resolvedSelectedCount;
 
   async function startScan() {
-    if (submitting || !configured || resolvedSelectedCount < 2) return;
+    if (submitting || !configured || effectiveGroupCount < 2) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -242,6 +315,7 @@ export function DedupeHub() {
         folders: folderArr,
         engine_ids: selectedEngines,
         upload_mode: uploadMode,
+        auto_group: autoGroup,
       });
       nav(`/dedupe/${job.id}`);
     } catch (err) {
@@ -369,6 +443,16 @@ export function DedupeHub() {
                     })
                   )}
                 </div>
+
+                <label className="mt-2.5 flex cursor-pointer items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 px-3 py-2 text-xs leading-5">
+                  <input
+                    type="checkbox"
+                    checked={autoGroup}
+                    onChange={(e) => setAutoGroup(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>{t(lang, "dedupeAutoGroup")}</span>
+                </label>
               </div>
 
               <div>
@@ -443,13 +527,31 @@ export function DedupeHub() {
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-4">
-                <span className="font-mono text-xs text-[var(--text-dim)]">
-                  {t(lang, "dedupeSelectedCount")}: <strong className="text-[var(--text)]">{resolvedSelectedCount}</strong>
-                  {resolvedSelectedCount < 2 && ` · ${t(lang, "dedupeNeedTwo")}`}
-                </span>
+                <div className="grid gap-0.5 font-mono text-xs text-[var(--text-dim)]">
+                  <span>
+                    {t(lang, "dedupeSelectedCount")}: <strong className="text-[var(--text)]">{resolvedSelectedCount}</strong>
+                    {resolvedSelectedCount > 0 && (
+                      <>
+                        {" · "}
+                        {t(lang, "dedupeGroupCount")}:{" "}
+                        <strong className="text-[var(--accent)]">
+                          {effectiveGroupCount} {t(lang, "dedupeGroupUnit")}
+                        </strong>
+                      </>
+                    )}
+                  </span>
+                  {groupPreview && groupPreview.multi_file_groups > 0 && (
+                    <span className="text-2xs text-emerald-600 dark:text-emerald-400">
+                      {groupPreview.multi_file_groups} {t(lang, "dedupeMultiFileGroupsHint")}
+                    </span>
+                  )}
+                  {resolvedSelectedCount > 0 && effectiveGroupCount < 2 && (
+                    <span className="text-2xs text-amber-600 dark:text-amber-400">{t(lang, "dedupeNeedTwoGroups")}</span>
+                  )}
+                </div>
                 <button
                   type="button"
-                  disabled={submitting || !configured || resolvedSelectedCount < 2}
+                  disabled={submitting || !configured || effectiveGroupCount < 2}
                   onClick={() => void startScan()}
                   className="primary-action min-h-10 gap-2 px-5 disabled:opacity-45"
                 >
@@ -476,6 +578,7 @@ export function DedupeHub() {
               <ul className="mt-3 grid gap-3">
                 {jobs.map((job) => {
                   const active = ACTIVE_STATUSES.has(job.status);
+                  const grpCount = job.group_count ?? job.summary.total_groups ?? job.file_count;
                   return (
                     <li key={job.id}>
                       <Glass shape="card" className="flex items-start gap-3 p-4">
@@ -501,6 +604,7 @@ export function DedupeHub() {
                           </div>
                           <p className="mt-1 text-xs text-[var(--text-dim)]">
                             {job.file_count} {t(lang, "nFiles")}
+                            {grpCount !== job.file_count ? ` (${grpCount} ${t(lang, "dedupeGroupUnit")})` : ""}
                             {job.status === "done" && (
                               <>
                                 {" · "}
@@ -553,7 +657,7 @@ export function DedupeDetail() {
   const [job, setJob] = useState<DedupeJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [includeReview, setIncludeReview] = useState(false);
-  const [removeIds, setRemoveIds] = useState<Set<string>>(() => new Set());
+  const [removeGroupIds, setRemoveGroupIds] = useState<Set<string>>(() => new Set());
   const [selectionInitJob, setSelectionInitJob] = useState<string | null>(null);
   const [targetFolder, setTargetFolder] = useState("_duplicates");
   const [applying, setApplying] = useState(false);
@@ -570,7 +674,7 @@ export function DedupeDetail() {
       setJob(next);
       setError(null);
       if (next.status === "done" && selectionInitJob !== next.id) {
-        setRemoveIds(defaultRemovalSet(next, includeReview));
+        setRemoveGroupIds(defaultRemovalGroupSet(next, includeReview));
         setSelectionInitJob(next.id);
       }
     } catch (err) {
@@ -592,56 +696,81 @@ export function DedupeDetail() {
 
   function resetSelection(nextIncludeReview: boolean, currentJob: DedupeJob | null = job) {
     setIncludeReview(nextIncludeReview);
-    if (currentJob) setRemoveIds(defaultRemovalSet(currentJob, nextIncludeReview));
+    if (currentJob) setRemoveGroupIds(defaultRemovalGroupSet(currentJob, nextIncludeReview));
   }
 
   const snapshots = job?.file_snapshots ?? {};
+  const groupsMap = useMemo(() => resolveGroupMap(job), [job]);
   const clusters: DedupeCluster[] = job?.clusters ?? [];
   const pairsById = useMemo(() => new Map((job?.pairs ?? []).map((p) => [p.id, p])), [job?.pairs]);
 
-  // Only live files currently marked for removal
-  const liveRemoveIds = useMemo(
-    () => [...removeIds].filter((id) => snapshots[id] && snapshots[id].exists !== false),
-    [removeIds, snapshots],
-  );
-  const removeBytes = useMemo(
-    () => liveRemoveIds.reduce((sum, id) => sum + (snapshots[id]?.size_bytes ?? 0), 0),
-    [liveRemoveIds, snapshots],
+  const liveRemoveGroupIds = useMemo(
+    () =>
+      [...removeGroupIds].filter((gid) => {
+        const grp = groupsMap[gid];
+        return grp ? groupLiveFileIds(grp, snapshots).length > 0 : snapshots[gid]?.exists !== false;
+      }),
+    [groupsMap, removeGroupIds, snapshots],
   );
 
-  function toggleRemove(fileId: string) {
-    setRemoveIds((prev) => {
+  const liveRemoveFileIds = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const gid of liveRemoveGroupIds) {
+      const grp = groupsMap[gid];
+      const fids = grp ? groupLiveFileIds(grp, snapshots) : [gid];
+      for (const fid of fids) {
+        if (!seen.has(fid) && snapshots[fid]?.exists !== false) {
+          seen.add(fid);
+          out.push(fid);
+        }
+      }
+    }
+    return out;
+  }, [groupsMap, liveRemoveGroupIds, snapshots]);
+
+  const removeBytes = useMemo(
+    () => liveRemoveFileIds.reduce((sum, id) => sum + (snapshots[id]?.size_bytes ?? 0), 0),
+    [liveRemoveFileIds, snapshots],
+  );
+
+  function toggleRemoveGroup(groupId: string) {
+    setRemoveGroupIds((prev) => {
       const next = new Set(prev);
-      if (next.has(fileId)) next.delete(fileId);
-      else next.add(fileId);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
       return next;
     });
   }
 
-  function keepOnlyInCluster(cluster: DedupeCluster, keepId: string) {
-    setRemoveIds((prev) => {
+  function keepOnlyInCluster(cluster: DedupeCluster, keepGroupId: string) {
+    const memberGroups = cluster.group_ids?.length ? cluster.group_ids : cluster.file_ids;
+    setRemoveGroupIds((prev) => {
       const next = new Set(prev);
-      for (const fid of cluster.file_ids) {
-        if (snapshots[fid]?.exists === false) continue;
-        if (fid === keepId) next.delete(fid);
-        else next.add(fid);
+      for (const gid of memberGroups) {
+        const grp = groupsMap[gid];
+        const alive = grp ? groupLiveFileIds(grp, snapshots).length > 0 : snapshots[gid]?.exists !== false;
+        if (!alive) continue;
+        if (gid === keepGroupId) next.delete(gid);
+        else next.add(gid);
       }
       return next;
     });
   }
 
   async function handleMoveDedupe() {
-    if (!job || !liveRemoveIds.length || applying) return;
+    if (!job || !liveRemoveFileIds.length || applying) return;
     setApplying(true);
     setError(null);
     try {
       const res = await applyDedupe(job.id, {
-        remove_file_ids: liveRemoveIds,
+        remove_group_ids: liveRemoveGroupIds,
+        remove_file_ids: liveRemoveFileIds,
         action: "move",
         target_folder: targetFolder.trim() || "_duplicates",
       });
       setJob(res.job);
-      setRemoveIds(defaultRemovalSet(res.job, includeReview));
+      setRemoveGroupIds(defaultRemovalGroupSet(res.job, includeReview));
       await refreshFiles();
       showToast(
         `${t(lang, "dedupeMoveDoneToast")} ${res.count} ${t(lang, "nFiles")} → /${res.target_folder || "_duplicates"}`,
@@ -655,16 +784,17 @@ export function DedupeDetail() {
   }
 
   async function handleDeleteDedupe() {
-    if (!job || !liveRemoveIds.length) return;
+    if (!job || !liveRemoveFileIds.length) return;
     setApplying(true);
     setError(null);
     try {
       const res = await applyDedupe(job.id, {
-        remove_file_ids: liveRemoveIds,
+        remove_group_ids: liveRemoveGroupIds,
+        remove_file_ids: liveRemoveFileIds,
         action: "delete",
       });
       setJob(res.job);
-      setRemoveIds(defaultRemovalSet(res.job, includeReview));
+      setRemoveGroupIds(defaultRemovalGroupSet(res.job, includeReview));
       await refreshFiles();
       showToast(`${t(lang, "dedupeDeleteDoneToast")} (${res.count})`, null);
     } catch (err) {
@@ -681,7 +811,7 @@ export function DedupeDetail() {
     try {
       const updated = await reviewDedupeFinding(job.id, pair.finding_id, { decision });
       setJob(updated);
-      setRemoveIds(defaultRemovalSet(updated, includeReview));
+      setRemoveGroupIds(defaultRemovalGroupSet(updated, includeReview));
       const nextPair = updated.pairs?.find((p) => p.id === pair.id) ?? null;
       if (decision === "excluded") setInspectPair(null);
       else if (nextPair) setInspectPair(nextPair);
@@ -713,6 +843,8 @@ export function DedupeDetail() {
     setActiveVisual(keys[0] ?? "");
   }
 
+  const totalGroups = job?.group_count ?? job?.summary.total_groups ?? job?.file_count ?? 0;
+
   return (
     <Shell dense>
       <main className="mx-auto max-w-6xl px-5 py-8 sm:py-12">
@@ -731,7 +863,8 @@ export function DedupeDetail() {
             </h1>
             {job && (
               <p className="mt-1 font-mono text-xs text-[var(--text-dim)]">
-                {stageLabel(job.status, lang)} · {job.file_count} {t(lang, "nFiles")} · {job.engine_ids.join(", ")}
+                {stageLabel(job.status, lang)} · {job.file_count} {t(lang, "nFiles")}
+                {totalGroups !== job.file_count ? ` (${totalGroups} ${t(lang, "dedupeGroupUnit")})` : ""} · {job.engine_ids.join(", ")}
               </p>
             )}
           </div>
@@ -814,19 +947,31 @@ export function DedupeDetail() {
           <>
             {/* Summary cards */}
             <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {(
-                [
-                  ["dedupeSummaryFiles", job.summary.total_files, ""],
-                  ["dedupeSummaryClusters", job.summary.cluster_count, ""],
-                  ["dedupeSummaryHigh", job.summary.high_confidence_pairs, job.summary.high_confidence_pairs > 0 ? "text-amber-600 dark:text-amber-400" : ""],
-                  ["dedupeSummaryReview", job.summary.needs_review_pairs, ""],
-                ] as const
-              ).map(([labelKey, val, tone]) => (
-                <Glass key={labelKey} shape="card" className="p-4">
-                  <p className="text-xs text-[var(--text-dim)]">{t(lang, labelKey)}</p>
-                  <p className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${tone}`}>{val}</p>
-                </Glass>
-              ))}
+              <Glass shape="card" className="p-4">
+                <p className="text-xs text-[var(--text-dim)]">{t(lang, "dedupeSummaryFiles")}</p>
+                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">
+                  {job.summary.total_files}
+                  {totalGroups !== job.summary.total_files && (
+                    <span className="ml-1.5 text-xs font-normal text-[var(--text-dim)]">
+                      / {totalGroups} {t(lang, "dedupeGroupUnit")}
+                    </span>
+                  )}
+                </p>
+              </Glass>
+              <Glass shape="card" className="p-4">
+                <p className="text-xs text-[var(--text-dim)]">{t(lang, "dedupeSummaryClusters")}</p>
+                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">{job.summary.cluster_count}</p>
+              </Glass>
+              <Glass shape="card" className="p-4">
+                <p className="text-xs text-[var(--text-dim)]">{t(lang, "dedupeSummaryHigh")}</p>
+                <p className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${job.summary.high_confidence_pairs > 0 ? "text-amber-600 dark:text-amber-400" : ""}`}>
+                  {job.summary.high_confidence_pairs}
+                </p>
+              </Glass>
+              <Glass shape="card" className="p-4">
+                <p className="text-xs text-[var(--text-dim)]">{t(lang, "dedupeSummaryReview")}</p>
+                <p className="mt-1 font-mono text-2xl font-semibold tabular-nums">{job.summary.needs_review_pairs}</p>
+              </Glass>
             </div>
 
             {job.warnings && job.warnings.length > 0 && (
@@ -851,7 +996,8 @@ export function DedupeDetail() {
                     <div className="flex flex-wrap items-center gap-3">
                       <span className="font-semibold">{t(lang, "dedupeOneClickTitle")}</span>
                       <span className="rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 font-mono text-xs font-semibold text-[var(--accent)]">
-                        {t(lang, "dedupeMarkedCount")}: {liveRemoveIds.length} {t(lang, "nFiles")}
+                        {t(lang, "dedupeMarkedCount")}: {liveRemoveFileIds.length} {t(lang, "nFiles")}
+                        {liveRemoveGroupIds.length !== liveRemoveFileIds.length ? ` (${liveRemoveGroupIds.length} ${t(lang, "dedupeGroupUnit")})` : ""}
                         {removeBytes > 0 ? ` · ${formatBytes(removeBytes, lang)}` : ""}
                       </span>
                       <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-dim)]">
@@ -883,7 +1029,7 @@ export function DedupeDetail() {
                       </label>
                       <button
                         type="button"
-                        disabled={applying || liveRemoveIds.length === 0}
+                        disabled={applying || liveRemoveFileIds.length === 0}
                         onClick={() => void handleMoveDedupe()}
                         className="primary-action min-h-9 gap-1.5 px-4 text-sm disabled:opacity-45"
                       >
@@ -892,7 +1038,7 @@ export function DedupeDetail() {
                       </button>
                       <button
                         type="button"
-                        disabled={applying || liveRemoveIds.length === 0}
+                        disabled={applying || liveRemoveFileIds.length === 0}
                         onClick={() => setConfirmDeleteOpen(true)}
                         className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--danger)_35%,var(--line))] px-3 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] disabled:opacity-45"
                       >
@@ -909,8 +1055,13 @@ export function DedupeDetail() {
                     const clusterPairs = cluster.pair_ids
                       .map((pid) => pairsById.get(pid))
                       .filter((p): p is DedupePair => Boolean(p));
-                    const liveMembers = cluster.file_ids.filter((fid) => snapshots[fid]?.exists !== false);
-                    const allLiveMarked = liveMembers.length > 0 && liveMembers.every((fid) => removeIds.has(fid));
+                    const memberGroups = cluster.group_ids?.length ? cluster.group_ids : cluster.file_ids;
+                    const liveGroups = memberGroups.filter((gid) => {
+                      const grp = groupsMap[gid];
+                      return grp ? groupLiveFileIds(grp, snapshots).length > 0 : snapshots[gid]?.exists !== false;
+                    });
+                    const allLiveMarked = liveGroups.length > 0 && liveGroups.every((gid) => removeGroupIds.has(gid));
+                    const recommendedGroup = cluster.recommended_keep_group || cluster.recommended_keep;
 
                     return (
                       <Glass key={cluster.id} shape="card" className="p-4 sm:p-5">
@@ -927,7 +1078,7 @@ export function DedupeDetail() {
                               {t(lang, cluster.max_status === "high_confidence" ? "dedupeHighConfidence" : "dedupeNeedsReview")}
                             </span>
                             <span className="font-mono text-xs text-[var(--text-dim)]">
-                              {cluster.file_ids.length} {t(lang, "nFiles")} · {t(lang, "dedupeScore")} {(cluster.max_score * 100).toFixed(1)}%
+                              {memberGroups.length} {t(lang, "dedupeGroupUnit")} · {t(lang, "dedupeScore")} {(cluster.max_score * 100).toFixed(1)}%
                             </span>
                           </div>
                         </div>
@@ -940,15 +1091,25 @@ export function DedupeDetail() {
                         )}
 
                         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                          {cluster.file_ids.map((fid) => {
-                            const snap = snapshots[fid];
+                          {memberGroups.map((gid) => {
+                            const grp = groupsMap[gid];
+                            const primaryFid = grp?.primary_file_id || gid;
+                            const snap = snapshots[primaryFid];
                             if (!snap) return null;
-                            const exists = snap.exists !== false;
-                            const markedRemove = exists && removeIds.has(fid);
-                            const isRecommended = fid === cluster.recommended_keep;
+                            const liveFids = grp ? groupLiveFileIds(grp, snapshots) : snap.exists !== false ? [primaryFid] : [];
+                            const exists = liveFids.length > 0;
+                            const markedRemove = exists && removeGroupIds.has(gid);
+                            const isRecommended = gid === recommendedGroup;
+                            const memberSnaps = (grp?.file_ids ?? [primaryFid])
+                              .map((fid) => snapshots[fid])
+                              .filter((s): s is DedupeFileSnapshot => Boolean(s));
+                            const totalBytes = grp?.size_bytes ?? snap.size_bytes;
+                            const displayName = grp && grp.file_ids.length > 1 ? grp.name : snap.current_name || snap.name;
+                            const displayFolder = grp?.current_folder ?? snap.current_folder ?? snap.folder;
+
                             return (
                               <div
-                                key={fid}
+                                key={gid}
                                 className={`flex flex-col rounded-xl border p-3 transition-colors ${
                                   !exists
                                     ? "border-[var(--line)] bg-[var(--bg)]/30 opacity-60"
@@ -962,7 +1123,7 @@ export function DedupeDetail() {
                                     <SnapThumb snap={snap} />
                                   </div>
                                   <div className="min-w-0 flex-1">
-                                    <div className="flex items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
                                       {!exists ? (
                                         <span className="rounded bg-[var(--line)] px-1.5 py-0.5 text-2xs text-[var(--text-dim)]">
                                           {t(lang, "dedupeRemovedBadge")}
@@ -976,37 +1137,50 @@ export function DedupeDetail() {
                                           {t(lang, isRecommended ? "dedupeKeepBadge" : "dedupeKeepingBadge")}
                                         </span>
                                       )}
-                                      {snap.channels?.length ? (
+                                      {memberSnaps.flatMap((s) => s.channels ?? []).slice(0, 6).length ? (
                                         <span className="flex gap-0.5" aria-hidden>
-                                          {snap.channels.map((ch) => (
-                                            <span key={ch.index} className="h-2 w-2 rounded-full" style={{ background: rgbCss(ch.color) }} />
-                                          ))}
+                                          {memberSnaps
+                                            .flatMap((s) => s.channels ?? [])
+                                            .slice(0, 6)
+                                            .map((ch, ci) => (
+                                              <span key={ci} className="h-2 w-2 rounded-full" style={{ background: rgbCss(ch.color) }} />
+                                            ))}
                                         </span>
                                       ) : null}
                                     </div>
-                                    <p className="mt-1 truncate text-sm font-medium" title={snap.current_name || snap.name}>
-                                      {snap.current_name || snap.name}
+                                    <p className="mt-1 truncate text-sm font-medium" title={displayName}>
+                                      {displayName}
                                     </p>
-                                    <p className="truncate font-mono text-2xs text-[var(--text-dim)]">
-                                      /{snap.current_folder ?? snap.folder}
-                                    </p>
+                                    <p className="truncate font-mono text-2xs text-[var(--text-dim)]">/{displayFolder}</p>
                                     <p className="mt-0.5 font-mono text-2xs text-[var(--text-dim)]">
-                                      {snap.width ?? "–"}×{snap.height ?? "–"} · {formatBytes(snap.size_bytes, lang)}
+                                      {snap.width ?? "–"}×{snap.height ?? "–"} · {formatBytes(totalBytes, lang)}
                                     </p>
                                   </div>
                                 </div>
+
+                                {grp && grp.file_ids.length > 1 && (
+                                  <div className="mt-2 rounded-lg bg-[var(--bg)]/60 px-2.5 py-1.5 text-2xs text-[var(--text-dim)]">
+                                    <p className="font-mono font-medium text-[var(--text)]">
+                                      {grp.file_ids.length} {t(lang, "dedupeChannelFilesCount")} ({grp.channels.join(" · ")})
+                                    </p>
+                                    <p className="mt-0.5 truncate font-mono" title={memberSnaps.map((s) => s.current_name || s.name).join(", ")}>
+                                      {memberSnaps.map((s) => s.current_name || s.name).join(", ")}
+                                    </p>
+                                  </div>
+                                )}
+
                                 {exists && (
                                   <div className="mt-3 flex items-center gap-2 border-t border-[var(--line)]/70 pt-2 text-xs">
                                     <button
                                       type="button"
-                                      onClick={() => keepOnlyInCluster(cluster, fid)}
+                                      onClick={() => keepOnlyInCluster(cluster, gid)}
                                       className="rounded-md px-2 py-1 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
                                     >
                                       {t(lang, "dedupeMarkKeep")}
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => toggleRemove(fid)}
+                                      onClick={() => toggleRemoveGroup(gid)}
                                       className={`ml-auto rounded-md px-2 py-1 ${
                                         markedRemove
                                           ? "text-[var(--text-dim)] hover:bg-[var(--bg)]"
@@ -1025,14 +1199,16 @@ export function DedupeDetail() {
                         {clusterPairs.length > 0 && (
                           <div className="mt-4 divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]/40">
                             {clusterPairs.map((pair) => {
-                              const fa = snapshots[pair.file_a_id];
-                              const fb = snapshots[pair.file_b_id];
+                              const ga = groupsMap[pair.group_a_id || pair.file_a_id];
+                              const gb = groupsMap[pair.group_b_id || pair.file_b_id];
+                              const nameA = ga?.name ?? snapshots[pair.file_a_id]?.name ?? pair.file_a_id;
+                              const nameB = gb?.name ?? snapshots[pair.file_b_id]?.name ?? pair.file_b_id;
                               return (
                                 <div key={pair.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
                                   <div className="min-w-0 flex-1">
-                                    <span className="font-medium">{fa?.name ?? pair.file_a_id}</span>
+                                    <span className="font-medium">{nameA}</span>
                                     <span className="mx-1.5 text-[var(--text-dim)]">↔</span>
-                                    <span className="font-medium">{fb?.name ?? pair.file_b_id}</span>
+                                    <span className="font-medium">{nameB}</span>
                                     <span className="ml-2 font-mono text-[var(--text-dim)]">
                                       {t(lang, "dedupeScore")} {(pair.score * 100).toFixed(1)}%
                                       {pair.overlap_fraction != null ? ` · ${t(lang, "dedupeOverlap")} ${(pair.overlap_fraction * 100).toFixed(1)}%` : ""}
@@ -1115,9 +1291,14 @@ export function DedupeDetail() {
         subtitle={
           inspectPair && (
             <span className="font-mono text-xs">
-              {snapshots[inspectPair.file_a_id]?.name ?? inspectPair.file_a_id} ↔{" "}
-              {snapshots[inspectPair.file_b_id]?.name ?? inspectPair.file_b_id} · {t(lang, "dedupeScore")}{" "}
-              {(inspectPair.score * 100).toFixed(1)}%
+              {(groupsMap[inspectPair.group_a_id || inspectPair.file_a_id]?.name ??
+                snapshots[inspectPair.file_a_id]?.name ??
+                inspectPair.file_a_id)}{" "}
+              ↔{" "}
+              {(groupsMap[inspectPair.group_b_id || inspectPair.file_b_id]?.name ??
+                snapshots[inspectPair.file_b_id]?.name ??
+                inspectPair.file_b_id)}{" "}
+              · {t(lang, "dedupeScore")} {(inspectPair.score * 100).toFixed(1)}%
             </span>
           )
         }
@@ -1205,15 +1386,15 @@ export function DedupeDetail() {
           <>
             <p>{t(lang, "dedupeDeleteConfirmBody")}</p>
             <p className="mt-2 font-mono text-xs font-semibold text-[var(--text)]">
-              {liveRemoveIds.length} {t(lang, "nFiles")} · {formatBytes(removeBytes, lang)}
+              {liveRemoveFileIds.length} {t(lang, "nFiles")} · {formatBytes(removeBytes, lang)}
             </p>
             <ul className="mt-2 max-h-36 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--bg)] p-2 font-mono text-2xs">
-              {liveRemoveIds.slice(0, 20).map((fid) => (
+              {liveRemoveFileIds.slice(0, 20).map((fid) => (
                 <li key={fid} className="truncate">
                   /{snapshots[fid]?.current_folder ?? snapshots[fid]?.folder}/{snapshots[fid]?.current_name ?? snapshots[fid]?.name}
                 </li>
               ))}
-              {liveRemoveIds.length > 20 && <li>… (+{liveRemoveIds.length - 20})</li>}
+              {liveRemoveFileIds.length > 20 && <li>… (+{liveRemoveFileIds.length - 20})</li>}
             </ul>
           </>
         }

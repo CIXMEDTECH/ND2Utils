@@ -246,6 +246,9 @@ def _apply_vendor(out: dict[str, Any], js: dict[str, Any]) -> None:
             first["color"] = color
         if emission and not first.get("emission_nm"):
             first["emission_nm"] = emission
+    gid = js.get("CompositeGroupId") or js.get("compositeGroupId") or js.get("GroupId")
+    if gid and str(gid).strip():
+        out["composite_group_id"] = str(gid).strip()
     out["vendor"] = js
 
 
@@ -878,6 +881,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "calibrated": calibrated,
             "na": ome.get("na"),
             "acquired": ome.get("acquired"),
+            "composite_group_id": ome.get("composite_group_id"),
             "instrument": ome.get("instrument") or _tiff_make(slide),
             "software": ome.get("creator") or _tiff_software(slide),
             "bits_significant": ome.get("bits") or (int(np.iinfo(slide.dtype).bits) if np.issubdtype(slide.dtype, np.integer) else None),

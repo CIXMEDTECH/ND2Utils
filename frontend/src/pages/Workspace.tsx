@@ -40,6 +40,7 @@ import { folderInputId } from "../components/DropZone";
 import { ExportPanel } from "../components/ExportPanel";
 import { FileTree, type TreeTarget } from "../components/FileTree";
 import { FolderView } from "../components/FolderView";
+import { MergeChannelsDialog, type MergeTarget } from "../components/MergeChannelsDialog";
 import { MoveDialog } from "../components/MoveDialog";
 import { MoveToast } from "../components/MoveToast";
 import { OrganizeDialog } from "../components/OrganizeDialog";
@@ -63,6 +64,7 @@ import {
   detectNuclei,
   getFile,
   listProjects,
+  peekClientSettings,
   rebuildCache,
   renameFolder,
   resetFile,
@@ -149,7 +151,10 @@ export function Workspace() {
   const updateLockedChannels = useApp((s) => s.updateLockedChannels);
 
   const nav = useNavigate();
-  const [mayRebuild, setMayRebuild] = useState(false);
+  const [mayRebuild, setMayRebuild] = useState(() => peekClientSettings()?.cache_rebuild ?? false);
+  const [dupelensConfigured, setDupelensConfigured] = useState(
+    () => peekClientSettings()?.dupelens_configured ?? false,
+  );
   const [tab, setTab] = useState<WorkspaceTab>("identify");
   const [q, setQ] = useState("");
   const [copied, setCopied] = useState(false);
@@ -167,6 +172,7 @@ export function Workspace() {
   const [deleteAction, setDeleteAction] = useState<DeleteAction | null>(null);
   const [moveDialog, setMoveDialog] = useState<MoveSet | null>(null);
   const [organizeFolder, setOrganizeFolder] = useState<string | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<MergeTarget>(null);
   const folderView = useApp((s) => s.folderView);
   const checkedFolders = useApp((s) => s.checkedFolders);
   const clipboard = useApp((s) => s.clipboard);
@@ -201,7 +207,10 @@ export function Workspace() {
 
   useEffect(() => {
     void clientSettings()
-      .then((s) => setMayRebuild(s.cache_rebuild))
+      .then((s) => {
+        setMayRebuild(s.cache_rebuild);
+        setDupelensConfigured(Boolean(s.dupelens_configured));
+      })
       .catch(() => undefined);
   }, []);
 
@@ -825,12 +834,23 @@ export function Workspace() {
           : []),
         { key: "organize", label: t(lang, "organizeByMag"), icon: <Binoculars size={15} />, disabled: count === 0, onSelect: () => setOrganizeFolder(path) },
         {
-          key: "dedupe",
-          label: t(lang, "dedupeMenuCheck"),
-          icon: <CopySimple size={15} />,
+          key: "merge-channels",
+          label: t(lang, "mergeChannelsMenu"),
+          icon: <Stack size={15} />,
           disabled: count < 2,
-          onSelect: () => nav("/dedupe", { state: { folders: [path], name: path || t(lang, "workspaceRoot") } }),
+          onSelect: () => setMergeTarget({ folder: path, label: path || t(lang, "workspaceRoot") }),
         },
+        ...(dupelensConfigured
+          ? [
+              {
+                key: "dedupe",
+                label: t(lang, "dedupeMenuCheck"),
+                icon: <CopySimple size={15} />,
+                disabled: count < 2,
+                onSelect: () => nav("/dedupe", { state: { folders: [path], name: path || t(lang, "workspaceRoot") } }),
+              },
+            ]
+          : []),
         ...analysisMenuItems(
           picked.folders.length || picked.file_ids.length ? picked : { file_ids: [], folders: [path] },
           path.split("/").pop() || t(lang, "workspaceRoot"),
@@ -887,6 +907,20 @@ export function Workspace() {
       },
       ...analysisMenuItems(selectionFor({ file: file.id }), file.folder.split("/").pop() || file.name, exportChecked ? checkedFiles.length : undefined),
       ...(exportChecked
+        ? [
+            {
+              key: "merge-channels",
+              label: `${t(lang, "mergeChannelsMenu")} (${checkedFiles.length})`,
+              icon: <Stack size={15} />,
+              onSelect: () =>
+                setMergeTarget({
+                  fileIds: checkedFiles.map((f) => f.id),
+                  label: `${checkedFiles.length} ${t(lang, "nFiles")}`,
+                }),
+            },
+          ]
+        : []),
+      ...(dupelensConfigured && exportChecked
         ? [
             {
               key: "dedupe",
@@ -1238,23 +1272,40 @@ export function Workspace() {
               >
                 <ChartBar size={15} className="shrink-0" />
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const sel = currentSelection();
-                  nav("/dedupe", {
-                    state: {
-                      fileIds: sel.file_ids,
-                      folders: sel.folders,
-                      name: `${pickedCount} ${t(lang, "items")}`,
-                    },
-                  });
-                }}
-                className={barButton}
-                title={t(lang, "navDedupe")}
-              >
-                <CopySimple size={15} className="shrink-0" />
-              </button>
+              {selectedIds.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMergeTarget({
+                      fileIds: selectedIds,
+                      label: `${selectedIds.length} ${t(lang, "nFiles")}`,
+                    })
+                  }
+                  className={barButton}
+                  title={t(lang, "mergeChannelsMenu")}
+                >
+                  <Stack size={15} className="shrink-0" />
+                </button>
+              )}
+              {dupelensConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sel = currentSelection();
+                    nav("/dedupe", {
+                      state: {
+                        fileIds: sel.file_ids,
+                        folders: sel.folders,
+                        name: `${pickedCount} ${t(lang, "items")}`,
+                      },
+                    });
+                  }}
+                  className={barButton}
+                  title={t(lang, "navDedupe")}
+                >
+                  <CopySimple size={15} className="shrink-0" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1572,6 +1623,12 @@ export function Workspace() {
                           {selected.name}
                         </h2>
                         <div className="flex shrink-0 items-center gap-1">
+                          {selected.merged && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-2xs font-medium text-emerald-600 dark:text-emerald-400">
+                              <Stack size={11} weight="bold" />
+                              {t(lang, "mergeChannelsBadge")}
+                            </span>
+                          )}
                           {selected.edited && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-2xs font-medium text-amber-500">
                               <SlidersHorizontal size={11} weight="bold" />
@@ -1926,6 +1983,7 @@ export function Workspace() {
       />
       {moveDialog && <MoveDialog items={moveDialog} onClose={() => setMoveDialog(null)} />}
       <OrganizeDialog folder={organizeFolder} onClose={() => setOrganizeFolder(null)} />
+      <MergeChannelsDialog target={mergeTarget} onClose={() => setMergeTarget(null)} />
       <MoveToast />
     </Shell>
   );
