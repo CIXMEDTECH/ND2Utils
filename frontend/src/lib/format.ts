@@ -106,6 +106,14 @@ export function detailMessage(err: unknown, lang: Lang = "en"): string {
     code_expired: "loginExpired",
     code_disabled: "loginDisabled",
     rate_limited: "loginRateLimited",
+    dupelens_unconfigured: "dupelensErrUnconfigured",
+    dupelens_too_few: "dupelensErrTooFew",
+    dupelens_too_many: "dupelensErrTooMany",
+    dupelens_quota: "dupelensErrQuota",
+    dupelens_auth: "dupelensErrAuth",
+    dupelens_forbidden: "dupelensErrForbidden",
+    dupelens_unreachable: "dupelensErrUnreachable",
+    dupelens_error: "dupelensErrGeneric",
   };
   const normalized = code ?? (message === "network" || message.includes("Failed to fetch") ? "network" : "");
   if (normalized && keyByCode[normalized]) return t(lang, keyByCode[normalized]);

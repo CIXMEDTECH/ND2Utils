@@ -1,15 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Navigate, NavLink, useParams } from "react-router-dom";
-import { Check, Database, Gauge, IdentificationCard, Key, Palette, SlidersHorizontal } from "@phosphor-icons/react";
+import { Check, CheckCircle, CopySimple, Database, Gauge, IdentificationCard, Key, Palette, PlugsConnected, SlidersHorizontal, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
 import { AdminCodes } from "../components/AdminCodes";
 import { AdminPerformance } from "../components/AdminPerformance";
 import { Glass } from "../components/Glass";
 import { Shell } from "../components/Shell";
 import { t, type MsgKey } from "../i18n";
-import { clientSettings, type ServerSettings } from "../lib/api";
+import { clientSettings, getDupeLensConfig, testDupeLens, type ServerSettings } from "../lib/api";
 import { detailMessage, formatBytes, formatDateTime } from "../lib/format";
 import { clearLocal, subscribe, usage } from "../lib/previewCache";
-import type { Lang } from "../lib/types";
+import type { DupeLensConfig, DupeLensTestResult, Lang } from "../lib/types";
 import { useApp } from "../store";
 
 type Section = "general" | "codes" | "performance";
@@ -112,6 +112,155 @@ function LocalCache({ lang, info }: { lang: Lang; info: ServerSettings }) {
   );
 }
 
+function DupeLensCard({ lang, isAdmin }: { lang: Lang; isAdmin: boolean }) {
+  const [cfg, setCfg] = useState<DupeLensConfig | null>(null);
+  const [cfgError, setCfgError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<DupeLensTestResult | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getDupeLensConfig()
+      .then((next) => {
+        if (!cancelled) setCfg(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setCfgError(detailMessage(err, lang));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang]);
+
+  async function runTest() {
+    setTesting(true);
+    setResult(null);
+    try {
+      const next = await testDupeLens();
+      setResult(next);
+    } catch (err) {
+      setResult({ ok: false, configured: Boolean(cfg?.configured), error: detailMessage(err, lang) });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const rows: [string, string][] = cfg
+    ? [
+        [t(lang, "dupelensStatus"), t(lang, cfg.configured ? "dupelensConfigured" : "dupelensNotConfigured")],
+        ...(isAdmin && cfg.url ? [[t(lang, "dupelensUrlLabel"), cfg.url] as [string, string]] : []),
+        ...(isAdmin && cfg.code_hint ? [[t(lang, "dupelensCodeLabel"), cfg.code_hint] as [string, string]] : []),
+        [t(lang, "dupelensDefaultEngine"), cfg.default_engine],
+        [t(lang, "dupelensTimeout"), `${cfg.timeout_seconds} s`],
+      ]
+    : [];
+
+  return (
+    <Card icon={<CopySimple size={18} weight="duotone" />} title={t(lang, "dupelensTitle")}>
+      <p className="mt-1 text-sm leading-5 text-[var(--text-dim)]">{t(lang, "dupelensHint")}</p>
+      {cfg ? (
+        <>
+          <Rows mono rows={rows} />
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={testing}
+              onClick={() => void runTest()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--line)] px-3 text-sm transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+            >
+              {testing ? <SpinnerGap size={14} className="animate-spin" /> : <PlugsConnected size={14} />}
+              {t(lang, testing ? "dupelensTesting" : "dupelensTestBtn")}
+            </button>
+            {result && (
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${result.ok ? "text-emerald-600 dark:text-emerald-400" : "text-[var(--danger)]"}`}
+                aria-live="polite"
+              >
+                {result.ok ? <CheckCircle size={14} weight="fill" /> : <WarningCircle size={14} weight="fill" />}
+                {t(lang, result.ok ? "dupelensTestOk" : "dupelensTestFail")}
+                {result.latency_ms !== undefined ? ` (${result.latency_ms} ms)` : ""}
+              </span>
+            )}
+          </div>
+
+          {result && !result.ok && (
+            <p role="alert" className="mt-3 rounded-xl border border-[color-mix(in_srgb,var(--danger)_30%,var(--line))] bg-[color-mix(in_srgb,var(--danger)_7%,var(--bg))] px-3 py-2 text-xs leading-5 text-[var(--danger)]">
+              {result.status_code ? `HTTP ${result.status_code} · ` : ""}
+              {result.error || (result.error_code ? detailMessage({ code: result.error_code }, lang) : t(lang, "dupelensErrGeneric"))}
+            </p>
+          )}
+
+          {result && result.ok && (
+            <div className="mt-3 grid gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/50 p-3 text-xs">
+              <div className="grid gap-1.5 font-mono">
+                {result.label && (
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-dim)]">{t(lang, "dupelensAuthLabel")}</span>
+                    <span>{result.label}</span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-[var(--text-dim)]">{t(lang, "dupelensQuota")}</span>
+                  <span className={result.quota_exhausted ? "font-semibold text-amber-600 dark:text-amber-400" : ""}>
+                    {result.quota_exhausted
+                      ? t(lang, "dupelensQuotaExhausted")
+                      : result.tasks_remaining != null
+                        ? `${result.tasks_remaining}${result.task_quota != null ? ` / ${result.task_quota}` : ""}`
+                        : t(lang, "dupelensQuotaUnlimited")}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-[var(--text-dim)]">{t(lang, "dupelensLimits")}</span>
+                  <span>
+                    {result.max_groups ?? 100} {t(lang, "dupelensLimitsValue")} {result.max_images_per_group ?? 8} {t(lang, "dupelensImagesUnit")}
+                  </span>
+                </div>
+              </div>
+
+              {result.default_engine_available === false && (
+                <p className="mt-1 flex items-center gap-1.5 rounded-lg bg-[color-mix(in_srgb,#f59e0b_14%,transparent)] px-2.5 py-1.5 text-amber-700 dark:text-amber-300">
+                  <WarningCircle size={14} className="shrink-0" />
+                  <span>
+                    {t(lang, "dupelensEngineUnavailableWarn")}: <code className="font-mono">{result.default_engine}</code>
+                  </span>
+                </p>
+              )}
+
+              {result.engines && result.engines.length > 0 && (
+                <div className="mt-1 border-t border-[var(--line)] pt-2">
+                  <p className="mb-1.5 text-[var(--text-dim)]">{t(lang, "dupelensEnginesAvailable")}</p>
+                  <ul className="grid gap-1">
+                    {result.engines.map((eng) => (
+                      <li key={eng.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg)] px-2.5 py-1.5 font-mono">
+                        <span className="truncate">
+                          <span className="font-semibold text-[var(--text)]">{eng.id}</span>
+                          {eng.version ? <span className="ml-1.5 text-[var(--text-dim)]">v{eng.version}</span> : null}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-2 text-[var(--text-dim)]">
+                          {eng.quota_units != null && <span>{eng.quota_units} {t(lang, "dupelensQuotaUnits")}</span>}
+                          <span className={eng.available ? "text-emerald-600 dark:text-emerald-400" : "text-[var(--danger)]"}>
+                            {t(lang, eng.available ? "dupelensAvailable" : "dupelensUnavailable")}
+                          </span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      ) : cfgError ? (
+        <p className="mt-3 text-sm text-[var(--danger)]">{cfgError}</p>
+      ) : (
+        <div className="mt-3 grid gap-2" aria-hidden>
+          <span className="h-9 animate-pulse rounded-xl bg-[var(--bg)]/50" />
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function General({ info, error }: { info: ServerSettings | null; error: string | null }) {
   const lang = useApp((s) => s.lang);
   const theme = useApp((s) => s.theme);
@@ -170,6 +319,8 @@ function General({ info, error }: { info: ServerSettings | null; error: string |
           </div>
         </div>
       </Card>
+
+      <DupeLensCard lang={lang} isAdmin={user?.role === "admin"} />
 
       <Card icon={<Database size={18} weight="duotone" />} title={t(lang, "settingsStorage")}>
         <p className="mt-1 text-sm leading-5 text-[var(--text-dim)]">{t(lang, "settingsStorageHint")}</p>

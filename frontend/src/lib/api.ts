@@ -5,6 +5,10 @@ import type {
   BatchApplyRequest,
   CodeKind,
   CropRequest,
+  DedupeJob,
+  DupeLensConfig,
+  DupeLensEngine,
+  DupeLensTestResult,
   FileDetail,
   FileSummary,
   JobInfo,
@@ -87,6 +91,8 @@ export interface ServerSettings {
   local_cache_bytes: number;
   /** The signed-in user may rebuild caches from the file tree. */
   cache_rebuild: boolean;
+  dupelens_configured: boolean;
+  dupelens_engine: string;
 }
 
 export async function serverSettings(): Promise<ServerSettings> {
@@ -1265,4 +1271,72 @@ export function analysisImageUrl(
 ): string {
   const extra = `${opts.role ? `&role=${opts.role}` : ""}${opts.channel !== undefined && opts.channel !== null ? `&channel=${opts.channel}` : ""}`;
   return `/api/analyses/${id}/image/${fileId}?v=${version ?? 0}${extra}`;
+}
+
+export async function getDupeLensConfig(): Promise<DupeLensConfig> {
+  return json(await fetch("/api/dupelens/config"));
+}
+
+export async function testDupeLens(): Promise<DupeLensTestResult> {
+  return json(await send("/api/dupelens/test", "POST"));
+}
+
+export async function getDupeLensEngines(): Promise<{ engines: DupeLensEngine[]; default_engine: string }> {
+  return json(await fetch("/api/dupelens/engines"));
+}
+
+export async function listDedupeJobs(): Promise<DedupeJob[]> {
+  return (await json<{ jobs: DedupeJob[] }>(await fetch("/api/dedupe"))).jobs;
+}
+
+export async function createDedupeJob(body: {
+  name?: string;
+  file_ids?: string[];
+  folders?: string[];
+  engine_ids?: string[];
+  upload_mode?: "channels" | "composite";
+}): Promise<DedupeJob> {
+  return json(await send("/api/dedupe", "POST", body));
+}
+
+export async function getDedupeJob(id: string): Promise<DedupeJob> {
+  return json(await fetch(`/api/dedupe/${encodeURIComponent(id)}`));
+}
+
+export async function cancelDedupeJob(id: string): Promise<DedupeJob> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(id)}/cancel`, "POST"));
+}
+
+export async function deleteDedupeJob(id: string): Promise<void> {
+  await json(await send(`/api/dedupe/${encodeURIComponent(id)}`, "DELETE"));
+}
+
+export function dedupeArtifactUrl(jobId: string, artifactPath: string): string {
+  return `/api/dedupe/${encodeURIComponent(jobId)}/artifact?path=${encodeURIComponent(artifactPath)}`;
+}
+
+export function dedupeReportUrl(jobId: string): string {
+  return `/api/dedupe/${encodeURIComponent(jobId)}/report`;
+}
+
+export async function reviewDedupeFinding(
+  jobId: string,
+  findingId: string,
+  body: { decision: "confirmed" | "excluded" | "uncertain"; note?: string },
+): Promise<DedupeJob> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(jobId)}/findings/${encodeURIComponent(findingId)}/review`, "POST", body));
+}
+
+export async function applyDedupe(
+  jobId: string,
+  body: { remove_file_ids: string[]; action: "move" | "delete"; target_folder?: string },
+): Promise<{
+  action: "move" | "delete";
+  count: number;
+  target_folder: string | null;
+  skipped_file_ids: string[];
+  undo?: MoveUndo | null;
+  job: DedupeJob;
+}> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(jobId)}/apply`, "POST", body));
 }

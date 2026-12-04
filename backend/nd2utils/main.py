@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from nd2utils import __version__, analyses, auth, lifio, naming, ometiff, perf, prepare, slide_render
+from nd2utils import __version__, analyses, auth, dupelens, lifio, naming, ometiff, perf, prepare, slide_render
 from nd2utils.config import ensure_dirs, repo_root, settings
 from nd2utils.export_jobs import _write_ome_tiff, new_job_id, run_export
 from nd2utils.models import (
@@ -141,6 +141,7 @@ async def lifespan(_app: FastAPI):
     # Jobs that were queued or running when the server stopped will never finish.
     fail_interrupted_jobs()
     analyses.reset_interrupted()
+    dupelens.fail_interrupted()
     # Files imported before background preparation existed (or interrupted by a restart).
     prepare.schedule_missing()
     # Optics fields added in 1.1 (zoom, calibrated) and the better TIFF metadata reader: bring
@@ -151,6 +152,7 @@ async def lifespan(_app: FastAPI):
     task.cancel()
     prepare.shutdown()
     analyses.shutdown()
+    dupelens.shutdown()
     close_all()
     ometiff.close_all()
 
@@ -630,6 +632,8 @@ def get_settings(user: CurrentUser) -> dict[str, Any]:
         "local_cache_auto": values["local_cache"] and values["local_cache_auto"],
         "local_cache_bytes": values["local_cache_mb"] * 1024 * 1024,
         "cache_rebuild": _may_rebuild(user),
+        "dupelens_configured": dupelens.is_configured(),
+        "dupelens_engine": settings.dupelens_engine,
     }
 
 
@@ -2818,6 +2822,144 @@ def api_job_download(job_id: str, owner_id: Owner) -> FileResponse:
 
 
 _DOWNLOAD_TYPES = {".zip": "application/zip", ".tif": "image/tiff", ".png": "image/png", ".jpg": "image/jpeg"}
+
+
+# --- DupeLens deduplication -------------------------------------------------
+
+
+def _raise_dupelens(exc: dupelens.DupeLensError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+class DedupeCreateBody(BaseModel):
+    name: str = ""
+    file_ids: list[str] = []
+    folders: list[str] = []
+    engine_ids: list[str] = []
+    upload_mode: Literal["channels", "composite"] = "channels"
+
+
+class DedupeReviewBody(BaseModel):
+    decision: Literal["confirmed", "excluded", "uncertain"]
+    note: str = ""
+
+
+class DedupeApplyBody(BaseModel):
+    remove_file_ids: list[str]
+    action: Literal["move", "delete"] = "move"
+    target_folder: str = dupelens.DEFAULT_TARGET_FOLDER
+
+
+@app.get("/api/dupelens/config")
+def api_dupelens_config(user: CurrentUser) -> dict[str, Any]:
+    return dupelens.config_summary(is_admin=user.get("role") == "admin")
+
+
+@app.post("/api/dupelens/test")
+async def api_dupelens_test(_user: CurrentUser) -> dict[str, Any]:
+    return await run_in_threadpool(dupelens.test_connection)
+
+
+@app.get("/api/dupelens/engines")
+async def api_dupelens_engines(_user: CurrentUser) -> dict[str, Any]:
+    try:
+        engines = await run_in_threadpool(dupelens.list_engines)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return {"engines": engines, "default_engine": settings.dupelens_engine}
+
+
+@app.get("/api/dedupe")
+def api_list_dedupe(owner_id: Owner) -> dict[str, Any]:
+    return {"jobs": [dupelens.job_view(rec, owner_id, full=False) for rec in dupelens.list_jobs(owner_id)]}
+
+
+@app.post("/api/dedupe")
+def api_create_dedupe(body: DedupeCreateBody, owner_id: Owner) -> dict[str, Any]:
+    ids = _analysis_file_ids(owner_id, body.file_ids, body.folders)
+    if len(ids) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "dupelens_too_few", "message": "Select at least 2 images to check for duplicates."},
+        )
+    try:
+        rec = dupelens.create_job(
+            owner_id,
+            name=body.name,
+            file_ids=ids,
+            engine_ids=body.engine_ids,
+            upload_mode=body.upload_mode,
+        )
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.get("/api/dedupe/{job_id}")
+def api_get_dedupe(job_id: str, owner_id: Owner) -> dict[str, Any]:
+    rec = dupelens.get_owned(job_id, owner_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.post("/api/dedupe/{job_id}/cancel")
+def api_cancel_dedupe(job_id: str, owner_id: Owner) -> dict[str, Any]:
+    rec = dupelens.cancel_job(job_id, owner_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.delete("/api/dedupe/{job_id}")
+def api_delete_dedupe(job_id: str, owner_id: Owner) -> dict[str, str]:
+    if not dupelens.delete_job(job_id, owner_id):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return {"id": job_id, "status": "deleted"}
+
+
+@app.get("/api/dedupe/{job_id}/artifact")
+def api_dedupe_artifact(job_id: str, path: str, owner_id: Owner) -> Response:
+    try:
+        body = dupelens.get_artifact(job_id, owner_id, path)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return Response(content=body, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/api/dedupe/{job_id}/report")
+def api_dedupe_report(job_id: str, owner_id: Owner) -> Response:
+    try:
+        body = dupelens.get_report(job_id, owner_id)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return Response(
+        content=body,
+        media_type="text/html; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="dupelens-report-{job_id[:8]}.html"'},
+    )
+
+
+@app.post("/api/dedupe/{job_id}/findings/{finding_id}/review")
+def api_review_dedupe_finding(job_id: str, finding_id: str, body: DedupeReviewBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        return dupelens.review_finding(job_id, owner_id, finding_id, body.decision, body.note)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+
+
+@app.post("/api/dedupe/{job_id}/apply")
+def api_apply_dedupe(job_id: str, body: DedupeApplyBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        return dupelens.apply_dedupe(
+            job_id,
+            owner_id,
+            remove_file_ids=body.remove_file_ids,
+            action=body.action,
+            target_folder=body.target_folder,
+        )
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
 
 
 # Vite puts content-hashed bundles under /assets: their URL changes whenever their content does.

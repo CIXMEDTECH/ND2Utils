@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import {
   ChartBar,
   ClockCounterClockwise,
+  CopySimple,
   FolderOpen,
   GearSix,
   Moon,
@@ -28,6 +29,7 @@ const nav = [
   { to: "/advanced", key: "navView" as const, Icon: SlidersHorizontal },
   { to: "/studio", key: "navEdit" as const, Icon: SquaresFour },
   { to: "/analysis", key: "navAnalyze" as const, Icon: ChartBar },
+  { to: "/dedupe", key: "navDedupe" as const, Icon: CopySimple },
   { to: "/jobs", key: "navExports" as const, Icon: ClockCounterClockwise },
   { to: "/settings", key: "settings" as const, Icon: GearSix },
 ];
@@ -148,7 +150,13 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
         </footer>
       )}
 
-      <Glass as="nav" shape="dock" className="mobile-nav md:hidden" aria-label={lang === "zh" ? "主导航" : "Primary navigation"}>
+      <Glass
+        as="nav"
+        shape="dock"
+        className="mobile-nav md:hidden"
+        style={{ "--nav-count": nav.length } as CSSProperties}
+        aria-label={lang === "zh" ? "主导航" : "Primary navigation"}
+      >
         {nav.map(({ to, key, Icon }) => (
           <NavLink key={to} to={to} className="mobile-nav-link">
             {({ isActive }) => (

@@ -18,6 +18,8 @@ const EduTool = lazyPage(() => import("./pages/EduAnalysis").then((module) => mo
 const EduDetail = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduDetail));
 const ColocTool = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocTool));
 const ColocDetail = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocDetail));
+const DedupeHub = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeHub));
+const DedupeDetail = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeDetail));
 const Settings = lazyPage(() => import("./pages/Settings").then((module) => module.Settings));
 const Login = lazyPage(() => import("./pages/Login").then((module) => module.Login));
 
@@ -68,6 +70,8 @@ export function App() {
         <Route path="/analysis/coloc" element={<ColocTool />} />
         <Route path="/analysis/coloc/:analysisId" element={<ColocDetail />} />
         <Route path="/analysis/:analysisId" element={<AnalysisRedirect />} />
+        <Route path="/dedupe" element={<DedupeHub />} />
+        <Route path="/dedupe/:jobId" element={<DedupeDetail />} />
         <Route path="/jobs" element={<Jobs />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/settings/:section" element={<Settings />} />

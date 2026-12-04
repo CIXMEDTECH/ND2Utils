@@ -14,6 +14,7 @@ import {
   Check,
   CheckCircle,
   Copy,
+  CopySimple,
   Crop,
   Crosshair,
   Export as ExportIcon,
@@ -823,6 +824,13 @@ export function Workspace() {
             ]
           : []),
         { key: "organize", label: t(lang, "organizeByMag"), icon: <Binoculars size={15} />, disabled: count === 0, onSelect: () => setOrganizeFolder(path) },
+        {
+          key: "dedupe",
+          label: t(lang, "dedupeMenuCheck"),
+          icon: <CopySimple size={15} />,
+          disabled: count < 2,
+          onSelect: () => nav("/dedupe", { state: { folders: [path], name: path || t(lang, "workspaceRoot") } }),
+        },
         ...analysisMenuItems(
           picked.folders.length || picked.file_ids.length ? picked : { file_ids: [], folders: [path] },
           path.split("/").pop() || t(lang, "workspaceRoot"),
@@ -878,6 +886,22 @@ export function Workspace() {
         onSelect: () => void handleOpenInStudio((exportChecked ? checkedFiles : [file]).map((f) => f.id)),
       },
       ...analysisMenuItems(selectionFor({ file: file.id }), file.folder.split("/").pop() || file.name, exportChecked ? checkedFiles.length : undefined),
+      ...(exportChecked
+        ? [
+            {
+              key: "dedupe",
+              label: `${t(lang, "dedupeMenuCheck")} (${checkedFiles.length})`,
+              icon: <CopySimple size={15} />,
+              onSelect: () =>
+                nav("/dedupe", {
+                  state: {
+                    fileIds: checkedFiles.map((f) => f.id),
+                    name: `${checkedFiles.length} ${t(lang, "nFiles")}`,
+                  },
+                }),
+            },
+          ]
+        : []),
       isSlide(file)
         ? { key: "slide", label: t(lang, "openSlide"), icon: <Stack size={15} />, onSelect: () => nav(`/slide/${file.id}`) }
         : { key: "advanced", label: t(lang, "openAdvanced"), icon: <SlidersHorizontal size={15} />, onSelect: () => nav(`/advanced/${file.id}`) },
@@ -1213,6 +1237,23 @@ export function Workspace() {
                 aria-haspopup="menu"
               >
                 <ChartBar size={15} className="shrink-0" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const sel = currentSelection();
+                  nav("/dedupe", {
+                    state: {
+                      fileIds: sel.file_ids,
+                      folders: sel.folders,
+                      name: `${pickedCount} ${t(lang, "items")}`,
+                    },
+                  });
+                }}
+                className={barButton}
+                title={t(lang, "navDedupe")}
+              >
+                <CopySimple size={15} className="shrink-0" />
               </button>
               <button
                 type="button"
