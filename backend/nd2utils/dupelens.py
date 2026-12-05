@@ -400,12 +400,12 @@ def _render_file_for_upload(
         raise DupeLensError("dupelens_error", 400, f"No image planes for {rec.get('name') or file_id}")
 
     channels = rec.get("channels") or []
-    is_rgb = field_groups.is_rgb_like(rec) and len(planes) >= 3
+    is_rgb = field_groups.is_rgb_like(rec) and len(planes) >= 2
     is_rgb_composite = mode == "composite" or is_rgb
 
     if is_rgb_composite:
         if is_rgb:
-            visible_indices = [0, 1, 2]
+            visible_indices = [0, 1, 2] if len(planes) >= 3 else list(range(len(planes)))
         else:
             visible_indices = [
                 i for i in range(len(planes)) if (channels[i].get("visible") if i < len(channels) else True) is not False
@@ -466,8 +466,9 @@ def _render_group_for_upload(
             meta = (rec.get("channels") or [{}])[0] if rec.get("channels") else {}
             ch_name = normalize_channel_name(meta, idx, used)
 
-        if field_groups.is_rgb_like(rec) and len(planes) >= 3:
-            img = _compose_rgb_image(planes, rec.get("channels") or [], colors, [0, 1, 2])
+        if field_groups.is_rgb_like(rec) and len(planes) >= 2:
+            indices = [0, 1, 2] if len(planes) >= 3 else list(range(len(planes)))
+            img = _compose_rgb_image(planes, rec.get("channels") or [], colors, indices)
         else:
             img = _fit_max_edge(Image.fromarray(np.asarray(planes[0], dtype=np.uint8), mode="L"))
         path = out_dir / f"{fid}_g{idx}.png"

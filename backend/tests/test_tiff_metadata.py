@@ -107,3 +107,114 @@ def test_real_evos_samples(client):
         expected = naming.magnification_from_name(path.name)
         assert rec["magnification"] == expected and rec["channels"][0]["color"] == [255, 0, 0]
         assert rec["voxel_um"][0] < 2
+
+
+def _evos_composite_desc(width: int, height: int, ch1_name: str, ch1_color: str, ch1_em: float, ch2_name: str, ch2_color: str, ch2_em: float) -> str:
+    vendor = {
+        "Software": "Evos2 1.4.1031.622-e97bca",
+        "MicronsPerPixel": 1.518817,
+        "CompositeGroupId": "grp-evos-rgb-1",
+        "ChannelImageIds": ["cid-1", "cid-2"],
+        "ObjectiveSettings": {"Manufacturer": "EVOS", "PartNumber": "AMEP4980", "Magnification": 4.0, "NumericalAperture": 0.13},
+        "CompositeProperties": {
+            "cid-1": {"ChannelSettings": {"Name": ch1_name, "Color": ch1_color}, "Emission Wavelength": ch1_em},
+            "cid-2": {"ChannelSettings": {"Name": ch2_name, "Color": ch2_color}, "Emission Wavelength": ch2_em},
+        },
+    }
+    return (
+        '<?xml version="1.0" encoding="utf-16"?>\r\n'
+        '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">'
+        '<Instrument ID="Instrument:1"><Microscope Manufacturer="Thermo Fisher Scientific" Model="EVOS M5000" /></Instrument>'
+        '<Image ID="Image:1" Name="A_0011"><AcquisitionDate>2020-11-21T00:49:43+00:00</AcquisitionDate>'
+        f'<Pixels ID="Pixels:1" DimensionOrder="XYZCT" Type="uint8" SizeX="{width}" SizeY="{height}" SizeZ="1" SizeC="1" SizeT="1" '
+        f'PhysicalSizeX="{1.518817 * width}" PhysicalSizeY="{1.518817 * height}" PhysicalSizeZ="1">'
+        f'<Channel ID="Channel:1" Name="{ch1_name}" SamplesPerPixel="1" />'
+        f'<Channel ID="Channel:2" Name="{ch2_name}" SamplesPerPixel="1" />'
+        '<TiffData /></Pixels></Image></OME>\r\n'
+        f"<!--\r\n{json.dumps(vendor)}\r\n-->"
+    )
+
+
+def test_evos_composite_rgb_drops_unused_green_and_backfills_display(client, tmp_path):
+    from nd2utils import ometiff
+
+    w, h = 64, 48
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[10:25, 10:25, 0] = 210  # Red (RFP)
+    rgb[20:40, 30:50, 2] = 180  # Blue (DAPI)
+    # Sample 1 (Green) intentionally stays all zero
+
+    path = tmp_path / "A_0011.tiff"
+    tifffile.imwrite(
+        path,
+        rgb,
+        photometric="rgb",
+        description=_evos_composite_desc(w, h, "DAPI", "#ff0000ff", 447.0, "RFP", "#ffff0000", 593.0),
+    )
+    rec = _upload(client, path, "evos_comp")
+    assert rec["is_rgb"] is True
+    assert rec["sizes"]["C"] == 2
+    assert [(c["name"], c["color"], c["emission_nm"]) for c in rec["channels"]] == [
+        ("DAPI", [0, 0, 255], 447.0),
+        ("RFP", [255, 0, 0], 593.0),
+    ]
+
+    slide = ometiff.open_slide(store.source_path(rec["id"]), rec["id"])
+    try:
+        assert slide.n_channels == 2
+        assert np.array_equal(ometiff.read_region(slide, 0, 0, 0, 0, w, h), rgb[:, :, 2])
+        assert np.array_equal(ometiff.read_region(slide, 0, 1, 0, 0, w, h), rgb[:, :, 0])
+    finally:
+        ometiff.close_slide(store.source_path(rec["id"]))
+
+    # Simulate an older cached 3-channel RGB record and ensure backfill_metadata upgrades + clears stale display cache
+    disp1 = client.get(f"/api/files/{rec['id']}/display")
+    assert disp1.status_code == 200
+    old_channels = [
+        {"index": 0, "name": "Red", "color": [255, 0, 0]},
+        {"index": 1, "name": "Green", "color": [0, 255, 0]},
+        {"index": 2, "name": "Blue", "color": [0, 0, 255]},
+    ]
+    store.patch_files({rec["id"]: {"channels": old_channels, "sizes": {**rec["sizes"], "C": 3}, "meta_rev": 2}})
+    prepare.backfill_metadata()
+    prepare.wait_idle()
+    fresh = client.get(f"/api/files/{rec['id']}").json()
+    assert [c["name"] for c in fresh["channels"]] == ["DAPI", "RFP"]
+    assert fresh["sizes"]["C"] == 2
+    assert fresh["meta_rev"] == prepare.META_REV
+    disp2 = client.get(f"/api/files/{rec['id']}/display")
+    assert disp2.status_code == 200
+    planes, _ = prepare._unpack_display(disp2.content)  # noqa: SLF001
+    assert len(planes) == 2
+
+    # Non-primary colors (e.g. Cy5 magenta #ffff00ff) must preserve full 3-channel RGB instead of dropping pixels
+    path_cy5 = tmp_path / "A_0012.tiff"
+    tifffile.imwrite(
+        path_cy5,
+        rgb,
+        photometric="rgb",
+        description=_evos_composite_desc(w, h, "DAPI", "#ff0000ff", 447.0, "Cy5", "#ffff00ff", 690.0),
+    )
+    rec_cy5 = _upload(client, path_cy5, "evos_comp")
+    assert [c["name"] for c in rec_cy5["channels"]] == ["Red", "Green", "Blue"]
+
+
+@pytest.mark.skipif(not (ROOT / "ND2demo" / "EdU_Check" / "A_0011.tiff").is_file(), reason="local EdU_Check sample")
+def test_real_edu_check_composite_tiff_channels():
+    from nd2utils import ometiff
+
+    path = ROOT / "ND2demo" / "EdU_Check" / "A_0011.tiff"
+    rec = ometiff.identify_path(path, "chk1", path.name, path.stat().st_size, 1.0)
+    assert rec["is_rgb"] is True
+    assert rec["sizes"]["C"] == 2
+    assert [c["name"] for c in rec["channels"]] == ["DAPI", "RFP"]
+    assert rec["composite_group_id"] == "2b16b487-9e7b-4005-a956-ba5d64215963"
+
+    raw = tifffile.imread(path)
+    slide = ometiff.open_slide(path, "chk1")
+    try:
+        assert slide.n_channels == 2
+        assert np.array_equal(ometiff.read_region(slide, 0, 0, 0, 0, slide.width, slide.height), raw[:, :, 2])
+        assert np.array_equal(ometiff.read_region(slide, 0, 1, 0, 0, slide.width, slide.height), raw[:, :, 0])
+    finally:
+        ometiff.close_slide(path)

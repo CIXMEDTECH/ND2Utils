@@ -571,9 +571,24 @@ def _optics_of(file_id: str, rec: dict[str, Any]) -> dict[str, Any]:
 
 # Version of the metadata readers. Records below it are re-read at startup: 2 = TIFF
 # descriptions with OME-XML the TIFF library missed, vendor JSON (EVOS), palette colours and
-# file-name hints; 3 = CompositeGroupId extraction; 4 = RGB TIFF is_rgb flag.
-META_REV = 4
-_TIFF_FIELDS = ("channels", "voxel_um", "calibrated", "objective", "magnification", "na", "instrument", "software", "acquired", "composite_group_id", "is_rgb")
+# file-name hints; 3 = CompositeGroupId extraction; 4 = RGB TIFF is_rgb flag; 5 = EVOS
+# composite RGB channel mapping.
+META_REV = 5
+_TIFF_FIELDS = (
+    "channels",
+    "voxel_um",
+    "calibrated",
+    "objective",
+    "magnification",
+    "na",
+    "instrument",
+    "software",
+    "acquired",
+    "composite_group_id",
+    "is_rgb",
+    "sizes",
+    "axes",
+)
 
 
 def _tiff_metadata(file_id: str, rec: dict[str, Any]) -> dict[str, Any] | None:
@@ -622,6 +637,7 @@ def backfill_metadata() -> int:
     from nd2utils import naming, store
 
     changes: dict[str, dict[str, Any]] = {}
+    requeue: list[str] = []
     count = 0
     for file_id, rec in store.index_items():
         update: dict[str, Any] = {}
@@ -640,6 +656,10 @@ def backfill_metadata() -> int:
                 # Thumbnails are coloured from the record: drop them and move the cache
                 # version on so browsers fetch the new look.
                 (settings.cache_dir / file_id / THUMB_NAME).unlink(missing_ok=True)
+                if len(update["channels"]) != len(rec.get("channels") or []):
+                    for kind in _KINDS:
+                        _path(file_id, kind).unlink(missing_ok=True)
+                    requeue.append(file_id)
                 if rec.get("prepared_at"):
                     update["prepared_at"] = round(time.time(), 3)
         if update:
@@ -650,6 +670,9 @@ def backfill_metadata() -> int:
             changes = {}
     if changes:
         store.patch_files(changes)
+    for fid in requeue:
+        if store.index_get(fid) is not None:
+            schedule(fid)
     return count
 
 

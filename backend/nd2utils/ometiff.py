@@ -209,6 +209,19 @@ def _vendor_json(description: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _primary_rgb_sample(color: Any) -> int | None:
+    if not isinstance(color, (list, tuple)) or len(color) < 3:
+        return None
+    r, g, b = int(color[0]), int(color[1]), int(color[2])
+    if r > 0 and g == 0 and b == 0:
+        return 0
+    if g > 0 and r == 0 and b == 0:
+        return 1
+    if b > 0 and r == 0 and g == 0:
+        return 2
+    return None
+
+
 def _apply_vendor(out: dict[str, Any], js: dict[str, Any]) -> None:
     obj = js.get("ObjectiveSettings") if isinstance(js.get("ObjectiveSettings"), dict) else {}
     mpp = _float(js.get("MicronsPerPixel"))
@@ -237,6 +250,53 @@ def _apply_vendor(out: dict[str, Any], js: dict[str, Any]) -> None:
         color = _hex_color(epi.get("PseudoColor"))
     emission = _float(js.get("Emission Wavelength"))
     channels = out.setdefault("channels", [])
+    comp_props = js.get("CompositeProperties")
+    if isinstance(comp_props, dict) and comp_props:
+        id_order: list[str] = []
+        raw_ids = js.get("ChannelImageIds")
+        if isinstance(raw_ids, list):
+            for cid in raw_ids:
+                scid = str(cid)
+                if scid in comp_props and scid not in id_order:
+                    id_order.append(scid)
+        for cid in comp_props:
+            scid = str(cid)
+            if scid not in id_order:
+                id_order.append(scid)
+        existing_by_name = {
+            str(item.get("name") or "").strip().lower(): item for item in channels if isinstance(item, dict) and item.get("name")
+        }
+        merged_channels: list[dict[str, Any]] = []
+        for idx, cid in enumerate(id_order):
+            cp = comp_props.get(cid)
+            if not isinstance(cp, dict):
+                continue
+            cp_ch = cp.get("ChannelSettings") if isinstance(cp.get("ChannelSettings"), dict) else {}
+            cp_epi = cp.get("EpiChannelSettings") if isinstance(cp.get("EpiChannelSettings"), dict) else {}
+            cp_name = cp_ch.get("Name")
+            prev = None
+            if cp_name:
+                prev = existing_by_name.get(str(cp_name).strip().lower())
+            if prev is None and idx < len(channels) and isinstance(channels[idx], dict):
+                prev = channels[idx]
+            prev = prev or {}
+            cp_color = _hex_color(cp_ch.get("Color"))
+            if cp_color is None and cp_epi.get("PseudoColorEnabled"):
+                cp_color = _hex_color(cp_epi.get("PseudoColor"))
+            cp_em = _float(cp.get("Emission Wavelength"))
+            merged_channels.append(
+                {
+                    "name": cp_name or prev.get("name"),
+                    "color": cp_color or prev.get("color"),
+                    "emission_nm": cp_em or prev.get("emission_nm"),
+                    "excitation_nm": prev.get("excitation_nm"),
+                    "samples": prev.get("samples", 1),
+                }
+            )
+        if merged_channels:
+            out["channels"] = merged_channels
+            out["evos_composite"] = True
+            channels = merged_channels
     if not channels and (ch.get("Name") or color):
         channels.append({"name": ch.get("Name"), "color": None, "emission_nm": None, "excitation_nm": None, "samples": 1})
     if len(channels) == 1:
@@ -250,6 +310,24 @@ def _apply_vendor(out: dict[str, Any], js: dict[str, Any]) -> None:
     if gid and str(gid).strip():
         out["composite_group_id"] = str(gid).strip()
     out["vendor"] = js
+
+
+def _rgb_sample_map(samples: int, axis_c: int, ome: dict[str, Any]) -> tuple[int, ...] | None:
+    if samples not in (3, 4) or axis_c != 1:
+        return None
+    ome_channels = [ch for ch in (ome.get("channels") or []) if isinstance(ch, dict)]
+    if not (1 <= len(ome_channels) <= 3):
+        return None
+    has_primary_meta = bool(ome.get("evos_composite")) or all(ch.get("color") is not None for ch in ome_channels)
+    if not has_primary_meta:
+        return None
+    mapped: list[int] = []
+    for ch in ome_channels:
+        idx = _primary_rgb_sample(ch.get("color"))
+        if idx is None or idx in mapped:
+            return None
+        mapped.append(idx)
+    return tuple(mapped)
 
 
 def _description(tif: tifffile.TiffFile) -> str:
@@ -318,6 +396,7 @@ class Slide:
     levels: list[Level]
     real_levels: int
     ome: dict[str, Any]
+    sample_map: tuple[int, ...] | None = None
     lock: RLock = field(default_factory=RLock, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
 
@@ -334,6 +413,8 @@ class Slide:
 
     @property
     def n_channels(self) -> int:
+        if self.sample_map is not None:
+            return len(self.sample_map)
         return self.axis_len("C") * self.samples
 
     @property
@@ -435,6 +516,7 @@ def _open(path: Path, cache_key: str | None) -> Slide:
         real = len(levels)
         levels += _virtual_levels(cache_key, n_planes)
         ome = _metadata(tif, index)
+        axis_c = lead_shape[lead_axes.index("C")] if "C" in lead_axes else 1
         return Slide(
             path=path,
             tif=tif,
@@ -446,6 +528,7 @@ def _open(path: Path, cache_key: str | None) -> Slide:
             levels=levels,
             real_levels=real,
             ome=ome,
+            sample_map=_rgb_sample_map(samples, axis_c, ome),
         )
     except Exception:
         tif.close()
@@ -639,7 +722,11 @@ def read_region(
 ) -> np.ndarray:
     """One channel of a rectangle at `level` (level pixel coordinates). Outside the image is 0."""
     lv = slide.levels[level]
-    c_page, sample = divmod(int(channel), slide.samples)
+    if slide.sample_map is not None:
+        c_page = 0
+        sample = slide.sample_map[int(channel)]
+    else:
+        c_page, sample = divmod(int(channel), slide.samples)
     plane = slide.plane_index(t, z, c_page)
     out = np.zeros((h, w), dtype=slide.dtype)
     if lv.arrays is not None:
@@ -749,7 +836,7 @@ def pyramid_ready(cache_key: str) -> bool:
 def _channels(slide: Slide) -> list[dict[str, Any]]:
     ome_channels = slide.ome.get("channels") or []
     n = slide.n_channels
-    rgb_like = slide.samples in (3, 4) and slide.axis_len("C") == 1
+    rgb_like = slide.samples in (3, 4) and slide.axis_len("C") == 1 and slide.sample_map is None
     data_max = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
     bits = slide.ome.get("bits")
     if bits and np.issubdtype(slide.dtype, np.integer) and 0 < bits < np.iinfo(slide.dtype).bits:

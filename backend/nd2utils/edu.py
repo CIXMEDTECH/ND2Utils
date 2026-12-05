@@ -36,6 +36,8 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
+from nd2utils import field_groups
+
 COUNT_MODES = ("nucleus", "independent")
 EDU_KINDS = ("auto", "green", "red", "farred")
 SEG_METHODS = ("otsu", "li", "triangle", "manual")
@@ -233,10 +235,13 @@ def resolve_channels(channels: list[dict[str, Any]], file_name: str, params: Edu
     return nuc, edu
 
 
+_MERGE_TOKENS = frozenset({"merge", "merged", "overlay", "composite", "rgb"})
+
+
 def field_key(name: str) -> tuple[str, str]:
     """(lower-case key, display name) of a single-channel file's field: the file name without
     its channel token (the last fluorophore / "ch00" / "w1" token)."""
-    stem = Path(name).stem
+    stem = field_groups.strip_image_ext(name)
     parts = re.split(r"([_\-\s.]+)", stem)  # keep separators to rebuild the display name
     tokens = [i for i in range(0, len(parts), 2) if parts[i]]
     known = set().union(*_EXACT.values())
@@ -254,6 +259,41 @@ def field_key(name: str) -> tuple[str, str]:
     return display.lower(), display
 
 
+def _multi_field_keys(name: str) -> tuple[str, str]:
+    """(bare key, stripped-merge key) of a multi-channel/merged file."""
+    stem = field_groups.strip_image_ext(name)
+    bare_key = stem.strip("_- .").lower()
+    parts = re.split(r"([_\-\s.]+)", stem)
+    tokens = [i for i in range(0, len(parts), 2) if parts[i]]
+    if len(tokens) >= 2 and _norm(parts[tokens[-1]]) in _MERGE_TOKENS:
+        kept = list(parts)
+        drop = tokens[-1]
+        del kept[drop - 1 : drop + 1]
+        stripped_key = "".join(kept).strip("_- .").lower()
+    else:
+        stripped_key = bare_key
+    return bare_key, stripped_key
+
+
+def _emit_single_pair(
+    nuc: tuple[dict[str, Any], str, str],
+    edu_item: tuple[dict[str, Any], str, str],
+    folder: str,
+    units: list[dict[str, Any]],
+    covered_keys: set[tuple[str, str]],
+    covered_cgids: set[tuple[str, str]],
+    covered_source_ids: set[str],
+) -> None:
+    units.append({"file_id": nuc[0]["id"], "partner": edu_item[0]["id"], "name": nuc[2]})
+    for rec in (nuc[0], edu_item[0]):
+        covered_source_ids.add(rec["id"])
+        key, _ = field_key(str(rec.get("name") or rec["id"]))
+        covered_keys.add((folder, key))
+        cgid = str(rec.get("composite_group_id") or "").strip()
+        if cgid:
+            covered_cgids.add((folder, cgid))
+
+
 def pair_files(files: list[dict[str, Any]], edu_kind: str = "auto") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Fields of view among workspace file records.
 
@@ -262,29 +302,61 @@ def pair_files(files: list[dict[str, Any]], edu_kind: str = "auto") -> tuple[lis
     params = EduParams(edu_kind=edu_kind if edu_kind in EDU_KINDS else "auto")
     units: list[dict[str, Any]] = []
     unpaired: list[dict[str, Any]] = []
-    singles: dict[tuple[str, str], list[tuple[dict[str, Any], str, str]]] = {}
+    single_files: list[dict[str, Any]] = []
+    multi_files: list[dict[str, Any]] = []
     for rec in files:
-        name = str(rec.get("name") or rec.get("id"))
         channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
         if len(channels) >= 2:
-            nuc, edu = resolve_channels(channels, name, params)
-            if nuc is None:
-                unpaired.append({"file_id": rec["id"], "name": name, "reason": "no_nucleus"})
-            elif edu is None:
-                unpaired.append({"file_id": rec["id"], "name": name, "reason": "no_edu"})
-            else:
-                units.append({"file_id": rec["id"], "partner": None, "name": Path(name).stem})
-            continue
+            multi_files.append(rec)
+        else:
+            single_files.append(rec)
+
+    covered_keys: set[tuple[str, str]] = set()
+    covered_cgids: set[tuple[str, str]] = set()
+    covered_source_ids: set[str] = set()
+
+    # Phase 1a: single-channel files sharing CompositeGroupId
+    by_cgid: dict[tuple[str, str], list[tuple[dict[str, Any], str, str]]] = {}
+    no_cgid: list[dict[str, Any]] = []
+    for rec in single_files:
+        folder = rec.get("folder") or ""
+        name = str(rec.get("name") or rec.get("id"))
+        channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
+        kind = channel_kind(channels[0] if channels else {}, name)
+        _, display = field_key(name)
+        cgid = str(rec.get("composite_group_id") or "").strip()
+        if cgid:
+            by_cgid.setdefault((folder, cgid), []).append((rec, kind, display))
+        else:
+            no_cgid.append(rec)
+
+    leftover_singles: list[dict[str, Any]] = list(no_cgid)
+    for (folder, _cgid), members in by_cgid.items():
+        if len(members) >= 2:
+            nuclei = [m for m in members if m[1] == "nucleus"]
+            edu_pick = pick_edu([(m, m[1]) for m in members if m[1] != "nucleus"], params.edu_kind)
+            if nuclei and edu_pick is not None:
+                _emit_single_pair(nuclei[0], edu_pick, folder, units, covered_keys, covered_cgids, covered_source_ids)
+                continue
+        for rec, _kind, _display in members:
+            leftover_singles.append(rec)
+
+    # Phase 1b: remaining single-channel files grouped by filename stem
+    singles: dict[tuple[str, str], list[tuple[dict[str, Any], str, str]]] = {}
+    for rec in leftover_singles:
+        folder = rec.get("folder") or ""
+        name = str(rec.get("name") or rec.get("id"))
+        channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
         kind = channel_kind(channels[0] if channels else {}, name)
         key, display = field_key(name)
-        singles.setdefault((rec.get("folder") or "", key), []).append((rec, kind, display))
-    for (_, _), members in singles.items():
+        singles.setdefault((folder, key), []).append((rec, kind, display))
+    for (folder, _key), members in singles.items():
         nuclei = [m for m in members if m[1] == "nucleus"]
-        edu = pick_edu([(m, m[1]) for m in members if m[1] != "nucleus"], params.edu_kind)
-        if nuclei and edu is not None:
+        edu_pick = pick_edu([(m, m[1]) for m in members if m[1] != "nucleus"], params.edu_kind)
+        if nuclei and edu_pick is not None:
             nuc = nuclei[0]
-            units.append({"file_id": nuc[0]["id"], "partner": edu[0]["id"], "name": nuc[2]})
-            used = {nuc[0]["id"], edu[0]["id"]}
+            _emit_single_pair(nuc, edu_pick, folder, units, covered_keys, covered_cgids, covered_source_ids)
+            used = {nuc[0]["id"], edu_pick[0]["id"]}
             reason = None
         else:
             used = set()
@@ -296,6 +368,28 @@ def pair_files(files: list[dict[str, Any]], edu_kind: str = "auto") -> tuple[lis
                 # A third channel next to a complete pair (e.g. DAPI + GFP + RFP): not used.
                 continue
             unpaired.append({"file_id": rec["id"], "name": str(rec.get("name")), "reason": reason})
+
+    # Phase 2: multi-channel files (skipping merged/composite duplicates of already-paired fields)
+    for rec in multi_files:
+        folder = rec.get("folder") or ""
+        name = str(rec.get("name") or rec.get("id"))
+        cgid = str(rec.get("composite_group_id") or "").strip()
+        bare_key, stripped_key = _multi_field_keys(name)
+        if cgid and (folder, cgid) in covered_cgids:
+            continue
+        if rec.get("merged") and any(sid in covered_source_ids for sid in (rec.get("merge_sources") or [])):
+            continue
+        if (folder, bare_key) in covered_keys or (folder, stripped_key) in covered_keys:
+            continue
+        channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
+        nuc, edu_ch = resolve_channels(channels, name, params)
+        if nuc is None:
+            unpaired.append({"file_id": rec["id"], "name": name, "reason": "no_nucleus"})
+        elif edu_ch is None:
+            unpaired.append({"file_id": rec["id"], "name": name, "reason": "no_edu"})
+        else:
+            units.append({"file_id": rec["id"], "partner": None, "name": field_groups.strip_image_ext(name)})
+
     units.sort(key=lambda u: u["name"].lower())
     return units, unpaired
 

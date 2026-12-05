@@ -114,3 +114,89 @@ def test_demo_evos_fields():
         assert 900 <= c["nuclei"] <= 1900, (stem, c)
         assert 0.15 <= c["ratio"] <= 0.35, (stem, c)
         assert 0.12 <= c["ratio_independent"] <= 0.35, (stem, c)
+
+
+def test_pairing_skips_redundant_merged_files():
+    # 1) DAPI + RFP + bare-stem Merge (both with and without composite_group_id), plus _Merge and merged .ome.tif
+    files = [
+        {"id": "d1", "name": "A_0011_DAPI.tiff", "folder": "f", "composite_group_id": "g1", "channels": [_ch("DAPI", [0, 0, 255])]},
+        {"id": "r1", "name": "A_0011_RFP.tiff", "folder": "f", "composite_group_id": "g1", "channels": [_ch("RFP", [255, 0, 0])]},
+        {"id": "m1", "name": "A_0011.tiff", "folder": "f", "composite_group_id": "g1", "is_rgb": True, "channels": [_ch("DAPI"), _ch("RFP")]},
+        {"id": "m2", "name": "A_0011_Merge.tiff", "folder": "f", "is_rgb": True, "channels": [_ch("Red"), _ch("Green"), _ch("Blue")]},
+        {"id": "m3", "name": "A_0011.ome.tif", "folder": "f", "merged": True, "merge_sources": ["d1", "r1"], "channels": [_ch("DAPI"), _ch("RFP")]},
+        # Field without composite_group_id
+        {"id": "d2", "name": "A_0012_DAPI.tiff", "folder": "f", "channels": [_ch("DAPI", [0, 0, 255])]},
+        {"id": "r2", "name": "A_0012_RFP.tiff", "folder": "f", "channels": [_ch("RFP", [255, 0, 0])]},
+        {"id": "m4", "name": "A_0012.tiff", "folder": "f", "is_rgb": True, "channels": [_ch("Red"), _ch("Green"), _ch("Blue")]},
+        # Standalone merged multi-channel file with no split singles -> kept as 1 unit
+        {"id": "s1", "name": "A_0013.tiff", "folder": "f", "is_rgb": True, "channels": [_ch("DAPI", [0, 0, 255]), _ch("RFP", [255, 0, 0])]},
+        # Renamed single-channel EVOS pair sharing composite_group_id + merged file
+        {"id": "d3", "name": "alpha.tiff", "folder": "f2", "composite_group_id": "g3", "channels": [_ch("DAPI", [0, 0, 255])]},
+        {"id": "r3", "name": "beta.tiff", "folder": "f2", "composite_group_id": "g3", "channels": [_ch("RFP", [255, 0, 0])]},
+        {"id": "m5", "name": "combined.tiff", "folder": "f2", "composite_group_id": "g3", "is_rgb": True, "channels": [_ch("DAPI"), _ch("RFP")]},
+    ]
+    units, unpaired = edu.pair_files(files)
+    assert unpaired == []
+    assert [(u["file_id"], u["partner"], u["name"]) for u in units] == [
+        ("d1", "r1", "A_0011"),
+        ("d2", "r2", "A_0012"),
+        ("s1", None, "A_0013"),
+        ("d3", "r3", "alpha"),
+    ]
+
+
+@pytest.mark.skipif(not (Path(__file__).resolve().parents[2] / "ND2demo" / "EdU_Check").is_dir(), reason="local EdU_Check sample")
+def test_real_edu_check_trio_end_to_end(client, tmp_path):
+    from PIL import Image
+    from nd2utils import dupelens, store
+
+    sample_dir = Path(__file__).resolve().parents[2] / "ND2demo" / "EdU_Check"
+    uploaded = []
+    for p in sorted(sample_dir.glob("*.tiff")):
+        with p.open("rb") as fh:
+            r = client.post("/api/files", params={"folder": "4x"}, files={"file": (p.name, fh)})
+        assert r.status_code == 200, r.text
+        uploaded.append(r.json())
+
+    by_name = {f["name"]: f for f in uploaded}
+    merged_rec = by_name["A_0011.tiff"]
+    assert [c["name"] for c in merged_rec["channels"]] == ["DAPI", "RFP"]
+    assert merged_rec["is_rgb"] is True
+
+    # EdU pairing preview -> single field (DAPI + RFP), no duplicate for A_0011.tiff
+    epv = client.post("/api/analyses/pairing", json={"file_ids": [f["id"] for f in uploaded], "edu_kind": "auto"})
+    assert epv.status_code == 200, epv.text
+    edata = epv.json()
+    assert len(edata["fields"]) == 1
+    assert edata["unpaired"] == []
+    assert edata["fields"][0]["name"] == "A_0011"
+    assert edata["fields"][0]["nucleus"] == "A_0011_DAPI.tiff"
+    assert edata["fields"][0]["edu"] == "A_0011_RFP.tiff"
+
+    # DupeLens preview -> 1 field group with all 3 files
+    dpv = client.post("/api/dedupe/preview", json={"folders": ["4x"], "auto_group": True})
+    assert dpv.status_code == 200, dpv.text
+    ddata = dpv.json()
+    assert ddata["file_count"] == 3
+    assert ddata["group_count"] == 1
+    assert ddata["groups"][0]["name"] == "A_0011"
+    assert ddata["groups"][0]["channels"] == ["DAPI", "RFP", "Merge"]
+
+    # DupeLens group rendering uploads A_0011.tiff as RGB PNG (channel="Merge") even though it now has 2 planes
+    full_recs = [store.index_get(f["id"]) for f in uploaded]
+    owner_id = str(full_recs[0][store.OWNER_FIELD])
+    groups = dupelens.group_files(full_recs, auto_group=True)
+    assert len(groups) == 1
+    rendered = dupelens._render_group_for_upload(next(iter(groups.values())), owner_id, "channels", 8, tmp_path)  # noqa: SLF001
+    assert len(rendered) == 3
+    merge_items = [(p, meta) for p, meta in rendered if meta["channel"] == "Merge"]
+    assert len(merge_items) == 1
+    with Image.open(merge_items[0][0]) as im:
+        assert im.mode == "RGB"
+
+    # Merge channels plan only stacks A_0011_DAPI.tiff + A_0011_RFP.tiff
+    mplan = client.post("/api/organize/merge-channels", json={"folder": "4x", "apply": False})
+    assert mplan.status_code == 200, mplan.text
+    mdata = mplan.json()
+    assert mdata["group_count"] == 1
+    assert set(mdata["groups"][0]["file_ids"]) == {by_name["A_0011_DAPI.tiff"]["id"], by_name["A_0011_RFP.tiff"]["id"]}
