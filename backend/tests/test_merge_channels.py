@@ -220,3 +220,55 @@ def test_real_nd2demo_edu_merge_archive_and_delete(client, tmp_path):
     assert res_del.json()["created_count"] == 1
     assert client.get(f"/api/files/{f1['id']}").status_code == 404
     assert client.get(f"/api/files/{f2['id']}").status_code == 404
+
+
+def test_rgb_tiff_identify_and_bare_stem_edge_cases(tmp_path):
+    rgb = np.zeros((48, 64, 3), dtype=np.uint8)
+    rgb[:, :, 0] = 180
+    rgb[:, :, 2] = 90
+    rgb_path = tmp_path / "A_0001.tiff"
+    tifffile.imwrite(rgb_path, rgb, photometric="rgb")
+
+    identified = ometiff.identify_path(rgb_path, "rgb1", "A_0001.tiff", rgb_path.stat().st_size, 1.0)
+    assert identified["is_rgb"] is True
+    assert [c["name"] for c in identified["channels"]] == ["Red", "Green", "Blue"]
+
+    # 1) 2-file pair: A_0001_DAPI.tiff + A_0001.tiff (RGB)
+    pair = [
+        {"id": "1", "name": "A_0001_DAPI.tiff", "folder": "f", "width": 64, "height": 48, "channels": [{"name": "Channel 1"}], "size_bytes": 10},
+        {"id": "2", "name": "A_0001.tiff", "folder": "f", "width": 64, "height": 48, "is_rgb": False, "channels": [{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}], "size_bytes": 30},
+    ]
+    g_pair = field_groups.group_files(pair, auto_group=True, for_merge=False)
+    assert len(g_pair) == 1
+    only_pair = next(iter(g_pair.values()))
+    assert only_pair["name"] == "A_0001"
+    assert only_pair["channels"] == ["DAPI", "Merge"]
+    # Excluded in for_merge=True
+    assert len(field_groups.group_files(pair, auto_group=True, for_merge=True)) == 2
+
+    # 2) Tier 1 CompositeGroupId on DAPI+RFP + bare-stem RGB A_0001.tiff WITHOUT CompositeGroupId
+    tier1_plus_bare = [
+        {"id": "1", "name": "A_0001_DAPI.tiff", "folder": "f", "width": 64, "height": 48, "composite_group_id": "cg-1", "channels": [{"name": "DAPI"}], "size_bytes": 10},
+        {"id": "2", "name": "A_0001_RFP.tiff", "folder": "f", "width": 64, "height": 48, "composite_group_id": "cg-1", "channels": [{"name": "RFP"}], "size_bytes": 10},
+        {"id": "3", "name": "A_0001.tiff", "folder": "f", "width": 64, "height": 48, "is_rgb": True, "channels": [{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}], "size_bytes": 30},
+    ]
+    g_t1 = field_groups.group_files(tier1_plus_bare, auto_group=True, for_merge=False)
+    assert len(g_t1) == 1
+    only_t1 = next(iter(g_t1.values()))
+    assert set(only_t1["file_ids"]) == {"1", "2", "3"}
+    assert only_t1["channels"] == ["DAPI", "RFP", "Merge"]
+
+    # 3) Grayscale bare-stem A_0001.tiff attaches as Merge, while mismatched size/folder stays separate
+    gray_and_mismatch = [
+        {"id": "1", "name": "A_0001_DAPI.tiff", "folder": "f", "width": 64, "height": 48, "channels": [{"name": "Channel 1"}], "size_bytes": 10},
+        {"id": "2", "name": "A_0001_RFP.tiff", "folder": "f", "width": 64, "height": 48, "channels": [{"name": "Channel 1"}], "size_bytes": 10},
+        {"id": "3", "name": "A_0001.tiff", "folder": "f", "width": 64, "height": 48, "is_rgb": False, "channels": [{"name": "Channel 1"}], "size_bytes": 10},
+        {"id": "4", "name": "A_0001.tiff", "folder": "f", "width": 128, "height": 96, "is_rgb": True, "channels": [{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}], "size_bytes": 10},
+        {"id": "5", "name": "A_0001.tiff", "folder": "other", "width": 64, "height": 48, "is_rgb": True, "channels": [{"name": "Red"}, {"name": "Green"}, {"name": "Blue"}], "size_bytes": 10},
+    ]
+    g_gray = field_groups.group_files(gray_and_mismatch, auto_group=True, for_merge=False)
+    assert len(g_gray) == 3
+    merged_g = [g for g in g_gray.values() if len(g["file_ids"]) > 1][0]
+    assert set(merged_g["file_ids"]) == {"1", "2", "3"}
+    assert merged_g["channels"] == ["DAPI", "RFP", "Merge"]
+

@@ -571,9 +571,9 @@ def _optics_of(file_id: str, rec: dict[str, Any]) -> dict[str, Any]:
 
 # Version of the metadata readers. Records below it are re-read at startup: 2 = TIFF
 # descriptions with OME-XML the TIFF library missed, vendor JSON (EVOS), palette colours and
-# file-name hints; 3 = CompositeGroupId extraction.
-META_REV = 3
-_TIFF_FIELDS = ("channels", "voxel_um", "calibrated", "objective", "magnification", "na", "instrument", "software", "acquired", "composite_group_id")
+# file-name hints; 3 = CompositeGroupId extraction; 4 = RGB TIFF is_rgb flag.
+META_REV = 4
+_TIFF_FIELDS = ("channels", "voxel_um", "calibrated", "objective", "magnification", "na", "instrument", "software", "acquired", "composite_group_id", "is_rgb")
 
 
 def _tiff_metadata(file_id: str, rec: dict[str, Any]) -> dict[str, Any] | None:

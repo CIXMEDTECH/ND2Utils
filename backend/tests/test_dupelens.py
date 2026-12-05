@@ -533,3 +533,164 @@ def test_grouped_upload_respects_group_limit_and_moves_all_channels(client, conf
     for fid in job["field_groups"][keep_gid]["file_ids"]:
         assert client.get(f"/api/files/{fid}").json()["folder"] != "_duplicates"
 
+
+def test_bare_stem_merged_rgb_trio_end_to_end_with_dupelens_and_merge_safety(client, configure_dupelens, monkeypatch, tmp_path):
+    """A_0001_DAPI.tiff + A_0001_RFP.tiff + bare-stem RGB A_0001.tiff group into 1 field group for DupeLens,
+    while Merge Channels only stacks DAPI + RFP."""
+    dapi_arr = np.zeros((64, 64), dtype=np.uint8)
+    dapi_arr[8:28, 8:28] = 210
+    rfp_arr = np.zeros((64, 64), dtype=np.uint8)
+    rfp_arr[24:48, 24:48] = 190
+    rgb_arr = np.zeros((64, 64, 3), dtype=np.uint8)
+    rgb_arr[24:48, 24:48, 0] = 190
+    rgb_arr[8:28, 8:28, 2] = 210
+
+    a1_dapi_p = tmp_path / "A_0001_DAPI.tiff"
+    a1_rfp_p = tmp_path / "A_0001_RFP.tiff"
+    a1_merge_p = tmp_path / "A_0001.tiff"
+    a2_dapi_p = tmp_path / "A_0002_DAPI.tiff"
+    a2_rfp_p = tmp_path / "A_0002_RFP.tiff"
+    a2_merge_p = tmp_path / "A_0002.tiff"
+
+    for p, arr, photo in (
+        (a1_dapi_p, dapi_arr, "minisblack"),
+        (a1_rfp_p, rfp_arr, "minisblack"),
+        (a1_merge_p, rgb_arr, "rgb"),
+        (a2_dapi_p, dapi_arr, "minisblack"),
+        (a2_rfp_p, rfp_arr, "minisblack"),
+        (a2_merge_p, rgb_arr, "rgb"),
+    ):
+        tifffile.imwrite(p, arr, photometric=photo)
+
+    a1_dapi = _upload_tiff(client, a1_dapi_p, "plate")
+    a1_rfp = _upload_tiff(client, a1_rfp_p, "plate")
+    a1_merge = _upload_tiff(client, a1_merge_p, "plate")
+    assert a1_merge["is_rgb"] is True
+    assert [c["name"] for c in a1_merge["channels"]] == ["Red", "Green", "Blue"]
+
+    # Preview on just the 3 files of A_0001 -> 1 field group named A_0001 with DAPI, RFP, Merge
+    pv1 = client.post(
+        "/api/dedupe/preview",
+        json={"file_ids": [a1_dapi["id"], a1_rfp["id"], a1_merge["id"]], "auto_group": True},
+    ).json()
+    assert pv1["file_count"] == 3
+    assert pv1["group_count"] == 1
+    assert pv1["groups"][0]["name"] == "A_0001"
+    assert pv1["groups"][0]["channels"] == ["DAPI", "RFP", "Merge"]
+
+    # Merge Channels (for_merge=True) must NOT mix baked RGB A_0001.tiff into composite channels
+    merge_plan = client.post(
+        "/api/organize/merge-channels",
+        json={"folder": "plate", "apply": False},
+    ).json()
+    assert merge_plan["group_count"] == 1
+    assert set(merge_plan["groups"][0]["file_ids"]) == {a1_dapi["id"], a1_rfp["id"]}
+    assert [c["name"] for c in merge_plan["groups"][0]["channels"]] == ["DAPI", "RFP"]
+
+    merged_res = client.post(
+        "/api/organize/merge-channels",
+        json={"folder": "plate", "apply": True, "source_action": "keep"},
+    )
+    assert merged_res.status_code == 200, merged_res.text
+    created_comp = merged_res.json()["created"][0]
+    assert [ch["name"] for ch in created_comp["channels"]] == ["DAPI", "RFP"]
+    # Remove composite before testing 6-file DupeLens run
+    assert client.delete(f"/api/files/{created_comp['id']}").status_code == 200
+
+    # Upload second field A_0002 -> 6 files across 2 field groups
+    a2_dapi = _upload_tiff(client, a2_dapi_p, "plate")
+    a2_rfp = _upload_tiff(client, a2_rfp_p, "plate")
+    a2_merge = _upload_tiff(client, a2_merge_p, "plate")
+
+    pv2 = client.post("/api/dedupe/preview", json={"folders": ["plate"], "auto_group": True}).json()
+    assert pv2["file_count"] == 6
+    assert pv2["group_count"] == 2
+    assert {g["name"] for g in pv2["groups"]} == {"A_0001", "A_0002"}
+
+    submitted_groups: list[dict] = []
+    uploaded_png_modes: dict[str, str] = {}
+
+    def mock_dupelens_trio(request: httpx.Request) -> httpx.Response:
+        import re
+
+        path = request.url.path
+        if path == "/v1/auth/verify":
+            # max_groups=2 while total files=6 -> succeeds only because grouped into 2 field_groups
+            return httpx.Response(200, json={"authenticated": True, "max_groups": 2, "max_images_per_group": 8, "quota_exhausted": False})
+        if path == "/v1/jobs" and request.method == "POST":
+            body = request.content
+            body_text = body.decode("latin-1")
+            m = re.search(r'name="groups"\r\n\r\n(\[.*?\])\r\n', body_text, re.S)
+            assert m, "groups JSON missing from upload"
+            submitted_groups.extend(json.loads(m.group(1)))
+            for match in re.finditer(rb'filename="([^"]+\.png)"\r\nContent-Type: image/png\r\n\r\n(.*?)\r\n--', body, re.S):
+                fname = match.group(1).decode("utf-8")
+                with Image.open(io.BytesIO(match.group(2))) as im:
+                    uploaded_png_modes[fname] = im.mode
+            return httpx.Response(202, json={"analysis_id": "remote-trio", "status": "queued"})
+        if path == "/v1/analyses/remote-trio/wait":
+            return httpx.Response(200, json={"id": "remote-trio", "status": "completed", "progress": 1.0})
+        if path == "/v1/analyses/remote-trio/results":
+            gids = sorted({g["field_group"] for g in submitted_groups})
+            assert len(gids) == 2
+            return httpx.Response(
+                200,
+                json={
+                    "analysis_id": "remote-trio",
+                    "status": "completed",
+                    "groups": gids,
+                    "engine_results": [
+                        {
+                            "run": {"engine_id": "dupelens-scientific", "duration_ms": 80},
+                            "pair_results": [
+                                {
+                                    "group_a": gids[0],
+                                    "group_b": gids[1],
+                                    "status": "high_confidence",
+                                    "score": 0.99,
+                                    "findings": [{"id": "ft-1", "overlap_fraction": 1.0, "used_channels": ["DAPI", "RFP", "Merge"], "visuals": {}}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        dupelens,
+        "_CLIENT_FACTORY",
+        lambda **kw: httpx.Client(transport=httpx.MockTransport(mock_dupelens_trio), **kw),
+    )
+
+    created = client.post("/api/dedupe", json={"folders": ["plate"], "auto_group": True})
+    assert created.status_code == 200, created.text
+    job = _wait_dedupe(client, created.json()["id"])
+    assert job["status"] == "done", job
+    assert len(submitted_groups) == 6
+    assert len({g["field_group"] for g in submitted_groups}) == 2
+    assert {g["channel"] for g in submitted_groups} == {"DAPI", "RFP", "Merge"}
+
+    # Verify A_0001.tiff (a1_merge) was uploaded as RGB PNG with channel="Merge"
+    a1_merge_entries = [g for g in submitted_groups if g["filename"].startswith(a1_merge["id"])]
+    assert len(a1_merge_entries) == 1
+    assert a1_merge_entries[0]["channel"] == "Merge"
+    assert uploaded_png_modes[a1_merge_entries[0]["filename"]] == "RGB"
+
+    # One-click move of duplicate group moves all 3 files (DAPI, RFP, Merge)
+    cluster = job["clusters"][0]
+    keep_gid = cluster["recommended_keep_group"]
+    remove_gid = [g for g in cluster["group_ids"] if g != keep_gid][0]
+    moved = client.post(
+        f"/api/dedupe/{job['id']}/apply",
+        json={"remove_group_ids": [remove_gid], "action": "move", "target_folder": "_duplicates"},
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["count"] == 3
+    for fid in job["field_groups"][remove_gid]["file_ids"]:
+        assert client.get(f"/api/files/{fid}").json()["folder"] == "_duplicates"
+    for fid in job["field_groups"][keep_gid]["file_ids"]:
+        assert client.get(f"/api/files/{fid}").json()["folder"] == "plate"
+    _ = (a2_dapi, a2_rfp, a2_merge)
+
+

@@ -178,8 +178,39 @@ def _channel_from_emission(em: Any) -> str | None:
     return None
 
 
+def is_rgb_like(rec: dict[str, Any]) -> bool:
+    """Return True if the record represents a baked RGB/RGBA image rather than separate raw channels."""
+    if bool(rec.get("is_rgb")):
+        return True
+    channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
+    names = [str(c.get("name") or "").strip().lower() for c in channels]
+    return names in (["red", "green", "blue"], ["red", "green", "blue", "alpha"])
+
+
+def _prepare_bare_member_info(info: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a bare-stem sibling (no channel suffix) to Merge when channel is unknown/merged."""
+    if info["key"] == "UNKNOWN" or info["is_merge"]:
+        return {
+            **info,
+            "key": "Merge",
+            "name": "Merge",
+            "color": [255, 255, 255],
+            "is_merge": True,
+        }
+    return info
+
+
 def infer_channel_info(rec: dict[str, Any]) -> dict[str, Any]:
     """Resolve channel key, display name, color, and emission wavelength from metadata + filename."""
+    if is_rgb_like(rec):
+        return {
+            "key": "Merge",
+            "name": "Merge",
+            "color": [255, 255, 255],
+            "emission_nm": None,
+            "from_metadata": True,
+            "is_merge": True,
+        }
     channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
     ch0 = channels[0] if channels else {}
     raw_meta_name = str(ch0.get("name") or "").strip()
@@ -256,7 +287,7 @@ def extract_field_stem(
     Multi-channel files return (None, None, "").
     """
     channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
-    if len(channels) >= 2 and not rec.get("is_rgb"):
+    if len(channels) >= 2 and not is_rgb_like(rec):
         return None, None, ""
 
     info = ch_info or infer_channel_info(rec)
@@ -415,7 +446,7 @@ def group_files(
 
     for rec in file_records:
         channels = [c for c in (rec.get("channels") or []) if isinstance(c, dict)]
-        is_multi = len(channels) >= 2 and not rec.get("is_rgb")
+        is_multi = len(channels) >= 2 and not is_rgb_like(rec)
         if not auto_group or is_multi:
             info = infer_channel_info(rec)
             raw_groups.append(
@@ -428,7 +459,7 @@ def group_files(
             continue
 
         info = infer_channel_info(rec)
-        if for_merge and (rec.get("is_rgb") or info["is_merge"]):
+        if for_merge and (is_rgb_like(rec) or info["is_merge"]):
             raw_groups.append((str(rec.get("name") or rec["id"]), "single", [(rec, info, None)]))
             continue
 
@@ -468,6 +499,20 @@ def group_files(
         else:
             after_tier2.append((rec, info))
 
+    # Attach bare-stem files (e.g. A_0001.tiff alongside A_0001_DAPI.tiff / A_0001_RFP.tiff) to Tier 2 buckets.
+    if not for_merge:
+        still_after_tier2: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for rec, info in after_tier2:
+            bare_key = strip_image_ext(str(rec.get("name") or "")).strip("_- .").lower()
+            bkey = (rec.get("folder") or "", bare_key, rec.get("width"), rec.get("height"))
+            if bare_key and bkey in tier2_buckets:
+                field_display, items = tier2_buckets[bkey]
+                cand_info = _prepare_bare_member_info(info)
+                items.append((rec, cand_info, field_display))
+            else:
+                still_after_tier2.append((rec, info))
+        after_tier2 = still_after_tier2
+
     for field_display, items in tier2_buckets.values():
         for sg in _allocate_subgroups(items, max_per_group):
             if len(sg) == 1:
@@ -495,6 +540,46 @@ def group_files(
                 raw_groups.append((str(rec.get("name") or rec["id"]), "single", [(rec, info, None)]))
             else:
                 raw_groups.append((_common_group_name(sg, pdisp), "prefix_and_metadata", sg))
+
+    # Attach remaining bare-stem files (e.g. A_0001.tiff) to Tier 1 / Tier 3 multi-file groups.
+    if auto_group and not for_merge:
+        limit = max(1, int(max_per_group or 8))
+        group_index: dict[tuple[Any, ...], list[int]] = {}
+        for idx, (display_name, reason, members) in enumerate(raw_groups):
+            if reason != "composite" and len(members) >= 2:
+                m0 = members[0][0]
+                gkey = (m0.get("folder") or "", display_name.strip("_- .").lower(), m0.get("width"), m0.get("height"))
+                group_index.setdefault(gkey, []).append(idx)
+
+        absorbed: set[int] = set()
+        for idx, (_display_name, reason, members) in enumerate(raw_groups):
+            if reason != "single" or len(members) != 1:
+                continue
+            rec, info, _ = members[0]
+            bare_key = strip_image_ext(str(rec.get("name") or "")).strip("_- .").lower()
+            gkey = (rec.get("folder") or "", bare_key, rec.get("width"), rec.get("height"))
+            if not bare_key or gkey not in group_index:
+                continue
+            cand_info = _prepare_bare_member_info(info)
+            for target_idx in group_index[gkey]:
+                target_display, _target_reason, target_members = raw_groups[target_idx]
+                if len(target_members) >= limit:
+                    continue
+                used_keys = {m[1]["key"] for m in target_members}
+                if cand_info["key"] in used_keys:
+                    continue
+                target_members.append((rec, cand_info, target_display))
+                target_members.sort(
+                    key=lambda it: (
+                        CHANNEL_ORDER.get(it[1]["key"], 50),
+                        str(it[0].get("name") or "").lower(),
+                        it[0]["id"],
+                    )
+                )
+                absorbed.add(idx)
+                break
+        if absorbed:
+            raw_groups = [entry for i, entry in enumerate(raw_groups) if i not in absorbed]
 
     field_groups: dict[str, dict[str, Any]] = {}
     for display_name, reason, members in raw_groups:

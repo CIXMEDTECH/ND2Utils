@@ -366,6 +366,23 @@ def preview_groups(owner_id: str, file_ids: list[str], *, auto_group: bool = Tru
     }
 
 
+def _compose_rgb_image(
+    planes: list[np.ndarray],
+    channels: list[dict[str, Any]],
+    colors: list[list[int]],
+    indices: list[int],
+) -> Image.Image:
+    h, w = planes[0].shape
+    acc = np.zeros((h, w, 3), dtype=np.float32)
+    for i in indices:
+        meta = channels[i] if i < len(channels) else {}
+        color = meta.get("color") or (colors[i] if i < len(colors) else [255, 255, 255])
+        rgb_vec = np.asarray(color[:3], dtype=np.float32) / 255.0
+        acc += planes[i][..., None].astype(np.float32) * rgb_vec
+    arr = np.clip(acc + 0.5, 0, 255).astype(np.uint8)
+    return _fit_max_edge(Image.fromarray(arr, mode="RGB"))
+
+
 def _render_file_for_upload(
     file_id: str,
     rec: dict[str, Any],
@@ -383,23 +400,19 @@ def _render_file_for_upload(
         raise DupeLensError("dupelens_error", 400, f"No image planes for {rec.get('name') or file_id}")
 
     channels = rec.get("channels") or []
-    is_rgb_composite = mode == "composite" or (bool(rec.get("is_rgb")) and len(planes) == 3)
+    is_rgb = field_groups.is_rgb_like(rec) and len(planes) >= 3
+    is_rgb_composite = mode == "composite" or is_rgb
 
     if is_rgb_composite:
-        h, w = planes[0].shape
-        acc = np.zeros((h, w, 3), dtype=np.float32)
-        visible_indices = [
-            i for i in range(len(planes)) if (channels[i].get("visible") if i < len(channels) else True) is not False
-        ]
-        if not visible_indices:
-            visible_indices = list(range(len(planes)))
-        for i in visible_indices:
-            meta = channels[i] if i < len(channels) else {}
-            color = meta.get("color") or (colors[i] if i < len(colors) else [255, 255, 255])
-            rgb_vec = np.asarray(color[:3], dtype=np.float32) / 255.0
-            acc += planes[i][..., None].astype(np.float32) * rgb_vec
-        arr = np.clip(acc + 0.5, 0, 255).astype(np.uint8)
-        img = _fit_max_edge(Image.fromarray(arr, mode="RGB"))
+        if is_rgb:
+            visible_indices = [0, 1, 2]
+        else:
+            visible_indices = [
+                i for i in range(len(planes)) if (channels[i].get("visible") if i < len(channels) else True) is not False
+            ]
+            if not visible_indices:
+                visible_indices = list(range(len(planes)))
+        img = _compose_rgb_image(planes, channels, colors, visible_indices)
         path = out_dir / f"{file_id}_merge.png"
         img.save(path, format="PNG")
         return [(path, {"filename": path.name, "field_group": group_id, "channel": "Merge"})]
@@ -453,13 +466,8 @@ def _render_group_for_upload(
             meta = (rec.get("channels") or [{}])[0] if rec.get("channels") else {}
             ch_name = normalize_channel_name(meta, idx, used)
 
-        if bool(rec.get("is_rgb")) and len(planes) == 3:
-            h, w = planes[0].shape
-            acc = np.zeros((h, w, 3), dtype=np.float32)
-            for i in range(3):
-                color = colors[i] if i < len(colors) else [255, 255, 255]
-                acc += planes[i][..., None].astype(np.float32) * (np.asarray(color[:3], dtype=np.float32) / 255.0)
-            img = _fit_max_edge(Image.fromarray(np.clip(acc + 0.5, 0, 255).astype(np.uint8), mode="RGB"))
+        if field_groups.is_rgb_like(rec) and len(planes) >= 3:
+            img = _compose_rgb_image(planes, rec.get("channels") or [], colors, [0, 1, 2])
         else:
             img = _fit_max_edge(Image.fromarray(np.asarray(planes[0], dtype=np.uint8), mode="L"))
         path = out_dir / f"{fid}_g{idx}.png"
