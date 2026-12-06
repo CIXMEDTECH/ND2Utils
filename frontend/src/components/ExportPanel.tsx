@@ -1,17 +1,20 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowRight, WarningCircle } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import { t } from "../i18n";
 import { startExport } from "../lib/api";
 import { detailMessage } from "../lib/format";
-import type { ChannelEdit, LutSetting } from "../lib/types";
+import type { ChannelEdit, ExportFormat, LutSetting } from "../lib/types";
 import { useApp } from "../store";
 import { Guide } from "./Guide";
 
 export function ExportPanel({
   fileIds,
+  originalFileIds,
   folders = [],
   fileCount,
+  originalFileCount,
+  originalOnly = false,
   coords,
   luts,
   visible,
@@ -20,10 +23,16 @@ export function ExportPanel({
   scaleBarUm,
 }: {
   fileIds: string[];
+  /** All selected file IDs (including slides), used when exporting original files as-is. */
+  originalFileIds?: string[];
   /** Workspace folders to export recursively (resolved on the server). */
   folders?: string[];
-  /** Number of ND2 files the export covers, when it differs from fileIds.length (folders). */
+  /** Number of non-slide files the export covers, when it differs from fileIds.length (folders). */
   fileCount?: number;
+  /** Total number of files including slides, used when exporting original files as-is. */
+  originalFileCount?: number;
+  /** True when the selection only contains slide files (only original export is supported here). */
+  originalOnly?: boolean;
   coords?: { t: number; z: number; p: number };
   luts?: LutSetting[];
   visible?: boolean[];
@@ -35,7 +44,7 @@ export function ExportPanel({
   const lang = useApp((s) => s.lang);
   const nav = useNavigate();
   const refreshJobs = useApp((s) => s.refreshJobs);
-  const [format, setFormat] = useState<"ome-tiff" | "tiff" | "png" | "jpeg">("ome-tiff");
+  const [format, setFormat] = useState<ExportFormat>(originalOnly ? "original" : "ome-tiff");
   const [scope, setScope] = useState<"current" | "all">("current");
   const [channelsMode, setChannelsMode] = useState<"composite" | "split" | "both">("composite");
   const [scaleBar, setScaleBar] = useState(true);
@@ -46,34 +55,54 @@ export function ExportPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (originalOnly) setFormat("original");
+  }, [originalOnly]);
+
+  const isOriginal = format === "original";
   const display = format === "png" || format === "jpeg" || format === "tiff";
-  const count = fileCount ?? fileIds.length;
+  const activeFileIds = isOriginal ? (originalFileIds ?? fileIds) : fileIds;
+  const count = isOriginal
+    ? (originalFileCount ?? (originalFileIds ? originalFileIds.length : (fileCount ?? fileIds.length)))
+    : (fileCount ?? fileIds.length);
 
   async function run() {
     if (!count || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await startExport({
-        file_ids: fileIds,
-        folders,
-        format,
-        scope,
-        channels_mode: channelsMode,
-        // OME-TIFF packages also contain viewable 8-bit companions; they get the scale bar too.
-        scale_bar: scaleBar,
-        scale_bar_um: scaleBarUm ?? undefined,
-        separate_scale_bar: separateScaleBar,
-        flat_structure: flatStructure,
-        include_metadata: includeMetadata,
-        burn_lut: false,
-        jpeg_quality: jpegQuality,
-        coords: coords ?? { t: 0, z: 0, p: 0 },
-        luts: luts ? Object.fromEntries(luts.map((lut, index) => [String(index), lut])) : undefined,
-        visible: visible ?? luts?.map((lut) => lut.visible),
-        crops_by_file: cropsByFile,
-        channel_edits_by_file: channelEditsByFile,
-      });
+      await startExport(
+        isOriginal
+          ? {
+              file_ids: activeFileIds,
+              folders,
+              format: "original",
+              flat_structure: flatStructure,
+              include_metadata: false,
+              scale_bar: false,
+              separate_scale_bar: false,
+            }
+          : {
+              file_ids: activeFileIds,
+              folders,
+              format,
+              scope,
+              channels_mode: channelsMode,
+              // OME-TIFF packages also contain viewable 8-bit companions; they get the scale bar too.
+              scale_bar: scaleBar,
+              scale_bar_um: scaleBarUm ?? undefined,
+              separate_scale_bar: separateScaleBar,
+              flat_structure: flatStructure,
+              include_metadata: includeMetadata,
+              burn_lut: false,
+              jpeg_quality: jpegQuality,
+              coords: coords ?? { t: 0, z: 0, p: 0 },
+              luts: luts ? Object.fromEntries(luts.map((lut, index) => [String(index), lut])) : undefined,
+              visible: visible ?? luts?.map((lut) => lut.visible),
+              crops_by_file: cropsByFile,
+              channel_edits_by_file: channelEditsByFile,
+            },
+      );
       await refreshJobs();
       nav("/jobs");
     } catch (err) {
@@ -89,52 +118,72 @@ export function ExportPanel({
     <div className="flex flex-col gap-4">
       <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
         {t(lang, "format")}
-        <select value={format} onChange={(event) => setFormat(event.target.value as typeof format)} className={selectClass}>
-          <option value="ome-tiff">OME-TIFF</option>
-          <option value="tiff">TIFF</option>
-          <option value="png">PNG</option>
-          <option value="jpeg">JPEG</option>
+        <select value={format} onChange={(event) => setFormat(event.target.value as ExportFormat)} className={selectClass}>
+          <option value="ome-tiff" disabled={originalOnly}>OME-TIFF</option>
+          <option value="tiff" disabled={originalOnly}>TIFF</option>
+          <option value="png" disabled={originalOnly}>PNG</option>
+          <option value="jpeg" disabled={originalOnly}>JPEG</option>
+          <option value="original">{t(lang, "originalFile")}</option>
         </select>
       </label>
 
-      <Guide title="export" body={format === "ome-tiff" ? "omeHint" : format === "tiff" ? "tiffHint" : "displayWarn"} />
+      <Guide
+        title="export"
+        body={
+          isOriginal
+            ? "originalHint"
+            : format === "ome-tiff"
+              ? "omeHint"
+              : format === "tiff"
+                ? "tiffHint"
+                : "displayWarn"
+        }
+      />
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1">
-        <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
-          {t(lang, "scope")}
-          <select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)} className={selectClass}>
-            <option value="current">{t(lang, "currentPlane")}</option>
-            <option value="all">{t(lang, "allPlanes")}</option>
-          </select>
-        </label>
-        <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
-          {t(lang, "chMode")}
-          <select value={channelsMode} onChange={(event) => setChannelsMode(event.target.value as typeof channelsMode)} className={selectClass}>
-            <option value="composite">{t(lang, display ? "composite" : "multiChannelFile")}</option>
-            <option value="split">{t(lang, "splitCh")}</option>
-            <option value="both">{t(lang, "both")}</option>
-          </select>
-        </label>
-      </div>
+      {!isOriginal && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1">
+          <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
+            {t(lang, "scope")}
+            <select value={scope} onChange={(event) => setScope(event.target.value as typeof scope)} className={selectClass}>
+              <option value="current">{t(lang, "currentPlane")}</option>
+              <option value="all">{t(lang, "allPlanes")}</option>
+            </select>
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
+            {t(lang, "chMode")}
+            <select value={channelsMode} onChange={(event) => setChannelsMode(event.target.value as typeof channelsMode)} className={selectClass}>
+              <option value="composite">{t(lang, display ? "composite" : "multiChannelFile")}</option>
+              <option value="split">{t(lang, "splitCh")}</option>
+              <option value="both">{t(lang, "both")}</option>
+            </select>
+          </label>
+        </div>
+      )}
 
-      <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-3">
-        <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
-          <input type="checkbox" checked={includeMetadata} onChange={(event) => setIncludeMetadata(event.target.checked)} className="mt-0.5" />
-          {t(lang, "includeMeta")}
-        </label>
-        <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
-          <input type="checkbox" checked={scaleBar} onChange={(event) => setScaleBar(event.target.checked)} className="mt-0.5" />
-          {t(lang, "scaleBar")}
-        </label>
-        <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
-          <input type="checkbox" checked={separateScaleBar} onChange={(event) => setSeparateScaleBar(event.target.checked)} className="mt-0.5" />
-          {t(lang, "separateScaleBar")}
-        </label>
-        <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
-          <input type="checkbox" checked={flatStructure} onChange={(event) => setFlatStructure(event.target.checked)} className="mt-0.5" />
-          {t(lang, "flatStructure")}
-        </label>
-      </div>
+      {(!isOriginal || count > 1 || folders.length > 0) && (
+        <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-3">
+          {!isOriginal && (
+            <>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+                <input type="checkbox" checked={includeMetadata} onChange={(event) => setIncludeMetadata(event.target.checked)} className="mt-0.5" />
+                {t(lang, "includeMeta")}
+              </label>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+                <input type="checkbox" checked={scaleBar} onChange={(event) => setScaleBar(event.target.checked)} className="mt-0.5" />
+                {t(lang, "scaleBar")}
+              </label>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+                <input type="checkbox" checked={separateScaleBar} onChange={(event) => setSeparateScaleBar(event.target.checked)} className="mt-0.5" />
+                {t(lang, "separateScaleBar")}
+              </label>
+            </>
+          )}
+          <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+            <input type="checkbox" checked={flatStructure} onChange={(event) => setFlatStructure(event.target.checked)} className="mt-0.5" />
+            {t(lang, "flatStructure")}
+          </label>
+        </div>
+      )}
 
       {format === "jpeg" && (
         <label className="grid gap-2 overflow-hidden text-xs font-medium text-[var(--text-dim)]">

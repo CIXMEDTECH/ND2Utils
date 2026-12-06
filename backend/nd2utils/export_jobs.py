@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 import uuid
@@ -8,24 +9,26 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 import numpy as np
 import tifffile
 from PIL import Image
 
-from nd2utils import perf
+from nd2utils import lifio, perf
 from nd2utils.config import settings
 from nd2utils.jsonutil import jsonable
 from nd2utils.models import ExportRequest
 from nd2utils.nd2io import axis_size, extract_channels, iter_coords, open_nd2
 from nd2utils.render import build_luts, composite_rgb, draw_scale_bar, encode_image, render_standalone_scale_bars
-from nd2utils.store import JobCancelled, get_file_detail, job_cancelled, get_owned_job, source_path, upsert_job
+from nd2utils.store import JobCancelled, get_file_detail, get_owned_file, get_owned_job, job_cancelled, source_path, upsert_job
 
 _FORMAT_LABELS = {
     "ome-tiff": "OME-TIFF",
     "tiff": "TIFF",
     "png": "PNG",
     "jpeg": "JPEG",
+    "original": "ORIGINAL",
 }
 
 _META_KEYS = (
@@ -244,16 +247,62 @@ def _archive_folder(folder: str) -> str:
     return "/".join(_clean_segment(p) for p in folder.split("/") if p)
 
 
+_KNOWN_SUFFIXES = (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif")
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    lower = name.lower()
+    for suffix in _KNOWN_SUFFIXES:
+        if lower.endswith(suffix):
+            return name[: -len(suffix)], name[-len(suffix) :]
+    stem, dot, ext = name.partition(".")
+    return stem, f"{dot}{ext}" if dot else ""
+
+
 def _unique(path: Path, taken: set[Path]) -> Path:
     candidate = path
     n = 2
     while candidate in taken:
-        name = path.name
-        stem, dot, ext = name.partition(".")
-        candidate = path.with_name(f"{stem}_{n}{dot}{ext}")
+        stem, suffix = _split_name(path.name)
+        candidate = path.with_name(f"{stem}_{n}{suffix}")
         n += 1
     taken.add(candidate)
     return candidate
+
+
+def _link_or_copy(src: Path, dest: Path) -> None:
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+
+
+def resolve_original_file(file_id: str, meta: dict[str, Any]) -> tuple[Path, str, str]:
+    """Return (disk_path, original_filename, relative_folder) for the originally uploaded file."""
+    src = source_path(file_id)
+    orig_backup = src.parent / "source.orig.nd2"
+    disk_path = orig_backup if orig_backup.is_file() else src
+    if not disk_path.is_file():
+        raise FileNotFoundError(f"Source file missing for {file_id}")
+
+    folder = str(meta.get("folder") or "")
+    lif_info = meta.get("lif")
+    if isinstance(lif_info, dict) and lif_info.get("project"):
+        project_name = str(lif_info["project"])
+        orig_name = _clean_segment(project_name)
+        # Recover the folder where the .lif was uploaded by stripping its project folder & inner path.
+        folder_parts = [p for p in folder.split("/") if p]
+        lif_path = str(lif_info.get("path") or "")
+        inner_parts = [lifio._clean_name(p) or "_" for p in lif_path.split("/") if p][:-1]  # noqa: SLF001
+        if inner_parts and len(folder_parts) >= len(inner_parts) and folder_parts[-len(inner_parts) :] == inner_parts:
+            folder_parts = folder_parts[: -len(inner_parts)]
+        proj_dir = lifio.project_folder_name(project_name)
+        if folder_parts and folder_parts[-1] == proj_dir:
+            folder_parts = folder_parts[:-1]
+        return disk_path, orig_name, "/".join(folder_parts)
+
+    raw_name = str(meta.get("name") or f"{file_id}.nd2")
+    return disk_path, _clean_segment(raw_name), folder
 
 
 def _visible_channels(n: int, luts: list, visible: list[bool] | None) -> list[int]:
@@ -493,6 +542,91 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
             payload = {k: jsonable(meta.get(k)) for k in _META_KEYS}
             payload["folder"] = meta.get("folder") or ""
             sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    keep_out_dir = False
+
+    if req.format == "original":
+        try:
+            entries: list[tuple[Path, str, str]] = []
+            seen_lif: set[tuple[Any, ...]] = set()
+            for fi, file_id in enumerate(req.file_ids):
+                if job_cancelled(job_id):
+                    raise JobCancelled(job_id)
+                meta = get_owned_file(file_id, owner_id)
+                if not meta:
+                    raise FileNotFoundError(f"Unknown file {file_id}")
+                src_path, orig_name, rel_folder = resolve_original_file(file_id, meta)
+                maybe_upsert_progress(f"Exporting {orig_name}", 0.05 + 0.7 * (fi / total))
+                arch_folder = "" if req.flat_structure or not rel_folder else _archive_folder(rel_folder)
+                if isinstance(meta.get("lif"), dict) and meta["lif"].get("project"):
+                    st = src_path.stat()
+                    dedupe_key: tuple[Any, ...] = (
+                        (arch_folder, "inode", st.st_dev, st.st_ino)
+                        if st.st_nlink > 1
+                        else (arch_folder, "lif", orig_name, st.st_size)
+                    )
+                    if dedupe_key in seen_lif:
+                        continue
+                    seen_lif.add(dedupe_key)
+                entries.append((src_path, orig_name, arch_folder))
+                stems_used[fi] = _safe_stem(orig_name)
+
+            if not entries:
+                raise ValueError("Nothing to export.")
+
+            if len(entries) == 1:
+                src_path, orig_name, _ = entries[0]
+                dest = out_dir / orig_name
+                _link_or_copy(src_path, dest)
+                keep_out_dir = True
+                rec["status"] = "done"
+                rec["progress"] = 1.0
+                rec["message"] = "Export complete"
+                rec["download_name"] = orig_name
+                rec["zip_path"] = str(dest)
+                upsert_job(rec)
+            else:
+                label = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (req.label or "")).strip("_")
+                zip_name = _archive_name([label] if label else stems_used, req.format, rec["created_at"], job_id)
+                zip_path = settings.exports_dir / zip_name
+                rec["message"] = "Packing archive"
+                rec["progress"] = 0.8
+                upsert_job(rec)
+                taken_arc: set[Path] = set()
+                n_entries = len(entries)
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for idx, (src_path, orig_name, arch_folder) in enumerate(entries):
+                        if job_cancelled(job_id):
+                            raise JobCancelled(job_id)
+                        rel_path = Path(arch_folder) / orig_name if arch_folder else Path(orig_name)
+                        unique_rel = _unique(rel_path, taken_arc)
+                        zf.write(src_path, arcname=unique_rel.as_posix(), compress_type=zipfile.ZIP_STORED)
+                        maybe_upsert_progress(
+                            f"Packing {orig_name}",
+                            0.8 + 0.19 * ((idx + 1) / n_entries),
+                        )
+                rec["status"] = "done"
+                rec["progress"] = 1.0
+                rec["message"] = "Export complete"
+                rec["download_name"] = zip_name
+                rec["zip_path"] = str(zip_path)
+                upsert_job(rec)
+        except JobCancelled:
+            keep_out_dir = False
+            if zip_path is not None:
+                zip_path.unlink(missing_ok=True)
+        except Exception as exc:
+            keep_out_dir = False
+            if zip_path is not None:
+                zip_path.unlink(missing_ok=True)
+            rec["status"] = "error"
+            rec["error"] = str(exc)
+            rec["message"] = str(exc)
+            upsert_job(rec)
+        finally:
+            if not keep_out_dir:
+                shutil.rmtree(out_dir, ignore_errors=True)
+        return
 
     try:
         if len(req.file_ids) <= 1:

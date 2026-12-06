@@ -17,6 +17,7 @@ import {
   CopySimple,
   Crop,
   Crosshair,
+  DownloadSimple,
   Export as ExportIcon,
   Eye,
   File as FileIcon,
@@ -62,6 +63,7 @@ import {
   deleteFile,
   deleteFolder,
   detectNuclei,
+  fileDownloadUrl,
   getFile,
   listProjects,
   peekClientSettings,
@@ -735,13 +737,36 @@ export function Workspace() {
   );
   const barButton =
     "inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-sm text-[var(--text)] transition-colors hover:bg-[var(--bg-elev)]";
-  const exportIds = useMemo(
-    () =>
-      (selectedIds.length ? selectedIds : selected ? [selected.id] : []).filter(
-        (id) => !isSlide(filesById.get(id)),
-      ),
-    [filesById, selected, selectedIds],
+  const allExportIds = useMemo(
+    () => (selectedIds.length ? selectedIds : selected ? [selected.id] : []),
+    [selected, selectedIds],
   );
+  const exportIds = useMemo(
+    () => allExportIds.filter((id) => !isSlide(filesById.get(id))),
+    [allExportIds, filesById],
+  );
+  const exportModalCounts = useMemo(() => {
+    if (!exportTarget) return null;
+    const seenAll = new Set<string>(exportTarget.fileIds);
+    for (const folder of exportTarget.folders) {
+      for (const f of files) {
+        if (!folder || f.folder === folder || f.folder.startsWith(`${folder}/`)) {
+          seenAll.add(f.id);
+        }
+      }
+    }
+    let nd2Count = 0;
+    for (const id of seenAll) {
+      if (!isSlide(filesById.get(id))) nd2Count += 1;
+    }
+    const nd2FileIds = exportTarget.fileIds.filter((id) => !isSlide(filesById.get(id)));
+    return {
+      allCount: seenAll.size,
+      nd2Count,
+      nd2FileIds,
+      originalOnly: nd2Count === 0 && seenAll.size > 0,
+    };
+  }, [exportTarget, files, filesById]);
   const allChecked = useMemo(() => files.length > 0 && files.every((file) => checked[file.id]), [checked, files]);
 
   const metaBlob = useMemo(() => {
@@ -956,6 +981,23 @@ export function Workspace() {
         separated: true,
         onSelect: () => exportFiles(exportChecked ? checkedFiles : [file]),
       },
+      ...(!exportChecked
+        ? [
+            {
+              key: "download-original",
+              label: t(lang, "downloadOriginal"),
+              icon: <DownloadSimple size={15} />,
+              onSelect: () => {
+                const a = document.createElement("a");
+                a.href = fileDownloadUrl(file.id);
+                a.download = "";
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+              },
+            },
+          ]
+        : []),
       ...(isAdmin
         ? [
             {
@@ -1875,21 +1917,23 @@ export function Workspace() {
 
                 {tab === "export" && (
                   <>
-                    <p className="mb-3 truncate font-mono text-xs text-[var(--text-dim)]" title={exportIds.length === 1 ? joinPath(selected.folder, selected.name) : undefined}>
+                    <p className="mb-3 truncate font-mono text-xs text-[var(--text-dim)]" title={allExportIds.length === 1 ? joinPath(selected.folder, selected.name) : undefined}>
                       {selectedIds.length
                         ? `${t(lang, "checkedCount")} ${selectedIds.length} ${t(lang, "nFiles")}`
                         : joinPath(selected.folder, selected.name)}
                     </p>
-                    {exportIds.length > 0 ? (
-                      <ExportPanel fileIds={exportIds} visible={channelVisible} />
-                    ) : (
-                      <div className="flex flex-col gap-3">
+                    <ExportPanel
+                      fileIds={exportIds}
+                      originalFileIds={allExportIds}
+                      originalOnly={exportIds.length === 0 && allExportIds.length > 0}
+                      visible={channelVisible}
+                    />
+                    {exportIds.length === 0 && isSlide(selected) && (
+                      <div className="mt-4 flex flex-col gap-3 border-t border-[var(--line)] pt-4">
                         <Guide title="export" body="slideExportHint" />
-                        {isSlide(selected) && (
-                          <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action min-h-9 self-start px-4 text-sm">
-                            {t(lang, "openSlide")}
-                          </button>
-                        )}
+                        <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action min-h-9 self-start px-4 text-sm">
+                          {t(lang, "openSlide")}
+                        </button>
                       </div>
                     )}
                   </>
@@ -1931,11 +1975,14 @@ export function Workspace() {
         onClose={() => setExportTarget(null)}
         width={460}
       >
-        {exportTarget && (
+        {exportTarget && exportModalCounts && (
           <ExportPanel
-            fileIds={exportTarget.fileIds}
+            fileIds={exportModalCounts.nd2FileIds}
+            originalFileIds={exportTarget.fileIds}
             folders={exportTarget.folders}
-            fileCount={exportTarget.folders.reduce((sum, f) => sum + countFilesIn(files, f), exportTarget.fileIds.length)}
+            fileCount={exportModalCounts.nd2Count}
+            originalFileCount={exportModalCounts.allCount}
+            originalOnly={exportModalCounts.originalOnly}
             visible={channelVisible}
           />
         )}

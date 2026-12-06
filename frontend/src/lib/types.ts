@@ -311,7 +311,9 @@ export interface SlideInfo {
   version?: number;
 }
 
-export type SlideExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg";
+export type ExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg" | "original";
+
+export type SlideExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg" | "original";
 
 export type RenderModeSetting = "auto" | "browser" | "server";
 

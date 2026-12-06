@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from nd2utils.config import settings
+from nd2utils.export_jobs import _link_or_copy, resolve_original_file
 from nd2utils.models import LutSetting
 from nd2utils.ometiff import TILE, Slide, iter_tiles, open_slide, read_region
 from nd2utils.render import _font, apply_lut, nice_scale_um
@@ -34,7 +35,7 @@ def max_raster_pixels() -> int:
     return int(perf.value("raster_max_mpx")) * 1_000_000
 
 MAX_JPEG_EDGE = 65_500
-SlideFormat = Literal["ome-tiff", "tiff", "png", "jpeg"]
+SlideFormat = Literal["ome-tiff", "tiff", "png", "jpeg", "original"]
 
 
 class SlideExportRequest(BaseModel):
@@ -71,6 +72,18 @@ class SlideExportError(ValueError):
 
 
 def plan(slide: Slide, req: SlideExportRequest, voxel_um: list[float] | None) -> ExportPlan:
+    if req.format == "original":
+        um = float(voxel_um[0]) if voxel_um and voxel_um[0] else None
+        return ExportPlan(
+            level=0,
+            x=0,
+            y=0,
+            width=slide.width,
+            height=slide.height,
+            downsample=1.0,
+            channels=list(range(slide.n_channels)),
+            um_per_px=um,
+        )
     if not 0 <= req.level < len(slide.levels):
         raise SlideExportError("Resolution level out of range.", "bad_level")
     channels = list(dict.fromkeys(req.channels)) or list(range(slide.n_channels))
@@ -377,11 +390,26 @@ def run_slide_export(job_id: str, file_id: str, req: SlideExportRequest, owner_i
         meta = get_file_detail(file_id, owner_id)
         if not meta:
             raise FileNotFoundError("File not found.")
+        folder = settings.exports_dir / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        if req.format == "original":
+            src_path, orig_name, _ = resolve_original_file(file_id, meta)
+            dest = folder / orig_name
+            _link_or_copy(src_path, dest)
+            rec.update(
+                {
+                    "status": "done",
+                    "progress": 1.0,
+                    "message": "Export complete",
+                    "download_name": orig_name,
+                    "zip_path": str(dest),
+                }
+            )
+            upsert_job(rec)
+            return
         slide = open_slide(source_path(file_id), file_id)
         p = plan(slide, req, meta.get("voxel_um"))
         name = output_name(meta, p, req, full=req.region is None)
-        folder = settings.exports_dir / job_id
-        folder.mkdir(parents=True, exist_ok=True)
         dest = folder / name
         last = [0.0]
 

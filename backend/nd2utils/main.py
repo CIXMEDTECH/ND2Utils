@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 from nd2utils import __version__, analyses, auth, dupelens, lifio, merge_channels, naming, ometiff, perf, prepare, slide_render
 from nd2utils.config import ensure_dirs, repo_root, settings
-from nd2utils.export_jobs import _write_ome_tiff, new_job_id, run_export
+from nd2utils.export_jobs import _write_ome_tiff, new_job_id, resolve_original_file, run_export
 from nd2utils.models import (
     BatchApplyRequest,
     BatchItemApply,
@@ -1195,6 +1195,21 @@ def api_file(file_id: str, owner_id: Owner) -> dict[str, Any]:
     return _public(get_file_detail(file_id, owner_id) or {})
 
 
+@app.get("/api/files/{file_id}/download")
+def api_download_original_file(file_id: str, owner_id: Owner) -> FileResponse:
+    """Download the exact originally uploaded file without conversion."""
+    rec = _owned_file(file_id, owner_id)
+    try:
+        disk_path, orig_name, _ = resolve_original_file(file_id, rec)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "missing", "message": "Source file missing."}) from exc
+    return FileResponse(
+        disk_path,
+        filename=orig_name,
+        media_type=_DOWNLOAD_TYPES.get(Path(orig_name).suffix.lower(), "application/octet-stream"),
+    )
+
+
 @app.patch("/api/files/{file_id}")
 def api_update_file(file_id: str, body: FilePatch, owner_id: Owner) -> dict[str, Any]:
     rec = _owned_file(file_id, owner_id)
@@ -2252,11 +2267,16 @@ def api_slide_export(
     owner_id: Owner,
 ) -> dict[str, Any]:
     rec = _need_slide(file_id, owner_id)
-    slide = prepare.ensure_slide(file_id, source_path(file_id))
-    try:
-        planned = plan_slide_export(slide, body, rec.get("voxel_um"))
-    except SlideExportError as exc:
-        raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
+    if body.format == "original":
+        out_w = int(rec.get("width") or 0)
+        out_h = int(rec.get("height") or 0)
+    else:
+        slide = prepare.ensure_slide(file_id, source_path(file_id))
+        try:
+            planned = plan_slide_export(slide, body, rec.get("voxel_um"))
+        except SlideExportError as exc:
+            raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
+        out_w, out_h = planned.width, planned.height
     job_id = new_job_id()
     upsert_job(
         {
@@ -2274,24 +2294,28 @@ def api_slide_export(
         }
     )
     _submit_export(run_slide_export, job_id, file_id, body, owner_id)
-    return {"id": job_id, "status": "queued", "width": planned.width, "height": planned.height}
+    return {"id": job_id, "status": "queued", "width": out_w, "height": out_h}
 
 
 def _resolve_export(body: ExportRequest, owner_id: str) -> tuple[list[str], str | None]:
     ids: list[str] = []
     label = body.label
+    is_original = body.format == "original"
     for raw in body.folders:
         folder = _folder_arg(raw)
         if folder and folder not in list_folders(owner_id):
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Folder not found."})
-        # Slides are exported region by region from the slide viewer, not in batches.
-        ids.extend(rec["id"] for rec in files_in_folder(owner_id, folder) if not prepare.is_slide(rec))
+        # Slides are exported region by region from the slide viewer, except when exporting original files as-is.
+        ids.extend(rec["id"] for rec in files_in_folder(owner_id, folder) if is_original or not prepare.is_slide(rec))
         if label is None and len(body.folders) == 1 and folder:
             label = folder.rsplit("/", 1)[-1]
     ids.extend(body.file_ids)
     unique = list(dict.fromkeys(ids))
     for fid in unique:
-        _need_nd2(fid, owner_id)
+        if is_original:
+            _owned_file(fid, owner_id)
+        else:
+            _need_nd2(fid, owner_id)
     return unique, label
 
 
@@ -2299,7 +2323,8 @@ def _resolve_export(body: ExportRequest, owner_id: str) -> tuple[list[str], str 
 def api_export(body: ExportRequest, owner_id: Owner) -> dict[str, Any]:
     file_ids, label = _resolve_export(body, owner_id)
     if not file_ids:
-        raise HTTPException(status_code=400, detail={"code": "empty", "message": "There are no ND2 files to export."})
+        msg = "There are no files to export." if body.format == "original" else "There are no ND2 files to export."
+        raise HTTPException(status_code=400, detail={"code": "empty", "message": msg})
     body = body.model_copy(update={"file_ids": file_ids, "folders": [], "label": label})
     job_id = new_job_id()
     upsert_job(
@@ -2857,7 +2882,13 @@ def api_job_download(job_id: str, owner_id: Owner) -> FileResponse:
     return FileResponse(zip_path, filename=name, media_type=_DOWNLOAD_TYPES.get(Path(name).suffix.lower(), "application/octet-stream"))
 
 
-_DOWNLOAD_TYPES = {".zip": "application/zip", ".tif": "image/tiff", ".png": "image/png", ".jpg": "image/jpeg"}
+_DOWNLOAD_TYPES = {
+    ".zip": "application/zip",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+}
 
 
 # --- DupeLens deduplication -------------------------------------------------

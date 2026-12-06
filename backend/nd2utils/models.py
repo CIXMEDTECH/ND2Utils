@@ -178,7 +178,7 @@ class ExportRequest(BaseModel):
     # Workspace folders to export recursively; resolved to file_ids by the API.
     folders: list[str] = []
     label: str | None = None
-    format: Literal["ome-tiff", "tiff", "png", "jpeg"]
+    format: Literal["ome-tiff", "tiff", "png", "jpeg", "original"]
     scope: Literal["current", "all"] = "current"
     channels_mode: Literal["composite", "split", "both"] = "composite"
     burn_lut: bool = False

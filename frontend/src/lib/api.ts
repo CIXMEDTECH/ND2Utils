@@ -499,6 +499,10 @@ export async function clearJobs(body: { scope: "finished" | "all"; job_ids?: str
   return data.deleted;
 }
 
+export function fileDownloadUrl(id: string) {
+  return `/api/files/${id}/download`;
+}
+
 export function jobDownloadUrl(id: string) {
   return `/api/jobs/${id}/download`;
 }

@@ -16,6 +16,7 @@ const HINTS: Record<SlideExportFormat, MsgKey> = {
   tiff: "slideTiffHint",
   png: "slideRasterHint",
   jpeg: "slideRasterHint",
+  original: "slideOriginalHint",
 };
 
 /** Same arithmetic as the server (slide_export.plan): output size of a region at a level. */
@@ -83,14 +84,17 @@ export function SlideExport({
     if (!touched) setChannels(display.map((d) => d.visible));
   }, [display, touched]);
 
+  const isOriginal = format === "original";
   const region = mode === "full" ? null : mode === "selection" ? selection : view;
   const size = useMemo(() => outputSize(info, level, region), [info, level, region]);
   const raster = format === "png" || format === "jpeg";
-  const composite = format !== "ome-tiff";
+  const composite = format !== "ome-tiff" && !isOriginal;
   const pixels = size.w * size.h;
   const tooLarge = raster && (pixels > rasterLimit || (format === "jpeg" && Math.max(size.w, size.h) > 65500));
   const chosen = channels.map((on, i) => (on ? i : -1)).filter((i) => i >= 0);
-  const blocked = busy || !chosen.length || !size.w || !size.h || tooLarge || (mode === "selection" && !selection);
+  const blocked =
+    busy ||
+    (!isOriginal && (!chosen.length || !size.w || !size.h || tooLarge || (mode === "selection" && !selection)));
 
   useEffect(() => {
     if (!job || job.status === "done" || job.status === "error") return;
@@ -141,68 +145,73 @@ export function SlideExport({
           <option value="tiff">TIFF</option>
           <option value="png">PNG</option>
           <option value="jpeg">JPEG</option>
+          <option value="original">{t(lang, "originalFile")}</option>
         </select>
       </label>
       <Guide title="export" body={HINTS[format]} />
 
-      <fieldset className="grid gap-1.5">
-        <legend className="mb-1.5 text-xs font-medium text-[var(--text-dim)]">{t(lang, "exportRegion")}</legend>
-        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg)] p-1" role="radiogroup">
-          {(["view", "selection", "full"] as const).map((key) => (
-            <button
-              key={key}
-              type="button"
-              role="radio"
-              aria-checked={mode === key}
-              onClick={() => setMode(key)}
-              className={`rounded-lg px-1.5 py-1.5 text-xs transition-colors ${mode === key ? "bg-[var(--text)] text-[var(--bg)]" : "text-[var(--text-dim)] hover:text-[var(--text)]"}`}
-            >
-              {t(lang, key === "view" ? "regionView" : key === "selection" ? "regionSelection" : "regionFull")}
-            </button>
-          ))}
-        </div>
-        {mode === "selection" && !selection && <p className="text-xs leading-5 text-[var(--text-dim)]">{t(lang, "needSelection")}</p>}
-      </fieldset>
+      {!isOriginal && (
+        <>
+          <fieldset className="grid gap-1.5">
+            <legend className="mb-1.5 text-xs font-medium text-[var(--text-dim)]">{t(lang, "exportRegion")}</legend>
+            <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg)] p-1" role="radiogroup">
+              {(["view", "selection", "full"] as const).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === key}
+                  onClick={() => setMode(key)}
+                  className={`rounded-lg px-1.5 py-1.5 text-xs transition-colors ${mode === key ? "bg-[var(--text)] text-[var(--bg)]" : "text-[var(--text-dim)] hover:text-[var(--text)]"}`}
+                >
+                  {t(lang, key === "view" ? "regionView" : key === "selection" ? "regionSelection" : "regionFull")}
+                </button>
+              ))}
+            </div>
+            {mode === "selection" && !selection && <p className="text-xs leading-5 text-[var(--text-dim)]">{t(lang, "needSelection")}</p>}
+          </fieldset>
 
-      <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
-        {t(lang, "resolution")}
-        <select value={level} onChange={(event) => setLevel(Number(event.target.value))} className={selectClass}>
-          {info.levels.map((lv, i) => (
-            <option key={i} value={i}>
-              {i === 0 ? t(lang, "fullResolution") : `1/${Number(lv.downsample.toPrecision(3))}`}
-              {info.um_per_px ? ` · ${(info.um_per_px * lv.downsample).toPrecision(3)} µm/px` : ""}
-            </option>
-          ))}
-        </select>
-      </label>
+          <label className="grid gap-1.5 text-xs font-medium text-[var(--text-dim)]">
+            {t(lang, "resolution")}
+            <select value={level} onChange={(event) => setLevel(Number(event.target.value))} className={selectClass}>
+              {info.levels.map((lv, i) => (
+                <option key={i} value={i}>
+                  {i === 0 ? t(lang, "fullResolution") : `1/${Number(lv.downsample.toPrecision(3))}`}
+                  {info.um_per_px ? ` · ${(info.um_per_px * lv.downsample).toPrecision(3)} µm/px` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
 
-      <p className={`flex items-baseline justify-between rounded-xl bg-[var(--bg)] px-3 py-2 text-sm ${tooLarge ? "text-[var(--danger)]" : ""}`}>
-        <span className="text-[var(--text-dim)]">{t(lang, "outputSize")}</span>
-        <span className="font-mono tabular-nums">
-          {size.w} × {size.h} px · {megapixels(pixels)}
-        </span>
-      </p>
-      {tooLarge && <p className="-mt-2 text-xs leading-5 text-[var(--danger)]">{t(lang, "tooLargeRaster")}</p>}
+          <p className={`flex items-baseline justify-between rounded-xl bg-[var(--bg)] px-3 py-2 text-sm ${tooLarge ? "text-[var(--danger)]" : ""}`}>
+            <span className="text-[var(--text-dim)]">{t(lang, "outputSize")}</span>
+            <span className="font-mono tabular-nums">
+              {size.w} × {size.h} px · {megapixels(pixels)}
+            </span>
+          </p>
+          {tooLarge && <p className="-mt-2 text-xs leading-5 text-[var(--danger)]">{t(lang, "tooLargeRaster")}</p>}
 
-      <fieldset>
-        <legend className="mb-1.5 text-xs font-medium text-[var(--text-dim)]">{t(lang, "exportChannels")}</legend>
-        <div className="grid grid-cols-2 gap-1">
-          {info.channels.map((ch, i) => (
-            <label key={i} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-xs hover:bg-[var(--bg)]">
-              <input
-                type="checkbox"
-                checked={channels[i] ?? false}
-                onChange={(event) => {
-                  setTouched(true);
-                  setChannels((prev) => prev.map((v, j) => (j === i ? event.target.checked : v)));
-                }}
-              />
-              <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: rgbCss(display[i]?.color) }} />
-              <span className="truncate font-mono">{ch.name}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
+          <fieldset>
+            <legend className="mb-1.5 text-xs font-medium text-[var(--text-dim)]">{t(lang, "exportChannels")}</legend>
+            <div className="grid grid-cols-2 gap-1">
+              {info.channels.map((ch, i) => (
+                <label key={i} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-xs hover:bg-[var(--bg)]">
+                  <input
+                    type="checkbox"
+                    checked={channels[i] ?? false}
+                    onChange={(event) => {
+                      setTouched(true);
+                      setChannels((prev) => prev.map((v, j) => (j === i ? event.target.checked : v)));
+                    }}
+                  />
+                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: rgbCss(display[i]?.color) }} />
+                  <span className="truncate font-mono">{ch.name}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        </>
+      )}
 
       {composite && (
         <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-[var(--bg)] p-3 text-sm">
