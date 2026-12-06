@@ -846,11 +846,17 @@ export interface ColocLine {
   channels: number[] | null;
 }
 
+export type ColocAutoRoiMode = "cell_expand" | "nucleus" | "cytoplasm" | "signal";
+export type ColocSummaryScope = "global" | "roi";
+
 export interface ColocRoi {
   id: string;
   name: string;
   type: "rect" | "ellipse" | "polygon";
   points: number[][];
+  holes?: number[][][];
+  source?: "auto" | "manual";
+  mode?: ColocAutoRoiMode;
 }
 
 export interface ColocLineProfile {
@@ -946,8 +952,11 @@ export interface ColocResult {
 
 export interface ColocSummary {
   type: "coloc";
+  scope?: ColocSummaryScope;
   total: number;
-  groups: { group: string; n: number; metrics: Record<string, Stat>; values: Record<string, number[]> }[];
+  image_total?: number;
+  roi_total?: number;
+  groups: { group: string; n: number; image_n?: number; metrics: Record<string, Stat>; values: Record<string, number[]> }[];
 }
 
 export interface ChannelBrief {
@@ -987,6 +996,7 @@ export interface AnalysisFile {
   coloc?: { pearson_r: number | null; manders_tm1: number | null; manders_tm2: number | null; icq: number | null; overlap_r: number | null };
   line_count?: number;
   roi_count?: number;
+  roi_mean_pearson_r?: number | null;
 }
 
 export interface AnalysisInfo {
@@ -1215,8 +1225,9 @@ export async function eduSummary(id: string): Promise<EduSummary> {
   return json(await fetch(`/api/analyses/${id}/summary`));
 }
 
-export async function colocSummary(id: string): Promise<ColocSummary> {
-  return json(await fetch(`/api/analyses/${id}/summary`));
+export async function colocSummary(id: string, scope?: ColocSummaryScope): Promise<ColocSummary> {
+  const qs = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  return json(await fetch(`/api/analyses/${id}/summary${qs}`));
 }
 
 function filenameFromDisposition(header: string | null, fallback: string): string {
@@ -1254,6 +1265,7 @@ export async function exportColocFigure(
     roi_id?: string | null;
     metric?: string;
     style?: Partial<ColocPlotStyle>;
+    scope?: ColocSummaryScope;
   },
 ): Promise<string> {
   const res = await fetch(`/api/analyses/${id}/coloc/figure`, {
@@ -1277,6 +1289,7 @@ export async function fetchColocTable(
     metric?: string;
     format?: "csv" | "tsv";
     distance_unit?: ColocDistanceUnit;
+    scope?: ColocSummaryScope;
   },
 ): Promise<{ text: string; blob: Blob; filename: string }> {
   const res = await fetch(`/api/analyses/${id}/coloc/table`, {
@@ -1317,6 +1330,43 @@ export async function batchColocLines(
   },
 ): Promise<{ updated: number; selected_result?: ColocResult | null }> {
   return json(await send(`/api/analyses/${id}/coloc/batch-lines`, "POST", body));
+}
+
+export async function autoColocRois(
+  id: string,
+  body: {
+    mode: ColocAutoRoiMode | "clear_auto" | "clear_all";
+    seed_channel?: number | null;
+    threshold_method?: "otsu" | "li" | "triangle";
+    threshold_factor?: number;
+    expand_px?: number;
+    split_touching?: boolean;
+    split_strength?: number;
+    min_area?: number;
+    max_area?: number;
+    exclude_border?: boolean;
+    double_positive_only?: boolean;
+    max_cells?: number;
+    replace?: "auto" | "all" | "append";
+    file_ids?: string[] | null;
+    selected_file_id?: string | null;
+  },
+): Promise<{
+  updated: number;
+  total_rois: number;
+  per_file?: Record<string, number>;
+  errors?: Record<string, string>;
+  selected_result?: ColocResult | null;
+  meta?: {
+    mode: string;
+    seed_channel: number | null;
+    detected: number;
+    kept: number;
+    expand_px: number;
+    diameter: number;
+  } | null;
+}> {
+  return json(await send(`/api/analyses/${id}/coloc/auto-rois`, "POST", body));
 }
 
 export async function exportAnalysis(id: string): Promise<{ id: string }> {

@@ -50,6 +50,7 @@ import {
   COLOC_DEFAULTS,
   COLOC_PLOT_STYLE_DEFAULTS,
   analysisImageUrl,
+  autoColocRois,
   batchColocLines,
   colocSummary,
   exportAnalysis,
@@ -65,6 +66,7 @@ import {
   type AnalysisFile,
   type AnalysisInfo,
   type ChannelBrief,
+  type ColocAutoRoiMode,
   type ColocChartKind,
   type ColocFigureFormat,
   type ColocLine,
@@ -73,6 +75,7 @@ import {
   type ColocResult,
   type ColocRoi,
   type ColocSummary,
+  type ColocSummaryScope,
   type ColocThresholdMethod,
 } from "../lib/api";
 import { DEFAULT_LEVELS, autoRange, drawLayers, levelRange, type GrayImage, type Levels } from "../lib/analysisCanvas";
@@ -164,6 +167,15 @@ function useMultiGrayImages(urls: string[]): (GrayImage | null)[] {
 function isBrightfield(ch: ChannelBrief): boolean {
   const n = ch.name.toLowerCase().replace(/[^a-z0-9]/g, "");
   return ["bf", "brightfield", "tl", "phase", "dic", "trans", "ph"].some((k) => n === k || n.includes(k));
+}
+
+function isNuclearChannel(ch: ChannelBrief): boolean {
+  const n = ch.name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (["dapi", "hoechst", "h33342", "h33258", "bfp", "nuclei", "nucleus", "nuc"].some((k) => n === k || n.includes(k))) {
+    return true;
+  }
+  const col = ch.color ?? [];
+  return col.length >= 3 && col[2] > col[0] && col[2] > col[1] && col[2] > 100;
 }
 
 function nextId(prefix: string): string {
@@ -271,6 +283,20 @@ export function ColocDetail() {
   const [fixedLenUnit, setFixedLenUnit] = useState<"um" | "px">("um");
   const [lockHorizontal, setLockHorizontal] = useState(false);
 
+  // Auto single-cell ROI segmentation & group summary scope
+  const [autoRoiMode, setAutoRoiMode] = useState<ColocAutoRoiMode>("cell_expand");
+  const [autoSeedChannel, setAutoSeedChannel] = useState<number | null>(null);
+  const [autoExpandPx, setAutoExpandPx] = useState<number>(0);
+  const [autoThreshMethod, setAutoThreshMethod] = useState<"otsu" | "li" | "triangle">("otsu");
+  const [autoThreshFactor, setAutoThreshFactor] = useState<number>(1.0);
+  const [autoSplitTouching, setAutoSplitTouching] = useState<boolean>(true);
+  const [autoExcludeBorder, setAutoExcludeBorder] = useState<boolean>(true);
+  const [autoDoublePosOnly, setAutoDoublePosOnly] = useState<boolean>(false);
+  const [autoRoiAdvOpen, setAutoRoiAdvOpen] = useState<boolean>(false);
+  const [summaryScope, setSummaryScope] = useState<ColocSummaryScope>("global");
+  const [summaryRev, setSummaryRev] = useState(0);
+  const autoModeTouchedRef = useRef(false);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const svgOverlayRef = useRef<SVGSVGElement>(null);
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -334,17 +360,17 @@ export function ColocDetail() {
     };
   }, [analysisId, selectedId, selectedVersion, lang]);
 
-  const doneKey = files.map((f) => `${f.file_id}:${f.analyzed_at ?? 0}`).join(",");
+  const doneKey = files.map((f) => `${f.file_id}:${f.analyzed_at ?? 0}:${f.roi_count ?? 0}`).join(",");
   useEffect(() => {
     if (!files.some((f) => f.analyzed)) {
       setSummary(null);
       return;
     }
-    void colocSummary(analysisId)
+    void colocSummary(analysisId, summaryScope)
       .then(setSummary)
       .catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analysisId, doneKey]);
+  }, [analysisId, doneKey, summaryScope, summaryRev]);
 
   const ownResult = result && result.file_id === selectedId ? result : null;
   const preview = useDraftPreview<ColocResult>({
@@ -398,6 +424,9 @@ export function ColocDetail() {
       }
       return changed ? next : prev;
     });
+    if (!autoModeTouchedRef.current && channels.length > 0) {
+      setAutoRoiMode(channels.some(isNuclearChannel) ? "cell_expand" : "signal");
+    }
   }, [channels]);
 
   const currentRegion = useMemo(() => {
@@ -466,9 +495,73 @@ export function ColocDetail() {
         setPlotStyle({ ...COLOC_PLOT_STYLE_DEFAULTS, ...(resp.result.plot_style ?? {}) });
       }
       if (preview.active) preview.refresh();
+      if (patch.rois !== undefined) setSummaryRev((v) => v + 1);
       await load();
     } catch (err) {
       setError(detailMessage(err, lang));
+    }
+  }
+
+  async function handleAutoRois(target: "this" | "all") {
+    if (target === "this" && !selectedId) return;
+    const targetId = selectedId;
+    setBusyAction(`auto-roi:${target}`);
+    setError(null);
+    try {
+      const resp = await autoColocRois(analysisId, {
+        mode: autoRoiMode,
+        seed_channel: autoSeedChannel,
+        threshold_method: autoThreshMethod,
+        threshold_factor: autoThreshFactor,
+        expand_px: autoExpandPx,
+        split_touching: autoSplitTouching,
+        exclude_border: autoExcludeBorder,
+        double_positive_only: autoDoublePosOnly,
+        replace: "auto",
+        file_ids: target === "this" && targetId ? [targetId] : null,
+        selected_file_id: targetId,
+      });
+      if (resp.selected_result && selectedIdRef.current === targetId) {
+        setResult(resp.selected_result);
+        setActiveRoiId(resp.selected_result.rois?.[0]?.id ?? null);
+      }
+      if (resp.total_rois > 0) {
+        setSummaryScope("roi");
+      }
+      setTab("jacop");
+      if (preview.active) preview.refresh();
+      setSummaryRev((v) => v + 1);
+      await load();
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleClearAutoRois(mode: "clear_auto" | "clear_all", target: "this" | "all") {
+    if (target === "this" && !selectedId) return;
+    const targetId = selectedId;
+    setBusyAction(`clear-roi:${mode}:${target}`);
+    setError(null);
+    try {
+      const resp = await autoColocRois(analysisId, {
+        mode,
+        file_ids: target === "this" && targetId ? [targetId] : null,
+        selected_file_id: targetId,
+      });
+      if (resp.selected_result && selectedIdRef.current === targetId) {
+        setResult(resp.selected_result);
+        const stillExists = resp.selected_result.rois?.some((r) => r.id === activeRoiId);
+        if (!stillExists) setActiveRoiId(null);
+      }
+      if (preview.active) preview.refresh();
+      setSummaryRev((v) => v + 1);
+      await load();
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -766,6 +859,7 @@ export function ColocDetail() {
         roi_id: activeRoiId,
         metric: groupMetric,
         style: plotStyle,
+        scope: summaryScope,
       });
     } catch (err) {
       setError(detailMessage(err, lang));
@@ -790,6 +884,7 @@ export function ColocDetail() {
         metric: groupMetric,
         format: mode === "copy" ? "tsv" : "csv",
         distance_unit: plotStyle.distance_unit,
+        scope: summaryScope,
       });
       if (mode === "copy") {
         await navigator.clipboard.writeText(text);
@@ -1012,8 +1107,17 @@ export function ColocDetail() {
                         {f.error ? (
                           <WarningCircle size={14} className="shrink-0 text-[var(--danger)]" />
                         ) : f.coloc ? (
-                          <span className="shrink-0 font-mono text-2xs text-[var(--text-dim)]">
-                            r={fmt(f.coloc.pearson_r, 2)}
+                          <span
+                            className="shrink-0 font-mono text-2xs text-[var(--text-dim)]"
+                            title={
+                              (f.roi_count ?? 0) > 0 && f.roi_mean_pearson_r != null
+                                ? `Whole r=${fmt(f.coloc.pearson_r, 3)} · Cell mean r=${fmt(f.roi_mean_pearson_r, 3)}`
+                                : undefined
+                            }
+                          >
+                            {(f.roi_count ?? 0) > 0 && f.roi_mean_pearson_r != null
+                              ? `r̄=${fmt(f.roi_mean_pearson_r, 2)}`
+                              : `r=${fmt(f.coloc.pearson_r, 2)}`}
                             {(f.line_count ?? 0) > 0 ? ` · ${f.line_count}L` : ""}
                             {(f.roi_count ?? 0) > 0 ? ` · ${f.roi_count}R` : ""}
                           </span>
@@ -1111,17 +1215,34 @@ export function ColocDetail() {
                   {/* Saved ROIs */}
                   {savedRois.map((roi) => {
                     const active = roi.id === activeRoiId;
-                    const stroke = active ? "#38bdf8" : "rgba(56,189,248,0.65)";
-                    const sw = Math.max(1.5, imgW / 450);
+                    const stroke = active ? "#38bdf8" : "rgba(56,189,248,0.58)";
+                    const fill = active ? "rgba(56,189,248,0.18)" : "rgba(56,189,248,0.06)";
+                    const baseSw = Math.max(1.5, imgW / 450);
+                    const sw = active ? baseSw * 1.4 : baseSw;
+                    const labelFs = savedRois.length > 15 ? Math.max(9, imgW / 75) : Math.max(11, imgW / 55);
+                    const roiR = shown?.roi_results?.[roi.id]?.metrics?.pearson_r;
+                    const selectProps =
+                      drawTool === "pan"
+                        ? {
+                            "data-no-pan": "true" as const,
+                            className: "pointer-events-auto cursor-pointer",
+                            onClick: (e: React.MouseEvent<SVGGElement>) => {
+                              e.stopPropagation();
+                              setActiveRoiId(roi.id);
+                              setTab("jacop");
+                            },
+                          }
+                        : {};
                     if (roi.type === "rect" && roi.points.length >= 2) {
                       const x = Math.min(roi.points[0][0], roi.points[1][0]);
                       const y = Math.min(roi.points[0][1], roi.points[1][1]);
                       const rw = Math.abs(roi.points[1][0] - roi.points[0][0]);
                       const rh = Math.abs(roi.points[1][1] - roi.points[0][1]);
                       return (
-                        <g key={roi.id}>
-                          <rect x={x} y={y} width={rw} height={rh} fill="rgba(56,189,248,0.08)" stroke={stroke} strokeWidth={sw} />
-                          <text x={x + 4} y={Math.max(14, y - 4)} fontSize={Math.max(11, imgW / 55)} fill="#38bdf8" fontWeight={700}>
+                        <g key={roi.id} {...selectProps}>
+                          <title>{`${roi.name}${roiR !== null && roiR !== undefined ? ` (r=${fmt(roiR, 3)})` : ""}`}</title>
+                          <rect x={x} y={y} width={rw} height={rh} fill={fill} stroke={stroke} strokeWidth={sw} />
+                          <text x={x + 4} y={Math.max(14, y - 4)} fontSize={labelFs} fill="#38bdf8" fontWeight={700}>
                             {roi.name}
                           </text>
                         </g>
@@ -1133,20 +1254,32 @@ export function ColocDetail() {
                       const rx = Math.abs(roi.points[1][0] - roi.points[0][0]) / 2;
                       const ry = Math.abs(roi.points[1][1] - roi.points[0][1]) / 2;
                       return (
-                        <g key={roi.id}>
-                          <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill="rgba(56,189,248,0.08)" stroke={stroke} strokeWidth={sw} />
-                          <text x={cx - rx + 4} y={Math.max(14, cy - ry - 4)} fontSize={Math.max(11, imgW / 55)} fill="#38bdf8" fontWeight={700}>
+                        <g key={roi.id} {...selectProps}>
+                          <title>{`${roi.name}${roiR !== null && roiR !== undefined ? ` (r=${fmt(roiR, 3)})` : ""}`}</title>
+                          <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill={fill} stroke={stroke} strokeWidth={sw} />
+                          <text x={cx - rx + 4} y={Math.max(14, cy - ry - 4)} fontSize={labelFs} fill="#38bdf8" fontWeight={700}>
                             {roi.name}
                           </text>
                         </g>
                       );
                     }
                     if (roi.type === "polygon" && roi.points.length >= 3) {
+                      const ringPath = (pts: number[][]) =>
+                        `M${pts.map((p) => `${p[0]},${p[1]}`).join(" L")} Z`;
+                      const hasHoles = Boolean(roi.holes && roi.holes.length > 0);
+                      const pathD = hasHoles
+                        ? [ringPath(roi.points), ...(roi.holes ?? []).filter((h) => h.length >= 3).map(ringPath)].join(" ")
+                        : "";
                       const ptsStr = roi.points.map((p) => `${p[0]},${p[1]}`).join(" ");
                       return (
-                        <g key={roi.id}>
-                          <polygon points={ptsStr} fill="rgba(56,189,248,0.08)" stroke={stroke} strokeWidth={sw} />
-                          <text x={roi.points[0][0] + 4} y={Math.max(14, roi.points[0][1] - 4)} fontSize={Math.max(11, imgW / 55)} fill="#38bdf8" fontWeight={700}>
+                        <g key={roi.id} {...selectProps}>
+                          <title>{`${roi.name}${roiR !== null && roiR !== undefined ? ` (r=${fmt(roiR, 3)})` : ""}`}</title>
+                          {hasHoles ? (
+                            <path d={pathD} fill={fill} fillRule="evenodd" stroke={stroke} strokeWidth={sw} />
+                          ) : (
+                            <polygon points={ptsStr} fill={fill} stroke={stroke} strokeWidth={sw} />
+                          )}
+                          <text x={roi.points[0][0] + 4} y={Math.max(14, roi.points[0][1] - 4)} fontSize={labelFs} fill="#38bdf8" fontWeight={700}>
                             {roi.name}
                           </text>
                         </g>
@@ -1297,6 +1430,16 @@ export function ColocDetail() {
             {m && (
               <div className="absolute left-3 top-3 z-20 flex flex-wrap items-center gap-2.5 rounded-xl bg-black/65 px-2.5 py-1.5 text-xs text-white/90 backdrop-blur">
                 {isPreview && <span className="rounded-md bg-sky-400 px-1.5 py-0.5 font-medium text-slate-950">{t(lang, "previewBadge")}</span>}
+                {activeRoiId && currentRegion?.name && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveRoiId(null)}
+                    title={t(lang, "colocWholeImage")}
+                    className="rounded-md bg-sky-500/25 px-1.5 py-0.5 font-medium text-sky-300 hover:bg-sky-500/40"
+                  >
+                    {currentRegion.name} ×
+                  </button>
+                )}
                 <span>
                   r <b className="font-mono text-white">{fmt(m.pearson_r, 3)}</b>
                 </span>
@@ -2051,43 +2194,229 @@ export function ColocDetail() {
                   />
                 </div>
 
-                {/* ROI scope selector */}
-                {savedRois.length > 0 && (
+                {/* Auto Single-Cell ROI segmentation */}
+                <div className="grid gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text)]">
+                      <Sparkle size={14} className="text-[var(--accent)]" />
+                      {t(lang, "colocAutoRoiTitle")}
+                    </span>
+                    {savedRois.some((r) => r.source === "auto") && (
+                      <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--accent)]">
+                        {savedRois.filter((r) => r.source === "auto").length} cells
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "colocAutoRoiHint")}</p>
+                  <div className="grid gap-2">
+                    <label className="grid gap-1 text-[var(--text-dim)]">
+                      <span>{t(lang, "colocAutoRoiMode")}</span>
+                      <select
+                        value={autoRoiMode}
+                        onChange={(e) => {
+                          autoModeTouchedRef.current = true;
+                          setAutoRoiMode(e.target.value as ColocAutoRoiMode);
+                        }}
+                        className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-xs text-[var(--text)]"
+                      >
+                        <option value="cell_expand">{t(lang, "colocModeCellExpand")}</option>
+                        <option value="nucleus">{t(lang, "colocModeNucleus")}</option>
+                        <option value="cytoplasm">{t(lang, "colocModeCytoplasm")}</option>
+                        <option value="signal">{t(lang, "colocModeSignal")}</option>
+                      </select>
+                    </label>
+                    <div className={`grid gap-2 ${autoRoiMode === "cell_expand" || autoRoiMode === "cytoplasm" ? "grid-cols-2" : "grid-cols-1"}`}>
+                      <label className="grid gap-1 text-[var(--text-dim)]">
+                        <span>{t(lang, "colocSeedChannel")}</span>
+                        <select
+                          value={autoSeedChannel === null ? "" : String(autoSeedChannel)}
+                          onChange={(e) => setAutoSeedChannel(e.target.value === "" ? null : Number(e.target.value))}
+                          className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 text-xs text-[var(--text)]"
+                        >
+                          <option value="">{t(lang, "colocSeedAuto")}</option>
+                          {channels.map((c) => (
+                            <option key={c.index} value={String(c.index)}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {(autoRoiMode === "cell_expand" || autoRoiMode === "cytoplasm") && (
+                        <label className="grid gap-1 text-[var(--text-dim)]">
+                          <span>{t(lang, "colocExpandPx")}</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={300}
+                            step={2}
+                            value={autoExpandPx}
+                            placeholder={t(lang, "autoShort")}
+                            onChange={(e) => setAutoExpandPx(Math.max(0, Math.min(300, Number(e.target.value) || 0)))}
+                            className="h-8 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 font-mono text-xs text-[var(--text)]"
+                          />
+                        </label>
+                      )}
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-xs text-[var(--text-dim)]">{t(lang, "colocRegionScope")}:</span>
                     <button
                       type="button"
-                      onClick={() => setActiveRoiId(null)}
-                      className={`rounded-lg border px-2 py-1 text-xs ${!activeRoiId ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]" : "border-[var(--line)]"}`}
+                      disabled={busyAction !== null || !selectedId}
+                      onClick={() => void handleAutoRois("this")}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--line-strong)] bg-[var(--bg-elev)] px-2.5 py-1 text-xs font-medium hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
                     >
-                      {t(lang, "colocWholeImage")}
+                      {busyAction === "auto-roi:this" ? <SpinnerGap size={13} className="animate-spin" /> : <Sparkle size={13} />}
+                      {t(lang, "colocAutoRoiThis")}
                     </button>
-                    {savedRois.map((roi) => (
-                      <div
-                        key={roi.id}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs ${
-                          roi.id === activeRoiId ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]" : "border-[var(--line)]"
-                        }`}
+                    {files.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleAutoRois("all")}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent)] hover:opacity-90 disabled:opacity-50"
                       >
-                        <button type="button" onClick={() => setActiveRoiId(roi.id)}>
-                          {roi.name}
-                        </button>
+                        {busyAction === "auto-roi:all" ? <SpinnerGap size={13} className="animate-spin" /> : <Sparkle size={13} />}
+                        {t(lang, "colocAutoRoiAll")}
+                      </button>
+                    )}
+                    {savedRois.some((r) => r.source === "auto") && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleClearAutoRois("clear_auto", "this")}
+                        className="ml-auto rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--text-dim)] hover:border-[var(--danger)] hover:text-[var(--danger)] disabled:opacity-50"
+                      >
+                        {t(lang, "colocClearAutoRois")}
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAutoRoiAdvOpen((o) => !o)}
+                    className="flex items-center justify-between text-left text-[11px] text-[var(--text-dim)] hover:text-[var(--text)]"
+                  >
+                    <span>{t(lang, "colocAutoRoiAdv")}</span>
+                    <span>{autoRoiAdvOpen ? "−" : "+"}</span>
+                  </button>
+                  {autoRoiAdvOpen && (
+                    <div className="grid gap-2 border-t border-[var(--line)] pt-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="grid gap-1 text-[var(--text-dim)]">
+                          <span>{t(lang, "colocThreshMethod")}</span>
+                          <select
+                            value={autoThreshMethod}
+                            onChange={(e) => setAutoThreshMethod(e.target.value as "otsu" | "li" | "triangle")}
+                            className="h-7 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-1.5 text-xs text-[var(--text)]"
+                          >
+                            <option value="otsu">Otsu</option>
+                            <option value="li">Li</option>
+                            <option value="triangle">Triangle</option>
+                          </select>
+                        </label>
+                        <label className="grid gap-1 text-[var(--text-dim)]">
+                          <span>{t(lang, "colocThreshFactor")}</span>
+                          <input
+                            type="number"
+                            min={0.2}
+                            max={5}
+                            step={0.1}
+                            value={autoThreshFactor}
+                            onChange={(e) => setAutoThreshFactor(Math.max(0.2, Math.min(5, Number(e.target.value) || 1)))}
+                            className="h-7 rounded-lg border border-[var(--line)] bg-[var(--bg-elev)] px-2 font-mono text-xs text-[var(--text)]"
+                          />
+                        </label>
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[var(--text)]">
+                        <input type="checkbox" checked={autoSplitTouching} onChange={(e) => setAutoSplitTouching(e.target.checked)} />
+                        {t(lang, "colocSplitTouching")}
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[var(--text)]">
+                        <input type="checkbox" checked={autoExcludeBorder} onChange={(e) => setAutoExcludeBorder(e.target.checked)} />
+                        {t(lang, "colocExcludeBorder")}
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[var(--text)]" title={t(lang, "colocDoublePositiveHint")}>
+                        <input type="checkbox" checked={autoDoublePosOnly} onChange={(e) => setAutoDoublePosOnly(e.target.checked)} />
+                        {t(lang, "colocDoublePositiveOnly")}
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* ROI scope selector */}
+                {savedRois.length > 0 && (() => {
+                  const roiRs = savedRois
+                    .map((r) => shown?.roi_results?.[r.id]?.metrics?.pearson_r)
+                    .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
+                  const meanR = roiRs.length ? roiRs.reduce((acc, v) => acc + v, 0) / roiRs.length : null;
+                  const sdR =
+                    roiRs.length > 1 && meanR !== null
+                      ? Math.sqrt(roiRs.reduce((acc, v) => acc + (v - meanR) ** 2, 0) / (roiRs.length - 1))
+                      : null;
+                  return (
+                    <div className="grid gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--text-dim)]">
+                          {t(lang, "colocRegionScope")} ({savedRois.length})
+                          {meanR !== null && (
+                            <span className="ml-2 font-mono text-[var(--text)]">
+                              {t(lang, "colocRoiStatsSummary")} = {fmt(meanR, 3)}
+                              {sdR !== null ? ` ± ${fmt(sdR, 3)}` : ""}
+                            </span>
+                          )}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => {
-                            const next = savedRois.filter((r) => r.id !== roi.id);
-                            if (activeRoiId === roi.id) setActiveRoiId(null);
-                            void saveAnnotations({ rois: next });
-                          }}
-                          className="hover:text-[var(--danger)]"
-                          aria-label={t(lang, "delete")}
+                          disabled={busyAction !== null}
+                          onClick={() => void handleClearAutoRois("clear_all", "this")}
+                          className="text-[11px] text-[var(--text-dim)] hover:text-[var(--danger)]"
                         >
-                          <Trash size={11} />
+                          {t(lang, "colocClearAllRois")}
                         </button>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <div className="flex max-h-36 flex-wrap items-center gap-1.5 overflow-y-auto">
+                        <button
+                          type="button"
+                          onClick={() => setActiveRoiId(null)}
+                          className={`rounded-lg border px-2 py-1 text-xs ${!activeRoiId ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]" : "border-[var(--line)] bg-[var(--bg-elev)]"}`}
+                        >
+                          {t(lang, "colocWholeImage")}
+                        </button>
+                        {savedRois.map((roi) => {
+                          const rr = shown?.roi_results?.[roi.id]?.metrics?.pearson_r;
+                          return (
+                            <div
+                              key={roi.id}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs ${
+                                roi.id === activeRoiId
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--line)] bg-[var(--bg-elev)]"
+                              }`}
+                            >
+                              <button type="button" onClick={() => setActiveRoiId(roi.id)} className="inline-flex items-center gap-1">
+                                <span>{roi.name}</span>
+                                {rr !== null && rr !== undefined && (
+                                  <span className="font-mono text-[10px] opacity-75">({fmt(rr, 2)})</span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = savedRois.filter((r) => r.id !== roi.id);
+                                  if (activeRoiId === roi.id) setActiveRoiId(null);
+                                  void saveAnnotations({ rois: next });
+                                }}
+                                className="hover:text-[var(--danger)]"
+                                aria-label={t(lang, "delete")}
+                              >
+                                <Trash size={11} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Coloc 2 Diagnostic Warnings */}
                 {(currentRegion?.warnings?.length ?? 0) > 0 && (
@@ -2292,6 +2621,30 @@ export function ColocDetail() {
             {/* TAB 3: Group Summary & Batch Export */}
             {tab === "summary" && (
               <div className="grid gap-3">
+                {/* Summary scope toggle: per FOV vs per single cell (ROI) */}
+                <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSummaryScope("global")}
+                    className={`rounded-lg px-2 py-1.5 font-medium transition-colors ${
+                      summaryScope === "global" ? "bg-[var(--bg-elev)] text-[var(--accent)] shadow-sm" : "text-[var(--text-dim)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {t(lang, "colocScopeGlobal")}
+                    {summary?.image_total !== undefined ? ` (${summary.image_total})` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSummaryScope("roi")}
+                    className={`rounded-lg px-2 py-1.5 font-medium transition-colors ${
+                      summaryScope === "roi" ? "bg-[var(--bg-elev)] text-[var(--accent)] shadow-sm" : "text-[var(--text-dim)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {t(lang, "colocScopeRoi")}
+                    {summary?.roi_total !== undefined ? ` (${summary.roi_total})` : ""}
+                  </button>
+                </div>
+
                 <div className="flex items-center justify-between gap-2">
                   <label className="flex items-center gap-2 text-xs text-[var(--text-dim)]">
                     <span>{t(lang, "colocGroupMetric")}</span>
@@ -2321,7 +2674,7 @@ export function ColocDetail() {
                     </select>
                     <button
                       type="button"
-                      disabled={!summary?.groups.length || busyAction !== null}
+                      disabled={!summary?.total || busyAction !== null}
                       onClick={() => void handleExportFigure("group_summary")}
                       className="h-8 rounded-lg bg-[var(--accent)] px-2.5 text-xs font-medium text-white disabled:opacity-40"
                     >
@@ -2330,7 +2683,7 @@ export function ColocDetail() {
                   </div>
                 </div>
 
-                {summary && summary.groups.length > 0 ? (
+                {summary && summary.total > 0 && summary.groups.length > 0 ? (
                   <>
                     <ColocGroupChartSvg
                       summary={summary}
@@ -2342,7 +2695,7 @@ export function ColocDetail() {
                         <thead className="border-b border-[var(--line)] text-[var(--text-dim)]">
                           <tr>
                             <th className="px-2 py-1.5 text-left font-medium">{t(lang, "group")}</th>
-                            <th className="px-2 py-1.5 text-right font-medium">n</th>
+                            <th className="px-2 py-1.5 text-right font-medium">{summaryScope === "roi" ? "cells" : "n"}</th>
                             <th className="px-2 py-1.5 text-right font-medium">Pearson r</th>
                             <th className="px-2 py-1.5 text-right font-medium">tM1</th>
                             <th className="px-2 py-1.5 text-right font-medium">tM2</th>
@@ -2353,7 +2706,12 @@ export function ColocDetail() {
                           {summary.groups.map((g) => (
                             <tr key={g.group}>
                               <td className="max-w-[7rem] truncate px-2 py-1.5 font-medium">{g.group}</td>
-                              <td className="px-2 py-1.5 text-right font-mono">{g.n}</td>
+                              <td
+                                className="px-2 py-1.5 text-right font-mono"
+                                title={summaryScope === "roi" && g.image_n !== undefined ? `${g.image_n} FOVs` : undefined}
+                              >
+                                {g.n}
+                              </td>
                               <StatCell stat={g.metrics.pearson_r} digits={3} />
                               <StatCell stat={g.metrics.manders_tm1} digits={3} />
                               <StatCell stat={g.metrics.manders_tm2} digits={3} />
@@ -2364,6 +2722,10 @@ export function ColocDetail() {
                       </table>
                     </div>
                   </>
+                ) : summaryScope === "roi" && (summary?.image_total ?? 0) > 0 ? (
+                  <div className="rounded-xl border border-dashed border-[var(--line-strong)] p-4 text-center text-xs leading-5 text-[var(--text-dim)]">
+                    <p>{t(lang, "colocNoRoiSummaryHint")}</p>
+                  </div>
                 ) : (
                   <p className="text-xs text-[var(--text-dim)]">{t(lang, "notAnalyzedYet")}</p>
                 )}
@@ -2371,7 +2733,7 @@ export function ColocDetail() {
                 <div className="grid grid-cols-2 gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={!summary?.groups.length || busyAction !== null}
+                    disabled={!summary?.total || busyAction !== null}
                     onClick={() => void handleTable("group_column", "copy", "grp-copy")}
                     className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-2.5 text-xs font-medium hover:border-[var(--accent)] disabled:opacity-40"
                   >

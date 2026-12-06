@@ -38,6 +38,7 @@ METRIC_LABELS = {
 
 def _stats_of(res: dict[str, Any]) -> dict[str, Any]:
     g = res.get("global") or {}
+    rois = res.get("rois") or []
     return {
         "analyzed_at": res.get("analyzed_at"),
         "error": res.get("error"),
@@ -49,7 +50,8 @@ def _stats_of(res: dict[str, Any]) -> dict[str, Any]:
         "global_thresholds": g.get("thresholds") or {},
         "roi_metrics": {rid: (rr.get("metrics") or {}) for rid, rr in (res.get("roi_results") or {}).items()},
         "line_count": len(res.get("lines") or []),
-        "roi_count": len(res.get("rois") or []),
+        "roi_count": len(rois),
+        "roi_auto_count": sum(1 for r in rois if r.get("source") == "auto"),
     }
 
 
@@ -112,14 +114,29 @@ def _sanitize_rois(raw_rois: list[dict[str, Any]] | None) -> list[dict[str, Any]
         if kind in ("rect", "ellipse") and len(pts) < 2:
             continue
         rid = str(item.get("id") or f"roi_{idx + 1}")[:64]
-        out.append(
-            {
-                "id": rid,
-                "name": str(item.get("name") or f"ROI {idx + 1}")[:60],
-                "type": kind,
-                "points": pts,
-            }
-        )
+        roi_out: dict[str, Any] = {
+            "id": rid,
+            "name": str(item.get("name") or f"ROI {idx + 1}")[:60],
+            "type": kind,
+            "points": pts,
+        }
+        if kind == "polygon" and isinstance(item.get("holes"), list):
+            clean_holes: list[list[list[float]]] = []
+            for hole in item["holes"]:
+                hpts = [
+                    [round(float(p[0]), 2), round(float(p[1]), 2)]
+                    for p in (hole or [])
+                    if isinstance(p, (list, tuple)) and len(p) >= 2
+                ]
+                if len(hpts) >= 3:
+                    clean_holes.append(hpts)
+            if clean_holes:
+                roi_out["holes"] = clean_holes
+        if item.get("source") in ("auto", "manual"):
+            roi_out["source"] = item["source"]
+        if item.get("mode") in coloc.AUTO_ROI_MODES:
+            roi_out["mode"] = item["mode"]
+        out.append(roi_out)
     return out
 
 
@@ -237,6 +254,12 @@ def field_summary(rec: dict[str, Any], file_id: str) -> dict[str, Any]:
     if stats.get("error"):
         return {"analyzed": True, "error": stats["error"], "analyzed_at": stats.get("analyzed_at")}
     gm = stats.get("global_metrics") or {}
+    roi_rs = [
+        float(rm["pearson_r"])
+        for rm in (stats.get("roi_metrics") or {}).values()
+        if isinstance(rm, dict) and rm.get("pearson_r") is not None and np.isfinite(rm["pearson_r"])
+    ]
+    roi_mean_r = round(sum(roi_rs) / len(roi_rs), 4) if roi_rs else None
     return {
         "analyzed": True,
         "error": None,
@@ -250,6 +273,7 @@ def field_summary(rec: dict[str, Any], file_id: str) -> dict[str, Any]:
         },
         "line_count": stats.get("line_count", 0),
         "roi_count": stats.get("roi_count", 0),
+        "roi_mean_pearson_r": roi_mean_r,
     }
 
 
@@ -285,12 +309,13 @@ def set_annotations(
             work_planes = [coloc.subtract_background(p, params.background_radius) for p in planes] if params.background_subtract else [np.asarray(p, dtype=np.float32) for p in planes]
             pa, pb = work_planes[ch_a], work_planes[ch_b]
             roi_results = {}
+            compact_rois = len(clean_rois) > 10
             for roi in clean_rois:
                 mask = coloc.rasterize_roi((h, w), roi)
                 roi_results[roi["id"]] = {
                     "id": roi["id"],
                     "name": roi["name"],
-                    **coloc.analyze_region(pa, pb, mask, params, um),
+                    **coloc.analyze_region(pa, pb, mask, params, um, compact=compact_rois),
                 }
             res["roi_results"] = roi_results
 
@@ -390,10 +415,13 @@ def run_randomization(
     return rand
 
 
-def summary(rec: dict[str, Any]) -> dict[str, Any]:
+def summary(rec: dict[str, Any], scope: str = "global") -> dict[str, Any]:
+    use_scope = "roi" if scope == "roi" else "global"
     groups_of = rec.get("groups") or {}
     order = list(dict.fromkeys(groups_of.get(fid, "/") for fid in rec["file_ids"]))
     rows: list[dict[str, Any]] = []
+    image_total = 0
+    roi_total = 0
     for fid in rec["file_ids"]:
         st = read_stats(rec["id"], fid)
         if not st:
@@ -402,9 +430,19 @@ def summary(rec: dict[str, Any]) -> dict[str, Any]:
         if not st or st.get("error"):
             continue
         gm = st.get("global_metrics") or {}
-        if not gm:
-            continue
-        rows.append({"group": groups_of.get(fid, "/"), "file_id": fid, "metrics": gm})
+        if gm:
+            image_total += 1
+        roi_map = st.get("roi_metrics") or {}
+        valid_rois = [rm for rm in roi_map.values() if isinstance(rm, dict) and rm]
+        roi_total += len(valid_rois)
+        grp = groups_of.get(fid, "/")
+        if use_scope == "roi":
+            for rm in valid_rois:
+                rows.append({"group": grp, "file_id": fid, "metrics": rm})
+        else:
+            if not gm:
+                continue
+            rows.append({"group": grp, "file_id": fid, "metrics": gm})
 
     groups = []
     for label in order:
@@ -421,11 +459,19 @@ def summary(rec: dict[str, Any]) -> dict[str, Any]:
             {
                 "group": label,
                 "n": len(members),
+                "image_n": len({r["file_id"] for r in members}),
                 "metrics": metrics_desc,
                 "values": values,
             }
         )
-    return {"type": "coloc", "groups": groups, "total": len(rows)}
+    return {
+        "type": "coloc",
+        "scope": use_scope,
+        "groups": groups,
+        "total": len(rows),
+        "image_total": image_total,
+        "roi_total": roi_total,
+    }
 
 
 # --- images & overlays ------------------------------------------------------------------------
@@ -491,7 +537,9 @@ def overlay_rgb(rec: dict[str, Any], owner_id: str, file_id: str, res: dict[str,
     lw = max(2, w // 400)
     font = _font(max(13, w // 55))
 
-    for idx, roi in enumerate(res.get("rois") or []):
+    rois_list = res.get("rois") or []
+    roi_font = _font(max(10, w // 75)) if len(rois_list) > 15 else font
+    for idx, roi in enumerate(rois_list):
         pts = [(float(p[0]), float(p[1])) for p in (roi.get("points") or [])]
         kind = roi.get("type")
         if kind == "rect" and len(pts) >= 2:
@@ -500,8 +548,12 @@ def overlay_rgb(rec: dict[str, Any], owner_id: str, file_id: str, res: dict[str,
             draw.ellipse([min(pts[0][0], pts[1][0]), min(pts[0][1], pts[1][1]), max(pts[0][0], pts[1][0]), max(pts[0][1], pts[1][1])], outline=(56, 189, 248), width=lw)
         elif kind == "polygon" and len(pts) >= 3:
             draw.line(pts + [pts[0]], fill=(56, 189, 248), width=lw)
+            for hole in roi.get("holes") or []:
+                hpts = [(float(p[0]), float(p[1])) for p in (hole or []) if len(p) >= 2]
+                if len(hpts) >= 3:
+                    draw.line(hpts + [hpts[0]], fill=(56, 189, 248), width=max(1, lw - 1))
         if pts:
-            draw.text((pts[0][0] + 4, max(2.0, pts[0][1] - 18)), str(roi.get("name") or f"ROI {idx + 1}"), fill=(56, 189, 248), font=font)
+            draw.text((pts[0][0] + 4, max(2.0, pts[0][1] - 18)), str(roi.get("name") or f"ROI {idx + 1}"), fill=(56, 189, 248), font=roi_font)
 
     for idx, ln in enumerate(res.get("lines") or []):
         pts = [(float(p[0]), float(p[1])) for p in (ln.get("points") or [])]
@@ -565,12 +617,13 @@ def render_figure_for_analysis(
     roi_id: str | None = None,
     metric: str = "pearson_r",
     style_dict: dict[str, Any] | None = None,
+    scope: str = "global",
 ) -> tuple[bytes, str, str]:
     """Build payload and render any coloc figure directly into requested image/vector format."""
     if chart == "group_summary":
-        s = summary(rec)
-        if not s["groups"]:
-            raise ValueError("No analyzed images available for group summary.")
+        s = summary(rec, scope=scope)
+        if not any(g["n"] > 0 for g in s["groups"]):
+            raise ValueError("No data available for group summary.")
         style = coloc_plot.PlotStyle.from_dict(style_dict)
         m_key = metric if metric in coloc.KEY_METRICS else "pearson_r"
         body, mime, ext = coloc_plot.render_figure(
@@ -579,7 +632,8 @@ def render_figure_for_analysis(
             style,
             fmt,
         )
-        return body, mime, f"coloc_{m_key}.{ext}"
+        prefix = "coloc_cells_" if scope == "roi" else "coloc_"
+        return body, mime, f"{prefix}{m_key}.{ext}"
 
     if not file_id:
         raise ValueError("file_id is required for this chart.")
@@ -719,6 +773,7 @@ def prism_table(
     metric: str = "pearson_r",
     fmt: str = "csv",
     distance_unit: str | None = None,
+    scope: str = "global",
 ) -> tuple[bytes, str, str, str]:
     """Generate Prism-ready CSV/TSV tables. Returns (bytes, mime, ext, filename)."""
     if kind == "line_profile":
@@ -746,7 +801,7 @@ def prism_table(
         return body, mime, ext, f"{stem}_{lp.get('name', 'profile')}_prism_xy.{ext}"
 
     if kind == "group_column":
-        s = summary(rec)
+        s = summary(rec, scope=scope)
         m_key = metric if metric in coloc.KEY_METRICS else "pearson_r"
         groups = s.get("groups") or []
         headers = [str(g["group"]) for g in groups]
@@ -756,7 +811,8 @@ def prism_table(
         for r_i in range(max_len):
             rows.append([c[r_i] if r_i < len(c) else "" for c in cols])
         body, mime, ext = _table_bytes(rows, fmt)
-        return body, mime, ext, f"prism_group_{m_key}.{ext}"
+        prefix = "prism_cells_group_" if scope == "roi" else "prism_group_"
+        return body, mime, ext, f"{prefix}{m_key}.{ext}"
 
     if kind == "summary":
         groups_of = rec.get("groups") or {}
@@ -868,6 +924,20 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
             for fmt in ("png", "svg"):
                 fig_bytes, _, _ = render_figure_for_analysis(rec, owner_id, "group_summary", fmt=fmt, metric="pearson_r")
                 zf.writestr(f"figures/group_comparison_pearson_r.{fmt}", fig_bytes)
+
+        s_roi = summary(rec, scope="roi")
+        if s_roi["total"] > 0:
+            roi_summary_rows = [["Group", "Metric", "n", "Mean", "SD", "SEM", "Median", "Min", "Max"]]
+            for g in s_roi["groups"]:
+                for m_key, st in g["metrics"].items():
+                    roi_summary_rows.append([g["group"], m_key, st["n"], st["mean"], st["sd"], st["sem"], st["median"], st["min"], st["max"]])
+            zf.writestr("group_summary_cells.csv", _table_bytes(roi_summary_rows, "csv")[0])
+            for m_key in ("pearson_r", "manders_tm1", "manders_tm2", "icq", "overlap_r"):
+                body, _, _, _ = prism_table(rec, owner_id, "group_column", metric=m_key, fmt="csv", scope="roi")
+                zf.writestr(f"prism/cells_group_{m_key}.csv", body)
+            for fmt in ("png", "svg"):
+                fig_bytes, _, _ = render_figure_for_analysis(rec, owner_id, "group_summary", fmt=fmt, metric="pearson_r", scope="roi")
+                zf.writestr(f"figures/group_comparison_cells_pearson_r.{fmt}", fig_bytes)
 
         total = max(1, len(items))
         for idx, (fid, grp, fname, res) in enumerate(items):
@@ -1003,3 +1073,141 @@ def apply_batch_lines(
             selected_result = saved_res
 
     return {"updated": updated_count, "selected_result": selected_result}
+
+
+def apply_auto_rois(
+    rec: dict[str, Any],
+    owner_id: str,
+    *,
+    mode: str = "cell_expand",
+    seed_channel: int | None = None,
+    threshold_method: str = "otsu",
+    threshold_factor: float = 1.0,
+    expand_px: int = 0,
+    split_touching: bool = True,
+    split_strength: float = 2.0,
+    min_area: int = 0,
+    max_area: int = 0,
+    exclude_border: bool = True,
+    double_positive_only: bool = False,
+    max_cells: int = 150,
+    replace: str = "auto",
+    file_ids: list[str] | None = None,
+    selected_file_id: str | None = None,
+) -> dict[str, Any]:
+    """Automatically segment single-cell / nuclear / cytoplasm ROIs across selected images."""
+    allowed_modes = (*coloc.AUTO_ROI_MODES, "clear_auto", "clear_all")
+    if mode not in allowed_modes:
+        raise ValueError(f"Unsupported auto-ROI mode: {mode}")
+    if replace not in ("auto", "all", "append"):
+        raise ValueError(f"Unsupported replace mode: {replace}")
+
+    allowed = set(rec.get("file_ids") or [])
+    targets = [fid for fid in (file_ids or rec.get("file_ids") or []) if fid in allowed]
+    if not targets:
+        raise ValueError("No matching images in this analysis.")
+
+    updated_count = 0
+    total_rois = 0
+    per_file: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    selected_result: dict[str, Any] | None = None
+    selected_meta: dict[str, Any] | None = None
+
+    for fid in targets:
+        file_rec = store.get_owned_file(fid, owner_id)
+        if file_rec is None:
+            continue
+        existing = analyses.read_result(rec["id"], fid) or {}
+        existing_rois = _sanitize_rois(existing.get("rois"))
+
+        if mode == "clear_all":
+            next_rois: list[dict[str, Any]] = []
+            meta = {"mode": mode, "seed_channel": None, "detected": 0, "kept": 0, "expand_px": 0, "diameter": 0.0}
+        elif mode == "clear_auto":
+            next_rois = [r for r in existing_rois if r.get("source") != "auto"]
+            meta = {"mode": mode, "seed_channel": None, "detected": 0, "kept": 0, "expand_px": 0, "diameter": 0.0}
+        else:
+            try:
+                planes = analyses.load_planes(fid, file_rec, cache=True)
+                if len(planes) < 2:
+                    raise ValueError("Colocalization requires at least 2 channels.")
+                params = analyses.file_params(rec, fid)
+                channels_meta = file_rec.get("channels") or []
+                ch_a, ch_b, _ = coloc.resolve_channels(channels_meta, len(planes), params)
+                new_rois, meta = coloc.auto_segment_rois(
+                    planes,
+                    channels_meta,
+                    ch_a,
+                    ch_b,
+                    mode=mode,
+                    seed_channel=seed_channel,
+                    threshold_method=threshold_method,
+                    threshold_factor=threshold_factor,
+                    expand_px=expand_px,
+                    split_touching=split_touching,
+                    split_strength=split_strength,
+                    min_area=min_area,
+                    max_area=max_area,
+                    exclude_border=exclude_border,
+                    double_positive_only=double_positive_only,
+                    max_cells=max_cells,
+                )
+            except ValueError as exc:
+                if len(targets) == 1:
+                    raise
+                errors[fid] = str(exc)
+                continue
+
+            if replace == "all":
+                next_rois = new_rois
+            elif replace == "auto":
+                kept_manual = [r for r in existing_rois if r.get("source") != "auto"]
+                used_ids = {r["id"] for r in kept_manual}
+                merged = list(kept_manual)
+                for r in new_rois:
+                    rid = r["id"]
+                    if rid in used_ids:
+                        suffix = 1
+                        while f"{rid}_{suffix}" in used_ids:
+                            suffix += 1
+                        rid = f"{rid}_{suffix}"
+                    used_ids.add(rid)
+                    merged.append({**r, "id": rid})
+                next_rois = merged
+            else:
+                used_ids = {r["id"] for r in existing_rois}
+                merged = list(existing_rois)
+                start_n = len(existing_rois) + 1
+                for idx, r in enumerate(new_rois, start=start_n):
+                    rid = f"cell_{idx}"
+                    while rid in used_ids:
+                        idx += 1
+                        rid = f"cell_{idx}"
+                    used_ids.add(rid)
+                    merged.append({**r, "id": rid, "name": f"Cell {idx}"})
+                next_rois = merged
+
+        saved_res = set_annotations(rec, owner_id, fid, None, next_rois, None)
+        updated_count += 1
+        roi_n = len(saved_res.get("rois") or [])
+        total_rois += roi_n
+        per_file[fid] = roi_n
+        if fid == selected_file_id:
+            selected_result = saved_res
+            selected_meta = meta
+        elif selected_meta is None:
+            selected_meta = meta
+
+    if updated_count == 0 and errors:
+        first_err = next(iter(errors.values()))
+        raise ValueError(first_err)
+
+    return {
+        "updated": updated_count,
+        "total_rois": total_rois,
+        "per_file": per_file,
+        "errors": errors,
+        "selected_result": selected_result,
+        "meta": selected_meta,
+    }

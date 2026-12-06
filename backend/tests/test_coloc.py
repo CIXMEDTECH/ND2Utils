@@ -299,3 +299,93 @@ def test_distance_unit_switching_in_plot():
     svg_px, _, _ = coloc_plot.render_figure("line_profile", {"line_profile": lp}, coloc_plot.PlotStyle(distance_unit="px"), "svg")
     assert b"Distance (" in svg_auto and b"\xc2\xb5m)" in svg_auto
     assert b"Distance (px)" in svg_px
+
+
+def _synth_cells_3ch(h: int = 192, w: int = 192, seed: int = 19):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    dapi = rng.normal(5.0, 1.0, size=(h, w)).clip(0, None)
+    cha = rng.normal(6.0, 1.0, size=(h, w)).clip(0, None)
+    chb = rng.normal(6.0, 1.0, size=(h, w)).clip(0, None)
+
+    # 4 interior cells:
+    # (48, 48) and (48, 136): double-positive colocalized cytoplasm
+    # (136, 48): double-positive anti-correlated cytoplasm
+    # (136, 136): DAPI-only unstained cell (no ChA/ChB)
+    # Plus 1 border-touching cell at (6, 96)
+    cells = [
+        (48.0, 48.0, "coloc"),
+        (48.0, 136.0, "coloc"),
+        (136.0, 48.0, "anti"),
+        (136.0, 136.0, "unstained"),
+        (6.0, 96.0, "coloc"),
+    ]
+    for cy, cx, kind in cells:
+        r2 = (yy - cy) ** 2 + (xx - cx) ** 2
+        dapi[r2 <= 9.0**2] += 220.0
+        cyto = (r2 > 10.0**2) & (r2 <= 21.0**2)
+        if kind == "coloc":
+            sig = 180.0 * (0.5 + 0.5 * np.sin(xx / 2.5) * np.cos(yy / 2.5))
+            cha[cyto] += sig[cyto]
+            chb[cyto] += 0.9 * sig[cyto]
+        elif kind == "anti":
+            left = cyto & (xx < cx)
+            right = cyto & (xx >= cx)
+            cha[left] += 180.0
+            chb[right] += 180.0
+
+    channels_meta = [
+        {"name": "DAPI", "color": [0, 0, 255]},
+        {"name": "GFP", "color": [0, 255, 0]},
+        {"name": "RFP", "color": [255, 0, 0]},
+    ]
+    return [dapi.astype(np.float32), cha.astype(np.float32), chb.astype(np.float32)], channels_meta
+
+
+def test_auto_segment_rois_modes_and_holes():
+    planes, meta = _synth_cells_3ch()
+    assert coloc.detect_nucleus_channel(meta, len(planes)) == 0
+
+    # 1) Nucleus mode: 4 interior nuclei when exclude_border=True, 5 when False
+    nuc_rois, nuc_info = coloc.auto_segment_rois(planes, meta, 1, 2, mode="nucleus", exclude_border=True)
+    assert nuc_info["kept"] == 4
+    assert len(nuc_rois) == 4
+    assert all(r["source"] == "auto" and r["mode"] == "nucleus" for r in nuc_rois)
+
+    nuc_all, _ = coloc.auto_segment_rois(planes, meta, 1, 2, mode="nucleus", exclude_border=False)
+    assert len(nuc_all) == 5
+
+    # 2) Cell expand mode: larger area than nuclei & disjoint Voronoi partitions
+    cell_rois, cell_info = coloc.auto_segment_rois(planes, meta, 1, 2, mode="cell_expand", expand_px=12, exclude_border=True)
+    assert cell_info["expand_px"] == 12
+    assert len(cell_rois) == 4
+    cell_masks = [coloc.rasterize_roi((192, 192), r) for r in cell_rois]
+    nuc_masks = [coloc.rasterize_roi((192, 192), r) for r in nuc_rois]
+    assert sum(int(m.sum()) for m in cell_masks) > sum(int(m.sum()) for m in nuc_masks)
+    overlap_sum = np.sum(np.stack(cell_masks, axis=0).astype(int), axis=0)
+    assert int(overlap_sum.max()) == 1
+
+    # 3) Cytoplasm ring mode: polygon holes exclude nucleus center and include ring
+    cyto_rois, _ = coloc.auto_segment_rois(planes, meta, 1, 2, mode="cytoplasm", expand_px=12, exclude_border=True)
+    assert len(cyto_rois) == 4
+    assert all(len(r.get("holes") or []) == 1 for r in cyto_rois)
+    first_mask = coloc.rasterize_roi((192, 192), cyto_rois[0])
+    assert not bool(first_mask[48, 48])
+    assert bool(first_mask[48, 62])
+
+    # 4) Double-positive filter drops the DAPI-only unstained cell (4 -> 3)
+    dp_rois, _ = coloc.auto_segment_rois(
+        planes, meta, 1, 2, mode="cytoplasm", expand_px=12, exclude_border=True, double_positive_only=True
+    )
+    assert len(dp_rois) == 3
+
+    # 5) Fluorescence signal mode works without DAPI
+    sig_rois, _ = coloc.auto_segment_rois(planes[1:], meta[1:], 0, 1, mode="signal", exclude_border=True)
+    assert len(sig_rois) >= 3
+
+    # 6) Masked CCF on cropped ROI matches expected shift
+    sa, sb = _synth_correlated(128, 128, shift_x=6)
+    roi_mask = coloc.rasterize_roi((128, 128), {"type": "rect", "points": [[20, 20], [110, 110]]})
+    ccf = coloc.van_steensel_ccf(sa, sb, roi_mask, max_shift=15, um_per_px=0.5)
+    assert abs(ccf["peak_dx_px"]) == 6
+    assert ccf["peak_r"] > 0.9

@@ -681,7 +681,7 @@ def collect(rec: dict[str, Any], include_outliers: bool) -> list[dict[str, Any]]
     return out
 
 
-def summary(rec: dict[str, Any], include_outliers: bool = False) -> dict[str, Any]:
+def summary(rec: dict[str, Any], include_outliers: bool = False, scope: str = "global") -> dict[str, Any]:
     kind = rec_type(rec)
     if kind == "edu":
         from nd2utils import edu_results
@@ -690,7 +690,7 @@ def summary(rec: dict[str, Any], include_outliers: bool = False) -> dict[str, An
     if kind == "coloc":
         from nd2utils import coloc_results
 
-        return coloc_results.summary(rec)
+        return coloc_results.summary(rec, scope=scope)
     return comet_summary(rec, include_outliers)
 
 

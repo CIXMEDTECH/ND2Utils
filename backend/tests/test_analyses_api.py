@@ -176,7 +176,7 @@ def test_edu_analysis_end_to_end(client, tmp_path):
 
 def _upload_multichannel_tiff(client, tmp_path, name, array, folder):
     path = tmp_path / name
-    tifffile.imwrite(path, array, metadata={"axes": "CYX"})
+    tifffile.imwrite(path, array, photometric="minisblack", metadata={"axes": "CYX"})
     with path.open("rb") as fh:
         r = client.post("/api/files", params={"folder": folder}, files={"file": (name, fh)})
     assert r.status_code == 200, r.text
@@ -381,3 +381,147 @@ def test_coloc_analysis_end_to_end(client, tmp_path):
     assert "prism/group_pearson_r.csv" in names
     assert any(n.startswith("figures/line_profiles/") and n.endswith(".svg") for n in names)
     assert any(n.startswith("overlays/") and n.endswith("_coloc.png") for n in names)
+
+
+def test_coloc_auto_single_cell_rois_and_roi_summary(client, tmp_path):
+    import numpy as np
+
+    h, w = 160, 160
+    yy, xx = np.mgrid[0:h, 0:w]
+
+    def make_3ch(correlate: bool, seed: int):
+        rng = np.random.default_rng(seed)
+        dapi = rng.normal(6.0, 1.0, size=(h, w)).clip(0, None)
+        cha = rng.normal(8.0, 1.0, size=(h, w)).clip(0, None)
+        chb = rng.normal(8.0, 1.0, size=(h, w)).clip(0, None)
+        for cy, cx in ((44, 44), (44, 114), (114, 44), (114, 114)):
+            r2 = (yy - cy) ** 2 + (xx - cx) ** 2
+            dapi[r2 <= 8.0**2] += 220.0
+            ring = (r2 > 9.0**2) & (r2 <= 18.0**2)
+            if correlate:
+                sig = 180.0 * (0.5 + 0.5 * np.sin(xx / 2.2) * np.cos(yy / 2.2))
+                cha[ring] += sig[ring]
+                chb[ring] += 0.9 * sig[ring]
+            else:
+                cha[ring & (xx < cx)] += 180.0
+                chb[ring & (xx >= cx)] += 180.0
+        return np.stack([dapi.astype(np.uint16), cha.astype(np.uint16), chb.astype(np.uint16)], axis=0)
+
+    f_ctrl = _upload_multichannel_tiff(client, tmp_path, "ctrl_cells.tif", make_3ch(True, 1), "coloc/Ctrl")
+    f_treat = _upload_multichannel_tiff(client, tmp_path, "treat_cells.tif", make_3ch(False, 2), "coloc/Treat")
+
+    created = client.post(
+        "/api/analyses",
+        json={
+            "type": "coloc",
+            "name": "Single-Cell Coloc",
+            "file_ids": [f_ctrl["id"], f_treat["id"]],
+            "params": {"channel_a": 1, "channel_b": 2},
+            "run": True,
+        },
+    )
+    assert created.status_code == 200, created.text
+    aid = created.json()["id"]
+    _wait(client, aid)
+
+    # Batch auto-segment all images in cell_expand mode using DAPI seed channel 0
+    r_auto = client.post(
+        f"/api/analyses/{aid}/coloc/auto-rois",
+        json={
+            "mode": "cell_expand",
+            "seed_channel": 0,
+            "expand_px": 10,
+            "exclude_border": True,
+            "selected_file_id": f_ctrl["id"],
+        },
+    )
+    assert r_auto.status_code == 200, r_auto.text
+    auto_data = r_auto.json()
+    assert auto_data["updated"] == 2
+    assert auto_data["total_rois"] >= 8
+    assert auto_data["selected_result"]["rois"][0]["source"] == "auto"
+
+    # Analysis detail returns roi_count and roi_mean_pearson_r per image
+    detail = client.get(f"/api/analyses/{aid}").json()
+    by_id = {f["file_id"]: f for f in detail["files"]}
+    assert by_id[f_ctrl["id"]]["roi_count"] >= 4
+    assert by_id[f_ctrl["id"]]["roi_mean_pearson_r"] > 0.6
+    assert by_id[f_treat["id"]]["roi_mean_pearson_r"] < 0.0
+
+    # Summary scope=global (1 per group) vs scope=roi (4+ cells per group)
+    sum_global = client.get(f"/api/analyses/{aid}/summary", params={"scope": "global"}).json()
+    sum_roi = client.get(f"/api/analyses/{aid}/summary", params={"scope": "roi"}).json()
+    assert sum_global["scope"] == "global"
+    assert sum_global["total"] == 2
+    assert sum_roi["scope"] == "roi"
+    assert sum_roi["total"] >= 8
+    assert all(g["n"] >= 4 for g in sum_roi["groups"])
+
+    # Prism table and figure export with scope=roi
+    r_tbl = client.post(
+        f"/api/analyses/{aid}/coloc/table",
+        json={"kind": "group_column", "metric": "pearson_r", "format": "csv", "scope": "roi"},
+    )
+    assert r_tbl.status_code == 200
+    tbl_lines = r_tbl.content.decode("utf-8-sig").splitlines()
+    assert len(tbl_lines) >= 5  # header + >=4 cells per group
+
+    r_fig = client.post(
+        f"/api/analyses/{aid}/coloc/figure",
+        json={"chart": "group_summary", "format": "svg", "metric": "pearson_r", "scope": "roi"},
+    )
+    assert r_fig.status_code == 200
+    assert b"<svg" in r_fig.content[:512]
+
+    # Add a manual ROI, then re-run cytoplasm auto-ROI with replace="auto": manual ROI survives and holes are preserved
+    ctrl_res = client.get(f"/api/analyses/{aid}/results/{f_ctrl['id']}").json()
+    manual_roi = {"id": "manual_1", "name": "Manual 1", "type": "rect", "points": [[20, 20], [70, 70]], "source": "manual"}
+    patch_r = client.patch(
+        f"/api/analyses/{aid}/results/{f_ctrl['id']}",
+        json={"rois": [*ctrl_res["rois"], manual_roi]},
+    )
+    assert patch_r.status_code == 200
+
+    r_cyto = client.post(
+        f"/api/analyses/{aid}/coloc/auto-rois",
+        json={
+            "mode": "cytoplasm",
+            "seed_channel": 0,
+            "expand_px": 10,
+            "replace": "auto",
+            "file_ids": [f_ctrl["id"]],
+            "selected_file_id": f_ctrl["id"],
+        },
+    )
+    assert r_cyto.status_code == 200, r_cyto.text
+    cyto_rois = r_cyto.json()["selected_result"]["rois"]
+    assert any(r["id"] == "manual_1" for r in cyto_rois)
+    auto_cyto = [r for r in cyto_rois if r.get("source") == "auto"]
+    assert len(auto_cyto) >= 4
+    assert all(len(r.get("holes") or []) == 1 for r in auto_cyto)
+
+    # Re-running the analysis preserves cytoplasm ROI holes through prepare_job
+    assert client.post(f"/api/analyses/{aid}/run", json={"file_ids": [f_ctrl["id"]]}).status_code == 200
+    _wait(client, aid)
+    after_rerun = client.get(f"/api/analyses/{aid}/results/{f_ctrl['id']}").json()
+    auto_after = [r for r in after_rerun["rois"] if r.get("source") == "auto"]
+    assert all(len(r.get("holes") or []) == 1 for r in auto_after)
+
+    # Export ZIP includes per-cell summary & Prism files alongside global files
+    job = wait_job(client, client.post(f"/api/analyses/{aid}/export").json()["id"])
+    assert job["status"] == "done", job
+    zf = ZipFile(BytesIO(client.get(f"/api/jobs/{job['id']}/download").content))
+    names = zf.namelist()
+    assert "group_summary.csv" in names
+    assert "group_summary_cells.csv" in names
+    assert "prism/cells_group_pearson_r.csv" in names
+    assert "figures/group_comparison_cells_pearson_r.svg" in names
+
+    # Clear auto ROIs keeps manual ROI
+    r_clear = client.post(
+        f"/api/analyses/{aid}/coloc/auto-rois",
+        json={"mode": "clear_auto", "file_ids": [f_ctrl["id"]], "selected_file_id": f_ctrl["id"]},
+    )
+    assert r_clear.status_code == 200
+    remaining = r_clear.json()["selected_result"]["rois"]
+    assert [r["id"] for r in remaining] == ["manual_1"]

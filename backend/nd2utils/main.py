@@ -2399,6 +2399,7 @@ class ColocFigureBody(BaseModel):
     roi_id: str | None = None
     metric: str = "pearson_r"
     style: dict[str, Any] | None = None
+    scope: Literal["global", "roi"] = "global"
 
 
 class ColocTableBody(BaseModel):
@@ -2409,6 +2410,7 @@ class ColocTableBody(BaseModel):
     metric: str = "pearson_r"
     format: Literal["csv", "tsv"] = "csv"
     distance_unit: Literal["auto", "um", "px"] | None = None
+    scope: Literal["global", "roi"] = "global"
 
 
 class ColocRandBody(BaseModel):
@@ -2432,6 +2434,24 @@ class ColocBatchLinesBody(BaseModel):
     scale: str = "raw"
     smooth: float = 1.0
     replace: bool = True
+
+
+class ColocAutoRoisBody(BaseModel):
+    mode: Literal["cell_expand", "nucleus", "cytoplasm", "signal", "clear_auto", "clear_all"] = "cell_expand"
+    seed_channel: int | None = None
+    threshold_method: Literal["otsu", "li", "triangle"] = "otsu"
+    threshold_factor: float = 1.0
+    expand_px: int = 0
+    split_touching: bool = True
+    split_strength: float = 2.0
+    min_area: int = 0
+    max_area: int = 0
+    exclude_border: bool = True
+    double_positive_only: bool = False
+    max_cells: int = 150
+    replace: Literal["auto", "all", "append"] = "auto"
+    file_ids: list[str] | None = None
+    selected_file_id: str | None = None
 
 
 def _need_analysis(analysis_id: str, owner_id: str) -> dict[str, Any]:
@@ -2648,6 +2668,7 @@ def api_coloc_figure(analysis_id: str, body: ColocFigureBody, owner_id: Owner) -
             roi_id=body.roi_id,
             metric=body.metric,
             style_dict=body.style,
+            scope=body.scope,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
@@ -2678,6 +2699,7 @@ def api_coloc_table(analysis_id: str, body: ColocTableBody, owner_id: Owner) -> 
             metric=body.metric,
             fmt=body.format,
             distance_unit=body.distance_unit,
+            scope=body.scope,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
@@ -2743,6 +2765,39 @@ def api_coloc_batch_lines(analysis_id: str, body: ColocBatchLinesBody, owner_id:
         raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
 
 
+@app.post("/api/analyses/{analysis_id}/coloc/auto-rois")
+def api_coloc_auto_rois(analysis_id: str, body: ColocAutoRoisBody, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        return coloc_results.apply_auto_rois(
+            rec,
+            owner_id,
+            mode=body.mode,
+            seed_channel=body.seed_channel,
+            threshold_method=body.threshold_method,
+            threshold_factor=body.threshold_factor,
+            expand_px=body.expand_px,
+            split_touching=body.split_touching,
+            split_strength=body.split_strength,
+            min_area=body.min_area,
+            max_area=body.max_area,
+            exclude_border=body.exclude_border,
+            double_positive_only=body.double_positive_only,
+            max_cells=body.max_cells,
+            replace=body.replace,
+            file_ids=body.file_ids,
+            selected_file_id=body.selected_file_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
 @app.get("/api/analyses/{analysis_id}/image/{file_id}")
 def api_analysis_image(
     analysis_id: str, file_id: str, owner_id: Owner, role: Literal["nucleus", "edu"] | None = None, channel: int | None = None
@@ -2758,8 +2813,13 @@ def api_analysis_image(
 
 
 @app.get("/api/analyses/{analysis_id}/summary")
-def api_analysis_summary(analysis_id: str, owner_id: Owner, include_outliers: bool = False) -> dict[str, Any]:
-    return analyses.summary(_need_analysis(analysis_id, owner_id), include_outliers)
+def api_analysis_summary(
+    analysis_id: str,
+    owner_id: Owner,
+    include_outliers: bool = False,
+    scope: Literal["global", "roi"] = "global",
+) -> dict[str, Any]:
+    return analyses.summary(_need_analysis(analysis_id, owner_id), include_outliers, scope=scope)
 
 
 def run_analysis_export(job_id: str, analysis_id: str, owner_id: str) -> None:

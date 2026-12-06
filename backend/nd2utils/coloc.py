@@ -30,6 +30,8 @@ from skimage import filters
 
 THRESHOLD_METHODS = ("bisection", "costes", "otsu", "li", "triangle", "percentile", "manual")
 PROFILE_SCALES = ("raw", "8bit", "normalized")
+AUTO_ROI_MODES = ("cell_expand", "nucleus", "cytoplasm", "signal")
+AUTO_ROI_THRESHOLD_METHODS = ("otsu", "li", "triangle")
 KEY_METRICS = (
     "pearson_r",
     "pearson_r_above",
@@ -225,6 +227,10 @@ def rasterize_roi(shape: tuple[int, int], roi: dict[str, Any]) -> np.ndarray:
                 draw.ellipse(box, fill=255)
     elif kind == "polygon" and len(pts) >= 3:
         draw.polygon(pts, fill=255)
+        for hole in roi.get("holes") or []:
+            hpts = [(float(p[0]), float(p[1])) for p in (hole or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(hpts) >= 3:
+                draw.polygon(hpts, fill=0)
     return np.asarray(mask_img) > 0
 
 
@@ -654,21 +660,46 @@ def van_steensel_ccf(
     h, w = plane_a.shape[-2], plane_a.shape[-1]
     lim = min(int(max_shift), max(1, w // 4))
     shifts = list(range(-lim, lim + 1))
-    a_f = np.asarray(plane_a, dtype=np.float64)
-    b_f = np.asarray(plane_b, dtype=np.float64)
+
+    if mask is not None:
+        ys, xs = np.where(mask)
+        if ys.size == 0:
+            return {
+                "shifts_px": shifts,
+                "shifts_um": [round(dx * um_per_px, 4) for dx in shifts] if um_per_px else None,
+                "r_values": [None for _ in shifts],
+                "peak_dx_px": 0,
+                "peak_dx_um": 0.0 if um_per_px else None,
+                "peak_r": None,
+            }
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        cx0 = max(0, int(xs.min()) - lim)
+        cx1 = min(w, int(xs.max()) + 1 + lim)
+        a_f = np.asarray(plane_a[y0:y1, cx0:cx1], dtype=np.float64)
+        b_f = np.asarray(plane_b[y0:y1, cx0:cx1], dtype=np.float64)
+        m_f = np.asarray(mask[y0:y1, cx0:cx1], dtype=bool)
+    else:
+        a_f = np.asarray(plane_a, dtype=np.float64)
+        b_f = np.asarray(plane_b, dtype=np.float64)
+        m_f = None
+
+    w_crop = a_f.shape[-1]
     r_values: list[float | None] = []
     for dx in shifts:
+        if abs(dx) >= w_crop:
+            r_values.append(None)
+            continue
         if dx == 0:
-            sa, sb, sm = a_f, b_f, mask
+            sa, sb, sm = a_f, b_f, m_f
         elif dx > 0:
             sa = a_f[:, dx:]
-            sb = b_f[:, : w - dx]
-            sm = mask[:, dx:] if mask is not None else None
+            sb = b_f[:, : w_crop - dx]
+            sm = m_f[:, dx:] if m_f is not None else None
         else:
             k = -dx
-            sa = a_f[:, : w - k]
+            sa = a_f[:, : w_crop - k]
             sb = b_f[:, k:]
-            sm = mask[:, : w - k] if mask is not None else None
+            sm = m_f[:, : w_crop - k] if m_f is not None else None
         va = sa[sm] if sm is not None else sa.ravel()
         vb = sb[sm] if sm is not None else sb.ravel()
         r_val = _pearson_pair(va, vb)
@@ -1123,20 +1154,253 @@ def sample_line_profile(
     }
 
 
+def detect_nucleus_channel(channels_meta: list[dict[str, Any]], n_planes: int) -> int | None:
+    """Return the first nuclear (DAPI/Hoechst) channel index if present."""
+    from nd2utils import edu
+
+    for i in range(n_planes):
+        meta = channels_meta[i] if i < len(channels_meta) else {}
+        if edu.channel_kind(meta) == "nucleus":
+            return i
+    return None
+
+
+def _mask_to_polygon(binary_crop: np.ndarray, x0: int, y0: int, w: int, h: int, max_points: int = 40) -> list[list[float]]:
+    """Extract an outer polygon contour [x, y] from a cropped binary mask."""
+    from skimage.measure import find_contours
+
+    padded = np.pad(binary_crop, 1).astype(np.uint8)
+    contours = find_contours(padded, 0.5)
+    if not contours:
+        return []
+    pts = max(contours, key=len)[:-1]
+    if len(pts) < 3:
+        return []
+    if len(pts) > max_points:
+        idx = np.linspace(0, len(pts) - 1, max_points, dtype=int)
+        pts = pts[idx]
+    out: list[list[float]] = []
+    max_x = max(0.0, float(w - 1))
+    max_y = max(0.0, float(h - 1))
+    for row, col in pts:
+        px = min(max_x, max(0.0, float(col) + x0 - 0.5))
+        py = min(max_y, max(0.0, float(row) + y0 - 0.5))
+        out.append([round(px, 1), round(py, 1)])
+    return out
+
+
+def auto_segment_rois(
+    planes: list[np.ndarray],
+    channels_meta: list[dict[str, Any]],
+    ch_a: int,
+    ch_b: int,
+    *,
+    mode: str = "cell_expand",
+    seed_channel: int | None = None,
+    threshold_method: str = "otsu",
+    threshold_factor: float = 1.0,
+    expand_px: int = 0,
+    split_touching: bool = True,
+    split_strength: float = 2.0,
+    min_area: int = 0,
+    max_area: int = 0,
+    exclude_border: bool = True,
+    double_positive_only: bool = False,
+    max_cells: int = 150,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Automatically segment single-cell / nuclear / cytoplasm ROIs for per-cell colocalization."""
+    from nd2utils import edu
+
+    if mode not in AUTO_ROI_MODES:
+        raise ValueError(f"Unsupported auto-ROI mode: {mode}")
+    if threshold_method not in AUTO_ROI_THRESHOLD_METHODS:
+        raise ValueError(f"Unsupported threshold method: {threshold_method}")
+
+    threshold_factor = min(5.0, max(0.2, float(threshold_factor)))
+    expand_px = min(300, max(0, int(expand_px)))
+    split_strength = min(50.0, max(0.2, float(split_strength)))
+    max_cells = min(500, max(1, int(max_cells)))
+    min_area = max(0, int(min_area))
+    max_area = max(0, int(max_area))
+
+    n_planes = len(planes)
+    if n_planes == 0:
+        raise ValueError("Image has no channels.")
+    h, w = planes[0].shape[-2], planes[0].shape[-1]
+
+    if mode == "signal":
+        if seed_channel is not None and 0 <= seed_channel < n_planes:
+            seg_plane = np.asarray(planes[seed_channel], dtype=np.float32)
+            seed_idx: int | None = int(seed_channel)
+        else:
+            def _norm01(arr: np.ndarray) -> np.ndarray:
+                f = np.asarray(arr, dtype=np.float32)
+                lo = float(np.percentile(f, 1.0)) if f.size > 16 else float(np.min(f))
+                hi = float(np.percentile(f, 99.8)) if f.size > 16 else float(np.max(f))
+                return np.clip((f - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+
+            seg_plane = np.maximum(_norm01(planes[ch_a]), _norm01(planes[ch_b])) * 1000.0
+            seed_idx = None
+    else:
+        if seed_channel is not None and 0 <= seed_channel < n_planes:
+            seed_idx = int(seed_channel)
+        else:
+            seed_idx = detect_nucleus_channel(channels_meta, n_planes)
+        if seed_idx is None:
+            raise ValueError("No nuclear (DAPI/Hoechst) channel detected. Choose a seed channel or switch to Fluorescence Signal mode.")
+        seg_plane = np.asarray(planes[seed_idx], dtype=np.float32)
+
+    sigma = 1.5
+    smooth0 = ndimage.gaussian_filter(seg_plane, sigma)
+    diameter = edu.estimate_diameter(smooth0)
+    bg_radius = max(12.0, 1.5 * diameter) if mode == "signal" else max(8.0, 1.2 * diameter)
+    seg_img, _ = edu.prepare(seg_plane, sigma, bg_radius)
+    seed_labels, _, median_area = edu.segment(
+        seg_img,
+        method=threshold_method,
+        factor=threshold_factor,
+        manual=0.0,
+        diameter=diameter,
+        split=bool(split_touching),
+        strength=split_strength,
+        min_area=min_area,
+        max_area=max_area,
+        exclude_border=False,
+    )
+    eff_diameter = 2.0 * math.sqrt(median_area / math.pi) if median_area > 0 else float(diameter)
+    n_seed = int(seed_labels.max())
+    if n_seed == 0:
+        return [], {
+            "mode": mode,
+            "seed_channel": seed_idx,
+            "detected": 0,
+            "kept": 0,
+            "expand_px": 0,
+            "diameter": round(float(eff_diameter), 1),
+        }
+
+    border_ids = set(np.unique(np.concatenate([seed_labels[0], seed_labels[-1], seed_labels[:, 0], seed_labels[:, -1]]))) - {0}
+
+    if mode in ("cell_expand", "cytoplasm"):
+        eff_expand = int(expand_px) if expand_px > 0 else int(round(max(6.0, min(120.0, 0.45 * eff_diameter))))
+        dist, (iy, ix) = ndimage.distance_transform_edt(seed_labels == 0, return_indices=True)
+        nearest = seed_labels[iy, ix]
+        outer_labels = np.where((seed_labels > 0) | (dist <= eff_expand), nearest, 0).astype(np.int32)
+    else:
+        eff_expand = 0
+        outer_labels = seed_labels
+
+    candidates = [k for k in range(1, n_seed + 1) if not (exclude_border and k in border_ids)]
+    detected_count = len(candidates)
+
+    outer_slices = ndimage.find_objects(outer_labels)
+    seed_slices = ndimage.find_objects(seed_labels)
+
+    if double_positive_only and candidates:
+        pa_bg = subtract_background(planes[ch_a])
+        pb_bg = subtract_background(planes[ch_b])
+        thr_a = _skimage_threshold(pa_bg, "otsu") * 0.6
+        thr_b = _skimage_threshold(pb_bg, "otsu") * 0.6
+    else:
+        pa_bg = pb_bg = None
+        thr_a = thr_b = 0.0
+
+    kept_cells: list[tuple[float, float, list[list[float]], list[list[float]] | None]] = []
+    for k in candidates:
+        sl = outer_slices[k - 1] if k - 1 < len(outer_slices) else None
+        if sl is None:
+            continue
+        y0, y1 = sl[0].start, sl[0].stop
+        x0, x1 = sl[1].start, sl[1].stop
+        outer_crop = outer_labels[sl] == k
+        if not np.any(outer_crop):
+            continue
+
+        if mode == "cytoplasm":
+            ring_crop = outer_crop & (seed_labels[sl] != k)
+            if int(ring_crop.sum()) < 16:
+                continue
+        else:
+            ring_crop = outer_crop
+
+        if double_positive_only and pa_bg is not None and pb_bg is not None:
+            pa_vals = pa_bg[sl][ring_crop]
+            pb_vals = pb_bg[sl][ring_crop]
+            if pa_vals.size == 0 or float(np.percentile(pa_vals, 90)) <= thr_a or float(np.percentile(pb_vals, 90)) <= thr_b:
+                continue
+
+        outer_pts = _mask_to_polygon(outer_crop, x0, y0, w, h)
+        if len(outer_pts) < 3:
+            continue
+
+        hole_pts: list[list[float]] | None = None
+        if mode == "cytoplasm":
+            ssl = seed_slices[k - 1] if k - 1 < len(seed_slices) else None
+            if ssl is None:
+                continue
+            sy0, sx0 = ssl[0].start, ssl[1].start
+            hole_pts = _mask_to_polygon(seed_labels[ssl] == k, sx0, sy0, w, h)
+            if len(hole_pts) < 3:
+                continue
+
+        ys_c, xs_c = np.where(outer_crop)
+        cx = float(xs_c.mean()) + x0
+        cy = float(ys_c.mean()) + y0
+        kept_cells.append((cy, cx, outer_pts, hole_pts))
+
+    row_band = max(20.0, eff_diameter * 0.8)
+    kept_cells.sort(key=lambda item: (int(item[0] // row_band), item[1]))
+    kept_cells = kept_cells[:max_cells]
+
+    rois: list[dict[str, Any]] = []
+    for idx, (_cy, _cx, outer_pts, hole_pts) in enumerate(kept_cells, start=1):
+        roi: dict[str, Any] = {
+            "id": f"cell_{idx}",
+            "name": f"Cell {idx}",
+            "type": "polygon",
+            "points": outer_pts,
+            "source": "auto",
+            "mode": mode,
+        }
+        if hole_pts is not None:
+            roi["holes"] = [hole_pts]
+        rois.append(roi)
+
+    return rois, {
+        "mode": mode,
+        "seed_channel": seed_idx,
+        "detected": detected_count,
+        "kept": len(rois),
+        "expand_px": eff_expand,
+        "diameter": round(float(eff_diameter), 1),
+    }
+
+
 def analyze_region(
     plane_a: np.ndarray,
     plane_b: np.ndarray,
     mask: np.ndarray | None,
     params: ColocParams,
     um_per_px: float | None = None,
+    *,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Run the full Fiji Coloc 2 suite on the whole image or a masked ROI."""
     if mask is not None:
-        sel = np.asarray(mask, dtype=bool)
-        if params.zero_zero_exclude:
-            sel = sel & ((plane_a > 0) | (plane_b > 0))
-        a = np.asarray(plane_a[sel], dtype=np.float64)
-        b = np.asarray(plane_b[sel], dtype=np.float64)
+        ys, xs = np.where(mask)
+        if ys.size == 0:
+            a = np.empty(0, dtype=np.float64)
+            b = np.empty(0, dtype=np.float64)
+        else:
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            pa_crop = plane_a[y0:y1, x0:x1]
+            pb_crop = plane_b[y0:y1, x0:x1]
+            sel = np.asarray(mask[y0:y1, x0:x1], dtype=bool)
+            if params.zero_zero_exclude:
+                sel = sel & ((pa_crop > 0) | (pb_crop > 0))
+            a = np.asarray(pa_crop[sel], dtype=np.float64)
+            b = np.asarray(pb_crop[sel], dtype=np.float64)
     else:
         if params.zero_zero_exclude:
             sel = (plane_a > 0) | (plane_b > 0)
@@ -1167,8 +1431,8 @@ def analyze_region(
     below_mask = (a <= ta) | (b <= tb)
     reg_above = pearson_and_regression(a[above_mask], b[above_mask]) if int(above_mask.sum()) >= 3 else {"r": None}
     reg_below = pearson_and_regression(a[below_mask], b[below_mask]) if int(below_mask.sum()) >= 3 else {"r": None}
-    ica = li_ica(a, b)
-    cyto = cytofluorogram_hist(a, b, bins=params.cyto_bins)
+    ica = li_ica(a, b, max_points=400 if compact else 1500)
+    cyto = cytofluorogram_hist(a, b, bins=min(params.cyto_bins, 64) if compact else params.cyto_bins)
     ccf = van_steensel_ccf(plane_a, plane_b, mask, params.ccf_max_shift, um_per_px) if params.compute_ccf else None
     rand = (
         costes_randomization(
@@ -1254,6 +1518,7 @@ def analyze_image(
     global_res = analyze_region(pa, pb, None, params, um_per_px)
 
     roi_results: dict[str, Any] = {}
+    compact_rois = len(rois or []) > 10
     for roi in rois or []:
         rid = str(roi.get("id") or "")
         if not rid:
@@ -1262,7 +1527,7 @@ def analyze_image(
         roi_results[rid] = {
             "id": rid,
             "name": str(roi.get("name") or rid),
-            **analyze_region(pa, pb, mask, params, um_per_px),
+            **analyze_region(pa, pb, mask, params, um_per_px, compact=compact_rois),
         }
 
     line_profiles: dict[str, Any] = {}
