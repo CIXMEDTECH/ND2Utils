@@ -11,7 +11,7 @@ import pytest
 import tifffile
 from PIL import Image
 
-from conftest import ROOT
+from conftest import wait_job, ROOT
 from nd2utils import lifio, prepare
 from nd2utils.store import get_owned_file, source_path
 
@@ -84,7 +84,7 @@ def _upload(client, path: Path, folder: str = "") -> dict:
 def _export(client, body: dict) -> ZipFile:
     r = client.post("/api/export", json=body)
     assert r.status_code == 200, r.text
-    job = client.get(f"/api/jobs/{r.json()['id']}").json()
+    job = wait_job(client, r.json()["id"])
     assert job["status"] == "done", job
     return ZipFile(BytesIO(client.get(f"/api/jobs/{job['id']}/download").content))
 
@@ -111,7 +111,7 @@ def test_lif_becomes_a_folder_with_one_file_per_image(client, lif_file):
     assert stack["width"] == 48 and stack["height"] == 40
     assert {a["name"]: a["size"] for a in stack["axes"]} == {"Z": 3, "C": 2, "Y": 40, "X": 48}
     assert stack["bits_significant"] == 12
-    assert [c["color"] for c in stack["channels"]] == [[40, 110, 255], [0, 255, 0]]
+    assert [c["color"] for c in stack["channels"]] == [[0, 0, 255], [0, 255, 0]]
     assert stack["objective"] == "HC PL APO 40x/1.30 OIL" and stack["na"] == 1.3
     assert stack["instrument"] == "Leica STELLARIS 5"
     assert stack["voxel_um"] == pytest.approx([0.25, 0.25, 1.0])

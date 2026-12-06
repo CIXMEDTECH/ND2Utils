@@ -37,7 +37,9 @@ const DATA = "data";
 const OWNER_KEY = "nd2utils.previewCacheOwner";
 const MEMORY_LIMIT = 8;
 const TOUCH_EVERY_MS = 60_000;
-const WARM_CONCURRENCY = 2;
+const WARM_CONCURRENCY = 1;
+const FOREGROUND_QUIET_MS = 1200;
+const EMIT_THROTTLE_MS = 350;
 
 const canGunzip = typeof DecompressionStream !== "undefined";
 
@@ -49,13 +51,30 @@ let index: Map<string, Meta> | null = null;
 let indexPromise: Promise<Map<string, Meta>> | null = null;
 const memory = new Map<string, { version: number; buffer: Promise<ArrayBuffer> }>();
 const listeners = new Set<() => void>();
+let foregroundInflight = 0;
+let lastForegroundAt = 0;
+let emitTimer: number | null = null;
 
 const versionOf = (file: CachedFile) => Number(file.prepared_at) || 0;
 // Only files whose preparation finished have a stable version worth storing.
 const storable = (file: CachedFile) => config.enabled && file.prepare === "ready" && versionOf(file) > 0;
 
-function emit() {
+function emitNow() {
+  if (emitTimer !== null) {
+    window.clearTimeout(emitTimer);
+    emitTimer = null;
+  }
   for (const listener of listeners) listener();
+}
+
+function emit(immediate = false) {
+  if (immediate) {
+    emitNow();
+    return;
+  }
+  if (emitTimer === null) {
+    emitTimer = window.setTimeout(emitNow, EMIT_THROTTLE_MS);
+  }
 }
 
 /** Notified whenever the stored set or the background download changes. */
@@ -141,7 +160,7 @@ function storedBytes(map: Map<string, Meta>): number {
 
 /** Store `gz` (compressed preview). Viewed previews make room by dropping the least recently
  * viewed; background downloads (`evict = false`) never push anything out. */
-async function store(file: CachedFile, gz: ArrayBuffer, evict: boolean): Promise<boolean> {
+async function store(file: CachedFile, gz: ArrayBuffer, evict: boolean, notify = true): Promise<boolean> {
   const [db, map] = await Promise.all([openDb(), loadIndex()]);
   if (!db || !config.enabled || gz.byteLength > config.limit) return false;
   const current = map.get(file.id);
@@ -172,7 +191,7 @@ async function store(file: CachedFile, gz: ArrayBuffer, evict: boolean): Promise
   }
   for (const id of drop) map.delete(id);
   map.set(file.id, meta);
-  emit();
+  if (notify) emit();
   return true;
 }
 
@@ -198,6 +217,16 @@ async function readStored(file: CachedFile): Promise<ArrayBuffer | null> {
 
 // --- network -------------------------------------------------------------------------
 
+/** The server is still preparing this file's preview (it was moved to the front of its queue). */
+export class PreviewPending extends Error {
+  constructor(id: string) {
+    super(`preview of ${id} is being prepared`);
+    this.name = "PreviewPending";
+  }
+}
+
+export const isPending = (err: unknown): err is PreviewPending => err instanceof PreviewPending;
+
 function gunzip(gz: ArrayBuffer): Promise<ArrayBuffer> {
   return new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
@@ -208,6 +237,7 @@ async function download(id: string, compressed: boolean, version = 0): Promise<A
   if (version) qs.set("v", String(version));
   const query = qs.toString();
   const res = await fetch(`/api/files/${id}/display${query ? `?${query}` : ""}`);
+  if (res.status === 202) throw new PreviewPending(id);
   if (!res.ok) throw await parseError(res);
   return res.arrayBuffer();
 }
@@ -218,11 +248,25 @@ async function load(file: CachedFile): Promise<ArrayBuffer> {
   if (storable(file) && canGunzip) {
     const stored = await readStored(file);
     if (stored) return gunzip(stored);
-    const gz = await download(file.id, true, ver);
-    void store(file, gz, true);
-    return gunzip(gz);
+    foregroundInflight += 1;
+    lastForegroundAt = performance.now();
+    try {
+      const gz = await download(file.id, true, ver);
+      void store(file, gz, true);
+      return gunzip(gz);
+    } finally {
+      foregroundInflight = Math.max(0, foregroundInflight - 1);
+      lastForegroundAt = performance.now();
+    }
   }
-  return download(file.id, false, ver);
+  foregroundInflight += 1;
+  lastForegroundAt = performance.now();
+  try {
+    return await download(file.id, false, ver);
+  } finally {
+    foregroundInflight = Math.max(0, foregroundInflight - 1);
+    lastForegroundAt = performance.now();
+  }
 }
 
 /**
@@ -265,8 +309,18 @@ export function warmProgress(): { done: number; total: number } | null {
   return total ? { done: warmDone, total } : null;
 }
 
+async function waitForForegroundQuiet(): Promise<void> {
+  while (config.enabled && config.auto && warmQueue.length) {
+    const since = performance.now() - lastForegroundAt;
+    if (foregroundInflight === 0 && since >= FOREGROUND_QUIET_MS) return;
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+  }
+}
+
 async function warmNext(): Promise<void> {
   while (warmQueue.length && config.enabled && config.auto) {
+    await waitForForegroundQuiet();
+    if (!warmQueue.length || !config.enabled || !config.auto) break;
     const file = warmQueue.shift()!;
     const map = await loadIndex();
     if (map.get(file.id)?.version === versionOf(file) || memory.get(file.id)?.version === versionOf(file)) continue;
@@ -274,14 +328,16 @@ async function warmNext(): Promise<void> {
     try {
       const gz = await download(file.id, true, versionOf(file));
       // Full: stop instead of replacing previews the user actually looked at.
-      if (!(await store(file, gz, false))) warmQueue = [];
+      // The finally block below notifies once per download (throttled).
+      if (!(await store(file, gz, false, false))) warmQueue = [];
     } catch {
       // Deleted meanwhile, network hiccup…: the file is fetched when it is opened.
     } finally {
       warmInflight -= 1;
       warmDone += 1;
-      if (!warmQueue.length && !warmInflight) warmDone = 0;
-      emit();
+      const finished = !warmQueue.length && !warmInflight;
+      if (finished) warmDone = 0;
+      emit(finished);
     }
   }
 }

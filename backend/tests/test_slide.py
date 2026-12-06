@@ -9,7 +9,7 @@ import pytest
 import tifffile
 from PIL import Image
 
-from conftest import ROOT
+from conftest import wait_job, ROOT
 from nd2utils import prepare
 
 
@@ -138,7 +138,7 @@ def test_non_pyramidal_tiff_gets_virtual_levels(client, tmp_path: Path):
 def _run_export(client, file_id: str, body: dict) -> tuple[dict, bytes]:
     r = client.post(f"/api/files/{file_id}/slide/export", json=body)
     assert r.status_code == 200, r.text
-    job = client.get(f"/api/jobs/{r.json()['id']}").json()
+    job = wait_job(client, r.json()["id"])
     assert job["status"] == "done", job
     dl = client.get(f"/api/jobs/{job['id']}/download")
     assert dl.status_code == 200
@@ -242,7 +242,7 @@ def test_server_rendered_tiles(client, pyramid_file):
 
 
 def test_admin_performance_settings(admin, client):
-    from nd2utils import ometiff, prepare
+    from nd2utils import ometiff, perf, prepare
 
     view = admin.get("/api/admin/performance").json()
     assert view["values"]["render_mode"] == "auto"
@@ -262,8 +262,9 @@ def test_admin_performance_settings(admin, client):
     # Only administrators may change it.
     assert client.get("/api/admin/performance").status_code == 403
     assert client.put("/api/admin/performance", json={"render_mode": "browser"}).status_code == 403
-    assert admin.post("/api/admin/performance/reset").json()["values"]["render_mode"] == "auto"
-    assert ometiff._SEG_LIMIT == 192 * 1024 * 1024
+    reset = admin.post("/api/admin/performance/reset").json()
+    assert reset["values"]["render_mode"] == "auto"
+    assert ometiff._SEG_LIMIT == perf.recommended()["tile_cache_mb"] * 1024 * 1024
 
 
 def test_export_gate_limits_concurrency():

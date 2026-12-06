@@ -38,7 +38,7 @@ PYRAMID_INDEX = "levels.json"
 
 # Fallback channel colors (blue, green, red, yellow, magenta, cyan, orange, white).
 PALETTE = [
-    [40, 110, 255],
+    [0, 0, 255],
     [0, 255, 0],
     [255, 0, 0],
     [255, 255, 0],
@@ -129,8 +129,12 @@ def _parse_ome(xml: str | None, image_index: int) -> dict[str, Any]:
     """The bits of OME-XML the viewer uses. Missing or malformed XML gives an empty dict."""
     if not xml:
         return {}
+    if isinstance(xml, bytes):
+        xml = xml.decode("utf-8", errors="replace")
+    # The declaration may claim another encoding (EVOS writes "utf-16" into an ASCII tag).
+    xml = re.sub(r"^\s*<\?xml[^>]*\?>", "", xml, count=1)
     try:
-        root = ET.fromstring(xml.encode("utf-8") if isinstance(xml, str) else xml)
+        root = ET.fromstring(xml.encode("utf-8"))
     except ET.ParseError:
         return {}
     images = _children(root, "Image")
@@ -180,6 +184,194 @@ def _parse_ome(xml: str | None, image_index: int) -> dict[str, Any]:
     return out
 
 
+_JSON_COMMENT = re.compile(r"<!--\s*(\{.*\})\s*-->", re.S)
+
+
+def _hex_color(value: Any) -> list[int] | None:
+    """"#AARRGGBB" / "#RRGGBB" → [r, g, b]."""
+    text = str(value or "").strip().lstrip("#")
+    if len(text) not in (6, 8) or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+        return None
+    rgb = text[-6:]
+    return [int(rgb[i : i + 2], 16) for i in (0, 2, 4)]
+
+
+def _vendor_json(description: str) -> dict[str, Any]:
+    """JSON that some acquisition software (Thermo Fisher EVOS) appends to the OME-XML as an
+    XML comment. It carries the real pixel size, objective and channel colour."""
+    match = _JSON_COMMENT.search(description or "")
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(1))
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _primary_rgb_sample(color: Any) -> int | None:
+    if not isinstance(color, (list, tuple)) or len(color) < 3:
+        return None
+    r, g, b = int(color[0]), int(color[1]), int(color[2])
+    if r > 0 and g == 0 and b == 0:
+        return 0
+    if g > 0 and r == 0 and b == 0:
+        return 1
+    if b > 0 and r == 0 and g == 0:
+        return 2
+    return None
+
+
+def _apply_vendor(out: dict[str, Any], js: dict[str, Any]) -> None:
+    obj = js.get("ObjectiveSettings") if isinstance(js.get("ObjectiveSettings"), dict) else {}
+    mpp = _float(js.get("MicronsPerPixel"))
+    if mpp and mpp > 0:
+        out["um_x"] = out["um_y"] = mpp
+        out["um_from_vendor"] = True
+    mag = _float(obj.get("Magnification"))
+    if mag:
+        out["magnification"] = mag
+    na = _float(js.get("Objective NA")) or _float(obj.get("NumericalAperture"))
+    if na:
+        out["na"] = na
+    if obj:
+        parts = [obj.get("Manufacturer"), obj.get("DisplayName") or obj.get("PartNumber")]
+        label = " ".join(str(p) for p in parts if p)
+        optics = f"{mag:g}x" if mag else ""
+        if na:
+            optics += f"/{na:g}"
+        out["objective"] = " ".join(v for v in (label, optics) if v) or out.get("objective")
+    if js.get("Software"):
+        out["creator"] = str(js["Software"])
+    ch = js.get("ChannelSettings") if isinstance(js.get("ChannelSettings"), dict) else {}
+    epi = js.get("EpiChannelSettings") if isinstance(js.get("EpiChannelSettings"), dict) else {}
+    color = _hex_color(ch.get("Color"))
+    if color is None and epi.get("PseudoColorEnabled"):
+        color = _hex_color(epi.get("PseudoColor"))
+    emission = _float(js.get("Emission Wavelength"))
+    channels = out.setdefault("channels", [])
+    comp_props = js.get("CompositeProperties")
+    if isinstance(comp_props, dict) and comp_props:
+        id_order: list[str] = []
+        raw_ids = js.get("ChannelImageIds")
+        if isinstance(raw_ids, list):
+            for cid in raw_ids:
+                scid = str(cid)
+                if scid in comp_props and scid not in id_order:
+                    id_order.append(scid)
+        for cid in comp_props:
+            scid = str(cid)
+            if scid not in id_order:
+                id_order.append(scid)
+        existing_by_name = {
+            str(item.get("name") or "").strip().lower(): item for item in channels if isinstance(item, dict) and item.get("name")
+        }
+        merged_channels: list[dict[str, Any]] = []
+        for idx, cid in enumerate(id_order):
+            cp = comp_props.get(cid)
+            if not isinstance(cp, dict):
+                continue
+            cp_ch = cp.get("ChannelSettings") if isinstance(cp.get("ChannelSettings"), dict) else {}
+            cp_epi = cp.get("EpiChannelSettings") if isinstance(cp.get("EpiChannelSettings"), dict) else {}
+            cp_name = cp_ch.get("Name")
+            prev = None
+            if cp_name:
+                prev = existing_by_name.get(str(cp_name).strip().lower())
+            if prev is None and idx < len(channels) and isinstance(channels[idx], dict):
+                prev = channels[idx]
+            prev = prev or {}
+            cp_color = _hex_color(cp_ch.get("Color"))
+            if cp_color is None and cp_epi.get("PseudoColorEnabled"):
+                cp_color = _hex_color(cp_epi.get("PseudoColor"))
+            cp_em = _float(cp.get("Emission Wavelength"))
+            merged_channels.append(
+                {
+                    "name": cp_name or prev.get("name"),
+                    "color": cp_color or prev.get("color"),
+                    "emission_nm": cp_em or prev.get("emission_nm"),
+                    "excitation_nm": prev.get("excitation_nm"),
+                    "samples": prev.get("samples", 1),
+                }
+            )
+        if merged_channels:
+            out["channels"] = merged_channels
+            out["evos_composite"] = True
+            channels = merged_channels
+    if not channels and (ch.get("Name") or color):
+        channels.append({"name": ch.get("Name"), "color": None, "emission_nm": None, "excitation_nm": None, "samples": 1})
+    if len(channels) == 1:
+        first = channels[0]
+        first["name"] = first.get("name") or ch.get("Name")
+        if color and (not first.get("color") or first["color"] == [255, 255, 255]):
+            first["color"] = color
+        if emission and not first.get("emission_nm"):
+            first["emission_nm"] = emission
+    gid = js.get("CompositeGroupId") or js.get("compositeGroupId") or js.get("GroupId")
+    if gid and str(gid).strip():
+        out["composite_group_id"] = str(gid).strip()
+    out["vendor"] = js
+
+
+def _rgb_sample_map(samples: int, axis_c: int, ome: dict[str, Any]) -> tuple[int, ...] | None:
+    if samples not in (3, 4) or axis_c != 1:
+        return None
+    ome_channels = [ch for ch in (ome.get("channels") or []) if isinstance(ch, dict)]
+    if not (1 <= len(ome_channels) <= 3):
+        return None
+    has_primary_meta = bool(ome.get("evos_composite")) or all(ch.get("color") is not None for ch in ome_channels)
+    if not has_primary_meta:
+        return None
+    mapped: list[int] = []
+    for ch in ome_channels:
+        idx = _primary_rgb_sample(ch.get("color"))
+        if idx is None or idx in mapped:
+            return None
+        mapped.append(idx)
+    return tuple(mapped)
+
+
+def _description(tif: tifffile.TiffFile) -> str:
+    try:
+        return tif.pages.first.description or ""
+    except Exception:
+        return ""
+
+
+def _metadata(tif: tifffile.TiffFile, image_index: int) -> dict[str, Any]:
+    """OME-XML (also when tifffile does not recognise it, e.g. an XML declaration claiming
+    utf-16 in an ASCII description), plus vendor JSON appended as a comment."""
+    description = _description(tif)
+    if tif.is_ome:
+        out = _parse_ome(tif.ome_metadata, image_index)
+    elif "<OME" in description[:4096]:
+        out = _parse_ome(description, image_index)
+    else:
+        out = {}
+    pixels = out.get("pixels") or {}
+    um_x = out.get("um_x")
+    size_x = _float(pixels.get("SizeX"))
+    # Some writers put the field width in PhysicalSizeX (EVOS: 318 "µm/px" on a 2048 px image).
+    if um_x and size_x and um_x > 20 and 0.01 <= um_x / size_x <= 20:
+        out["um_x"] = um_x / size_x
+        size_y = _float(pixels.get("SizeY")) or size_x
+        out["um_y"] = (out.get("um_y") or um_x) / size_y
+    vendor = _vendor_json(description)
+    if vendor:
+        _apply_vendor(out, vendor)
+    return out
+
+
+def _palette_color(slide: "Slide") -> list[int] | None:
+    """Colour of an indexed (palette) image whose colormap is a single-hue ramp."""
+    page = slide.levels[0].pages[0] if slide.levels and slide.levels[0].pages else None
+    kf = page.keyframe if page is not None else None
+    if kf is None or kf.photometric != tifffile.PHOTOMETRIC.PALETTE or kf.colormap is None:
+        return None
+    cmap = np.asarray(kf.colormap, dtype=np.float64)
+    top = cmap[:, -1] / (257.0 if cmap.max() > 255 else 1.0)
+    return [int(round(v)) for v in top] if top.max() > 0 else None
+
+
 # --- open slides --------------------------------------------------------------
 
 
@@ -204,7 +396,9 @@ class Slide:
     levels: list[Level]
     real_levels: int
     ome: dict[str, Any]
+    sample_map: tuple[int, ...] | None = None
     lock: RLock = field(default_factory=RLock, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     @property
     def width(self) -> int:
@@ -219,6 +413,8 @@ class Slide:
 
     @property
     def n_channels(self) -> int:
+        if self.sample_map is not None:
+            return len(self.sample_map)
         return self.axis_len("C") * self.samples
 
     @property
@@ -234,6 +430,7 @@ class Slide:
 
     def close(self) -> None:
         with self.lock:
+            self._closed = True
             try:
                 self.tif.close()
             except Exception:
@@ -318,7 +515,8 @@ def _open(path: Path, cache_key: str | None) -> Slide:
         levels.sort(key=lambda lv: -lv.width)
         real = len(levels)
         levels += _virtual_levels(cache_key, n_planes)
-        ome = _parse_ome(tif.ome_metadata, index) if tif.is_ome else {}
+        ome = _metadata(tif, index)
+        axis_c = lead_shape[lead_axes.index("C")] if "C" in lead_axes else 1
         return Slide(
             path=path,
             tif=tif,
@@ -330,6 +528,7 @@ def _open(path: Path, cache_key: str | None) -> Slide:
             levels=levels,
             real_levels=real,
             ome=ome,
+            sample_map=_rgb_sample_map(samples, axis_c, ome),
         )
     except Exception:
         tif.close()
@@ -339,19 +538,45 @@ def _open(path: Path, cache_key: str | None) -> Slide:
 _OPEN: OrderedDict[str, Slide] = OrderedDict()
 _MAX_OPEN = 6
 _OPEN_LOCK = RLock()
+_PATH_LOCKS: dict[str, Lock] = {}
+
+
+def _path_lock(key: str) -> Lock:
+    with _OPEN_LOCK:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = _PATH_LOCKS[key] = Lock()
+        return lock
+
+
+def _close_slides(handles: list[Slide]) -> None:
+    for handle in handles:
+        handle.close()
 
 
 def open_slide(path: Path, cache_key: str | None = None) -> Slide:
     key = f"{path.resolve()}|{cache_key or ''}"
     with _OPEN_LOCK:
-        if key in _OPEN:
+        hit = _OPEN.get(key)
+        if hit is not None and not hit._closed:
             _OPEN.move_to_end(key)
-            return _OPEN[key]
+            return hit
+        if hit is not None:
+            _OPEN.pop(key, None)
+    with _path_lock(key):
+        with _OPEN_LOCK:
+            hit = _OPEN.get(key)
+            if hit is not None and not hit._closed:
+                _OPEN.move_to_end(key)
+                return hit
         slide = _open(path, cache_key)
-        _OPEN[key] = slide
-        while len(_OPEN) > _MAX_OPEN:
-            _, old = _OPEN.popitem(last=False)
-            old.close()
+        evicted: list[Slide] = []
+        with _OPEN_LOCK:
+            _OPEN[key] = slide
+            while len(_OPEN) > _MAX_OPEN:
+                _, old = _OPEN.popitem(last=False)
+                evicted.append(old)
+        _close_slides(evicted)
         return slide
 
 
@@ -364,10 +589,12 @@ def set_limits(*, segment_bytes: int | None = None, max_open: int | None = None)
     global _SEG_LIMIT, _MAX_OPEN, _SEG_BYTES
     if max_open is not None:
         _MAX_OPEN = max(1, int(max_open))
+        evicted: list[Slide] = []
         with _OPEN_LOCK:
             while len(_OPEN) > _MAX_OPEN:
                 _, old = _OPEN.popitem(last=False)
-                old.close()
+                evicted.append(old)
+        _close_slides(evicted)
     if segment_bytes is not None:
         _SEG_LIMIT = max(0, int(segment_bytes))
         with _SEG_LOCK:
@@ -385,8 +612,9 @@ def close_slide(path: Path) -> None:
     with _OPEN_LOCK:
         keys = [key for key in _OPEN if key.startswith(prefix)]
         handles = [_OPEN.pop(key) for key in keys]
-    for handle in handles:
-        handle.close()
+        for key in keys:
+            _PATH_LOCKS.pop(key, None)
+    _close_slides(handles)
     _drop_segments(str(path.resolve()))
 
 
@@ -394,10 +622,12 @@ def close_all() -> None:
     with _OPEN_LOCK:
         handles = list(_OPEN.values())
         _OPEN.clear()
-    for handle in handles:
-        handle.close()
+        _PATH_LOCKS.clear()
+    _close_slides(handles)
+    global _SEG_BYTES
     with _SEG_LOCK:
         _SEGMENTS.clear()
+        _SEG_BYTES = 0
 
 
 # --- decoded segment cache ----------------------------------------------------
@@ -429,9 +659,14 @@ def _segment(slide: Slide, page: Any, index: int) -> np.ndarray | None:
     if count <= 0 or offset <= 0:
         return None
     with slide.lock:
-        fh = slide.tif.filehandle
-        fh.seek(offset)
-        data = fh.read(count)
+        fh = getattr(slide.tif, "filehandle", None)
+        if not slide._closed and fh is not None and getattr(fh, "_fh", None) is not None:
+            fh.seek(offset)
+            data = fh.read(count)
+        else:
+            with slide.path.open("rb") as raw_fh:
+                raw_fh.seek(offset)
+                data = raw_fh.read(count)
     decoded, _, _ = page.keyframe.decode(data, index)
     if decoded is None:
         return None
@@ -487,7 +722,11 @@ def read_region(
 ) -> np.ndarray:
     """One channel of a rectangle at `level` (level pixel coordinates). Outside the image is 0."""
     lv = slide.levels[level]
-    c_page, sample = divmod(int(channel), slide.samples)
+    if slide.sample_map is not None:
+        c_page = 0
+        sample = slide.sample_map[int(channel)]
+    else:
+        c_page, sample = divmod(int(channel), slide.samples)
     plane = slide.plane_index(t, z, c_page)
     out = np.zeros((h, w), dtype=slide.dtype)
     if lv.arrays is not None:
@@ -597,7 +836,7 @@ def pyramid_ready(cache_key: str) -> bool:
 def _channels(slide: Slide) -> list[dict[str, Any]]:
     ome_channels = slide.ome.get("channels") or []
     n = slide.n_channels
-    rgb_like = slide.samples in (3, 4) and slide.axis_len("C") == 1
+    rgb_like = slide.samples in (3, 4) and slide.axis_len("C") == 1 and slide.sample_map is None
     data_max = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
     bits = slide.ome.get("bits")
     if bits and np.issubdtype(slide.dtype, np.integer) and 0 < bits < np.iinfo(slide.dtype).bits:
@@ -611,6 +850,8 @@ def _channels(slide: Slide) -> list[dict[str, Any]]:
         else:
             name = str(meta.get("name") or f"Channel {i + 1}")
             color = meta.get("color")
+            if n == 1 and (color is None or color == [255, 255, 255]):
+                color = _palette_color(slide) or color
         out.append(
             {
                 "index": i,
@@ -668,6 +909,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
         um_y = ome.get("um_y") or um_x
         if not um_x:
             um_x = um_y = _tiff_resolution_um(slide)
+        calibrated = bool(um_x)
         voxel = [float(um_x or 1.0), float(um_y or um_x or 1.0), float(ome.get("um_z") or 1.0)]
         sizes = {"T": slide.axis_len("T"), "Z": slide.axis_len("Z"), "C": slide.n_channels, "Y": slide.height, "X": slide.width}
         axes = [{"name": key, "size": int(value)} for key, value in sizes.items()]
@@ -696,6 +938,12 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             desc = slide.tif.pages.first.description if slide.tif.pages else ""
             if desc:
                 text_info["ImageDescription"] = desc[:65536]
+        vendor = ome.get("vendor") or {}
+        if vendor:
+            text_info["Acquisition"] = "\n".join(
+                f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value}"
+                for key, value in vendor.items()
+            )
         text_info["pyramid"] = "\n".join(
             f"L{i}: {lv['width']} × {lv['height']}  (1/{lv['downsample']:.4g})" for i, lv in enumerate(levels)
         )
@@ -716,12 +964,15 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "voxel_um": voxel,
             "objective": ome.get("objective"),
             "magnification": ome.get("magnification"),
+            "zoom": None,
+            "calibrated": calibrated,
             "na": ome.get("na"),
             "acquired": ome.get("acquired"),
-            "instrument": ome.get("instrument"),
+            "composite_group_id": ome.get("composite_group_id"),
+            "instrument": ome.get("instrument") or _tiff_make(slide),
             "software": ome.get("creator") or _tiff_software(slide),
             "bits_significant": ome.get("bits") or (int(np.iinfo(slide.dtype).bits) if np.issubdtype(slide.dtype, np.integer) else None),
-            "is_rgb": False,
+            "is_rgb": bool(slide.samples in (3, 4) and slide.axis_len("C") == 1),
             "created_at": created_at,
             "levels": [[lv["width"], lv["height"]] for lv in levels],
             "text_info": text_info,
@@ -734,6 +985,15 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
         }
     finally:
         slide.close()
+
+
+def _tiff_make(slide: Slide) -> str | None:
+    try:
+        tags = slide.tif.pages.first.tags
+        parts = [str(tags[k].value).strip() for k in ("Make", "Model") if k in tags]
+        return " ".join(p for p in parts if p) or None
+    except Exception:
+        return None
 
 
 def _tiff_software(slide: Slide) -> str | None:
@@ -753,6 +1013,14 @@ def _tiff_resolution_um(slide: Slide) -> float | None:
         per_unit = num / den if den else 0
         if per_unit <= 0:
             return None
+        # ImageJ keeps its calibration as pixels per `unit=` from the description.
+        desc = page.description or ""
+        if desc.startswith("ImageJ="):
+            match = re.search(r"^unit=(\S+)", desc, re.MULTILINE)
+            scale = {"micron": 1.0, "um": 1.0, "\u00b5m": 1.0, "µm": 1.0, "nm": 1e-3, "mm": 1e3, "cm": 1e4}.get(
+                (match.group(1) if match else "").strip().lower()
+            )
+            return scale / per_unit if scale else None
         if unit == 3:  # centimeter
             return 1e4 / per_unit
         if unit == 2 and per_unit not in (72, 96, 150, 300, 600):  # inch, not a plain dpi

@@ -26,6 +26,7 @@ export function ZoomStage({
   mediaReady = false,
   mediaLoading,
   toolbarExtra,
+  onTap,
 }: {
   src: string | null;
   alt: string;
@@ -35,6 +36,9 @@ export function ZoomStage({
   mediaReady?: boolean;
   mediaLoading?: boolean;
   toolbarExtra?: React.ReactNode;
+  /** A press without movement (not a pan): the element pressed and the release event. Lets
+   * overlays react to clicks while panning still works everywhere. */
+  onTap?: (target: Element, event: React.PointerEvent) => void;
 }) {
   const lang = useApp((s) => s.lang);
   const [zoom, setZoom] = useState(1);
@@ -45,7 +49,7 @@ export function ZoomStage({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  const drag = useRef<{ x: number; y: number; px: number; py: number; target: Element | null } | null>(null);
   const currentRef = useRef({ zoom: 1, x: 0, y: 0 });
   const targetRef = useRef({ zoom: 1, x: 0, y: 0 });
   const rafRef = useRef<number>(0);
@@ -192,9 +196,11 @@ export function ZoomStage({
     return () => cancelAnimationFrame(id);
   }, [previewReady, loadedSrc, fit]);
 
-  function endDrag() {
+  function endDrag(event?: React.PointerEvent) {
+    const start = drag.current;
     drag.current = null;
     setDragging(false);
+    if (event && start?.target && onTap && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) onTap(start.target, event);
   }
 
   useEffect(() => {
@@ -219,7 +225,7 @@ export function ZoomStage({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex min-h-11 flex-wrap items-center gap-1.5 border-b border-white/[0.07] bg-[#0b0e14]/90 px-3 py-1 text-[11px] text-white/65 backdrop-blur-md">
+      <div className="flex min-h-11 flex-wrap items-center gap-1.5 border-b border-white/[0.07] bg-[#0b0e14]/90 px-3 py-1 text-xs text-white/65 backdrop-blur-md">
         <button
           type="button"
           className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 font-medium transition-colors hover:bg-white/10 hover:text-white"
@@ -260,7 +266,7 @@ export function ZoomStage({
           aria-label={t(lang, "zoomLevel")}
           className="stage-zoom-slider hidden w-20 sm:block"
         />
-        <span className="min-w-12 text-center font-mono text-[11px] tabular-nums text-white/80">
+        <span className="min-w-12 text-center font-mono text-xs tabular-nums text-white/80">
           {Math.round(zoom * 100)}%
         </span>
         <button
@@ -300,6 +306,7 @@ export function ZoomStage({
             y: event.clientY,
             px: currentRef.current.x,
             py: currentRef.current.y,
+            target: event.target instanceof Element ? event.target : null,
           };
           setDragging(true);
         }}
@@ -313,8 +320,8 @@ export function ZoomStage({
           targetRef.current.y = nextY;
           setPan({ x: nextX, y: nextY });
         }}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
+        onPointerUp={(event) => endDrag(event)}
+        onPointerCancel={() => endDrag()}
       >
         {mediaReady && media ? (
           <div
@@ -346,14 +353,14 @@ export function ZoomStage({
             {mediaOverlay}
           </div>
         ) : (
-          <div className="flex h-full items-center justify-center px-8 text-center text-[13px] leading-5 text-white/40">
+          <div className="flex h-full items-center justify-center px-8 text-center text-base leading-5 text-white/40">
             {t(lang, src || mediaLoading ? "previewLoading" : "noneSelected")}
           </div>
         )}
 
         {previewLoading && (
           <div role="status" className="pointer-events-none absolute right-3 top-3 z-10">
-            <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/70 px-3 py-1.5 font-mono text-[11px] text-white/75 shadow-lg backdrop-blur-md">
+            <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/70 px-3 py-1.5 font-mono text-xs text-white/75 shadow-lg backdrop-blur-md">
               <span className="spinner h-3 w-3 border-white/25 border-t-[var(--accent)]" />
               {t(lang, "previewLoading")}
             </div>

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { CheckCircle, DownloadSimple, WarningCircle } from "@phosphor-icons/react";
+import { CheckCircle, DownloadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { t, type MsgKey } from "../i18n";
 import { type Task, useTasks } from "../lib/activity";
 import { jobDownloadUrl } from "../lib/api";
@@ -62,6 +62,7 @@ export function ActivityLine() {
 /** Header pill: the most important task at a glance; click for every task. */
 export function ActivityIndicator() {
   const lang = useApp((s) => s.lang);
+  const removeJobs = useApp((s) => s.removeJobs);
   const tasks = useTasks();
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -111,7 +112,7 @@ export function ActivityIndicator() {
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={`${t(lang, "actTitle")}: ${title(lead, lang)} ${status}`}
-        className={`mr-1 inline-flex h-8 max-w-[15rem] items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors ${
+        className={`mr-1 inline-flex h-8 max-w-[15rem] items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors ${
           failed
             ? "border-[color-mix(in_srgb,var(--danger)_35%,var(--line))] text-[var(--danger)]"
             : "border-[var(--line)] text-[var(--text-dim)] hover:border-[var(--accent)] hover:text-[var(--text)]"
@@ -126,7 +127,7 @@ export function ActivityIndicator() {
         )}
         <span className="hidden truncate sm:inline">{title(lead, lang)}</span>
         {status && <span className="shrink-0 font-mono tabular-nums text-[var(--text)]">{status}</span>}
-        {tasks.length > 1 && <span className="shrink-0 font-mono text-[10px] text-[var(--text-dim)]">+{tasks.length - 1}</span>}
+        {tasks.length > 1 && <span className="shrink-0 font-mono text-2xs text-[var(--text-dim)]">+{tasks.length - 1}</span>}
       </button>
 
       {open &&
@@ -138,11 +139,11 @@ export function ActivityIndicator() {
             style={{ top: pos?.top ?? 0, right: pos?.right ?? 8, visibility: pos ? "visible" : "hidden" }}
             className="liquid-glass liquid-glass--chip fade-in fixed z-[60] w-[min(22rem,calc(100vw-1rem))] bg-[var(--bg-elev)] p-1.5 shadow-[var(--shadow)]"
           >
-            <p className="px-2 pb-1 pt-1 text-[11px] font-medium text-[var(--text-dim)]">{t(lang, "actTitle")}</p>
+            <p className="px-2 pb-1 pt-1 text-xs font-medium text-[var(--text-dim)]">{t(lang, "actTitle")}</p>
             <ul className="grid gap-0.5">
               {tasks.map((task) => (
                 <li key={task.key} className="rounded-lg px-2 py-2 hover:bg-[var(--bg)]/60">
-                  <div className="flex items-center gap-2 text-[12px]">
+                  <div className="flex items-center gap-2 text-sm">
                     {isRunning(task) ? (
                       <span className="spinner h-3 w-3 border-[var(--line-strong)] border-t-[var(--accent)]" />
                     ) : task.state === "error" ? (
@@ -154,15 +155,26 @@ export function ActivityIndicator() {
                     {task.state === "done" && task.jobId ? (
                       <a
                         href={jobDownloadUrl(task.jobId)}
-                        className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                        className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
                       >
                         <DownloadSimple size={13} /> {t(lang, "download")}
                       </a>
                     ) : isRunning(task) && task.ratio != null && !task.total ? (
-                      <span className="ml-auto font-mono text-[11px] tabular-nums text-[var(--text-dim)]">{percent(task.ratio)}</span>
+                      <span className="ml-auto font-mono text-xs tabular-nums text-[var(--text-dim)]">{percent(task.ratio)}</span>
                     ) : null}
+                    {task.jobId && (
+                      <button
+                        type="button"
+                        onClick={() => void removeJobs([task.jobId!])}
+                        className={`${task.state === "done" || (isRunning(task) && task.ratio != null && !task.total) ? "" : "ml-auto"} inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-dim)] hover:bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] hover:text-[var(--danger)]`}
+                        title={t(lang, isRunning(task) ? "jobCancel" : "jobDelete")}
+                        aria-label={t(lang, isRunning(task) ? "jobCancel" : "jobDelete")}
+                      >
+                        <X size={13} weight="bold" />
+                      </button>
+                    )}
                   </div>
-                  <p className="mt-0.5 truncate pl-5 font-mono text-[10.5px] text-[var(--text-dim)]" title={detail(task, lang)}>
+                  <p className="mt-0.5 truncate pl-5 font-mono text-2xs text-[var(--text-dim)]" title={detail(task, lang)}>
                     {detail(task, lang)}
                   </p>
                   {isRunning(task) && (
@@ -180,7 +192,7 @@ export function ActivityIndicator() {
               <Link
                 to="/jobs"
                 onClick={() => setOpen(false)}
-                className="mt-1 block rounded-lg px-2 py-1.5 text-[11.5px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                className="mt-1 block rounded-lg px-2 py-1.5 text-xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
               >
                 {t(lang, "actAllJobs")}
               </Link>

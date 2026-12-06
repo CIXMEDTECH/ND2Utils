@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Link, NavLink, useNavigate } from "react-router-dom";
 import {
+  ChartBar,
   ClockCounterClockwise,
+  CopySimple,
+  FolderOpen,
   GearSix,
-  GridFour,
   Moon,
   ShieldCheck,
   SignOut,
@@ -13,17 +15,22 @@ import {
   Translate,
 } from "@phosphor-icons/react";
 import { t } from "../i18n";
+import { clientSettings, peekClientSettings } from "../lib/api";
+import { APP_VERSION } from "../lib/version";
 import { useActivityTracker } from "../lib/activity";
 import { ActivityIndicator, ActivityLine } from "./Activity";
 import { useApp } from "../store";
 import { Glass } from "./Glass";
 import { Mark } from "./Mark";
 
+// Task order: bring files in, look at them, edit, quantify, take results out.
 const nav = [
-  { to: "/workspace", key: "basic" as const, Icon: GridFour },
-  { to: "/studio", key: "studio" as const, Icon: SquaresFour },
-  { to: "/advanced", key: "advanced" as const, Icon: SlidersHorizontal },
-  { to: "/jobs", key: "jobs" as const, Icon: ClockCounterClockwise },
+  { to: "/workspace", key: "navFiles" as const, Icon: FolderOpen },
+  { to: "/advanced", key: "navView" as const, Icon: SlidersHorizontal },
+  { to: "/studio", key: "navEdit" as const, Icon: SquaresFour },
+  { to: "/analysis", key: "navAnalyze" as const, Icon: ChartBar },
+  { to: "/dedupe", key: "navDedupe" as const, Icon: CopySimple },
+  { to: "/jobs", key: "navExports" as const, Icon: ClockCounterClockwise },
   { to: "/settings", key: "settings" as const, Icon: GearSix },
 ];
 
@@ -40,6 +47,26 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
   );
   const dark = theme === "dark" || (theme === "system" && systemDark);
+  const [version, setVersion] = useState(() => peekClientSettings()?.version ?? APP_VERSION);
+  const [dupelensConfigured, setDupelensConfigured] = useState(
+    () => peekClientSettings()?.dupelens_configured ?? false,
+  );
+
+  useEffect(() => {
+    let alive = true;
+    clientSettings()
+      .then((s) => {
+        if (!alive) return;
+        if (s.version) setVersion(s.version);
+        setDupelensConfigured(Boolean(s.dupelens_configured));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const navItems = nav.filter((item) => item.to !== "/dedupe" || dupelensConfigured);
 
   useEffect(() => {
     const query = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -56,16 +83,16 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
       </a>
       <div className={`app-chrome ${dense ? "app-chrome--dense" : ""}`}>
         <Glass as="header" shape="island" className="app-header">
-          <Link to="/" className="group flex items-center gap-2.5 text-[var(--accent)]" aria-label="ND2Utils">
+          <Link to="/" className="group flex items-center gap-2.5 text-[var(--accent)]" aria-label={t(lang, "app")}>
             <Mark />
-            <span className="font-semibold tracking-[-0.025em] text-[var(--text)]">ND2Utils</span>
-            <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent)]">
-              v1.0.2
+            <span className="whitespace-nowrap font-semibold tracking-[-0.025em] text-[var(--text)]">{t(lang, "app")}</span>
+            <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-2xs font-medium text-[var(--accent)]">
+              v{version}
             </span>
           </Link>
 
           <nav className="hidden items-center gap-1 md:flex" aria-label={lang === "zh" ? "主导航" : "Primary navigation"}>
-            {nav.map(({ to, key, Icon }) => (
+            {navItems.map(({ to, key, Icon }) => (
               <NavLink key={to} to={to} className="nav-link">
                 {({ isActive }) => (
                   <>
@@ -82,7 +109,7 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
             {user && (
               <Link
                 to="/settings"
-                className="mr-1 hidden max-w-[11rem] items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-2.5 py-1 text-[11px] text-[var(--text-dim)] transition-colors hover:border-[var(--accent)]/40 hover:text-[var(--text)] sm:inline-flex"
+                className="mr-1 hidden max-w-[11rem] items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)]/60 px-2.5 py-1 text-xs text-[var(--text-dim)] transition-colors hover:border-[var(--accent)]/40 hover:text-[var(--text)] sm:inline-flex"
                 title={t(lang, "accountTitle")}
               >
                 {user.role === "admin" && <ShieldCheck size={14} weight="fill" className="shrink-0 text-[var(--accent)]" />}
@@ -97,7 +124,7 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
               title={t(lang, "switchLanguage")}
             >
               <Translate size={16} />
-              <span className="text-[12px]">{t(lang, "lang")}</span>
+              <span className="text-sm">{t(lang, "lang")}</span>
             </button>
             <button
               type="button"
@@ -127,18 +154,24 @@ export function Shell({ children, dense = false }: { children: React.ReactNode; 
       </div>
 
       {!dense && (
-        <footer className="px-6 py-9 text-center text-[12px] leading-5 text-[var(--text-dim)]">
+        <footer className="px-6 py-9 text-center text-sm leading-5 text-[var(--text-dim)]">
           {t(lang, "legal")}
         </footer>
       )}
 
-      <Glass as="nav" shape="dock" className="mobile-nav md:hidden" aria-label={lang === "zh" ? "主导航" : "Primary navigation"}>
-        {nav.map(({ to, key, Icon }) => (
+      <Glass
+        as="nav"
+        shape="dock"
+        className="mobile-nav md:hidden"
+        style={{ "--nav-count": navItems.length } as CSSProperties}
+        aria-label={lang === "zh" ? "主导航" : "Primary navigation"}
+      >
+        {navItems.map(({ to, key, Icon }) => (
           <NavLink key={to} to={to} className="mobile-nav-link">
             {({ isActive }) => (
               <>
                 <Icon size={18} weight={isActive ? "fill" : "regular"} />
-                <span className="text-[10px]">{t(lang, key)}</span>
+                <span className="text-2xs">{t(lang, key)}</span>
               </>
             )}
           </NavLink>

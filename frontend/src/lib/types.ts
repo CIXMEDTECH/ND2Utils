@@ -1,5 +1,6 @@
 export type Lang = "zh" | "en";
 export type Theme = "light" | "dark" | "system";
+export type TextSize = "normal" | "large" | "xlarge";
 
 export interface ChannelInfo {
   index: number;
@@ -47,6 +48,10 @@ export interface FileSummary {
   voxel_um: number[];
   objective: string | null;
   magnification: number | null;
+  /** Confocal scan zoom (Nikon / Leica); 1 or missing for camera images. */
+  zoom?: number | null;
+  /** False when the file carries no pixel size (no scale bar can be drawn). */
+  calibrated?: boolean | null;
   na: number | null;
   acquired: string | null;
   instrument: string | null;
@@ -62,6 +67,11 @@ export interface FileSummary {
   cropped?: boolean | null;
   /** True when modified by in-place or studio channel/crop edits. */
   edited?: boolean | null;
+  /** EVOS / vendor metadata group ID linking split channels of one field. */
+  composite_group_id?: string | null;
+  /** True when created by merging split single-channel files into a composite OME-TIFF. */
+  merged?: boolean | null;
+  merge_sources?: { id: string; name: string; channel: string }[] | null;
   orig_width?: number | null;
   orig_height?: number | null;
   crop?: {
@@ -238,6 +248,8 @@ export interface ExportTarget {
 
 export type Tool = "pan" | "probe" | "line" | "rect" | "ellipse" | "polygon";
 
+export type PlaneData = Uint8Array | Uint16Array | Float32Array;
+
 export interface PackedPlane {
   width: number;
   height: number;
@@ -247,7 +259,7 @@ export interface PackedPlane {
     color: number[];
     suggestedMin: number;
     suggestedMax: number;
-    data: Float32Array;
+    data: PlaneData;
   }[];
 }
 
@@ -299,7 +311,9 @@ export interface SlideInfo {
   version?: number;
 }
 
-export type SlideExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg";
+export type ExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg" | "original";
+
+export type SlideExportFormat = "ome-tiff" | "tiff" | "png" | "jpeg" | "original";
 
 export type RenderModeSetting = "auto" | "browser" | "server";
 
@@ -310,6 +324,7 @@ export interface PerformanceValues {
   server_tile_quality: number;
   max_open_files: number;
   prepare_workers: number;
+  analysis_workers: number;
   export_workers: number;
   raster_max_mpx: number;
   local_cache: boolean;
@@ -333,5 +348,204 @@ export interface PerformanceView {
     open_slides: number;
     exports_running: number;
     exports_waiting: number;
+    analyses_running?: number;
+    recommended?: PerformanceValues;
   };
+}
+
+export interface DupeLensConfig {
+  configured: boolean;
+  url_configured: boolean;
+  code_configured: boolean;
+  default_engine: string;
+  timeout_seconds: number;
+  url?: string;
+  code_hint?: string;
+}
+
+export interface DupeLensEngine {
+  id: string;
+  name: string;
+  version: string;
+  quota_units?: number | null;
+  available: boolean;
+  description?: string;
+}
+
+export interface DupeLensTestResult {
+  ok: boolean;
+  configured: boolean;
+  latency_ms?: number;
+  status_code?: number;
+  error_code?: string;
+  error?: string;
+  authenticated?: boolean;
+  is_admin?: boolean;
+  label?: string;
+  max_groups?: number;
+  max_images_per_group?: number;
+  task_quota?: number | null;
+  tasks_remaining?: number | null;
+  quota_exhausted?: boolean;
+  default_engine?: string;
+  default_engine_available?: boolean;
+  engines?: DupeLensEngine[];
+}
+
+export interface DedupeFileSnapshot {
+  id: string;
+  name: string;
+  folder: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  channels: ChannelInfo[];
+  acquired: string | null;
+  created_at: number | null;
+  cropped: boolean;
+  prepared_at: number | null;
+  format?: string | null;
+  exists?: boolean;
+  current_folder?: string | null;
+  current_name?: string | null;
+}
+
+export interface DedupeReview {
+  decision: "confirmed" | "excluded" | "uncertain";
+  note?: string;
+  updated_at?: number;
+}
+
+export interface DedupePairEngineEntry {
+  engine_id: string;
+  status: "high_confidence" | "needs_review";
+  score: number;
+  evidence_insufficient: boolean;
+  reason?: string | null;
+  finding_id: string;
+  overlap_fraction?: number | null;
+  used_channels: string[];
+  visuals: Record<string, string>;
+  review?: DedupeReview | null;
+}
+
+export interface DedupeFieldGroup {
+  id: string;
+  name: string;
+  folder: string;
+  file_ids: string[];
+  file_channels?: Record<string, string>;
+  channels: string[];
+  primary_file_id: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  cropped: boolean;
+  created_at: number | null;
+  acquired: string | null;
+  live_file_ids?: string[];
+  exists?: boolean;
+  current_folder?: string | null;
+}
+
+export interface DedupeGroupPreview {
+  file_count: number;
+  group_count: number;
+  multi_file_groups: number;
+  groups: {
+    id: string;
+    name: string;
+    folder: string;
+    file_count: number;
+    channels: string[];
+  }[];
+}
+
+export interface DedupePair {
+  id: string;
+  group_a_id?: string;
+  group_b_id?: string;
+  file_a_id: string;
+  file_b_id: string;
+  status: "high_confidence" | "needs_review";
+  score: number;
+  evidence_insufficient: boolean;
+  reason?: string | null;
+  finding_id: string;
+  engine_id: string;
+  overlap_fraction?: number | null;
+  used_channels: string[];
+  visuals: Record<string, string>;
+  review?: DedupeReview | null;
+  all_engines?: DedupePairEngineEntry[];
+}
+
+export interface DedupeCluster {
+  id: string;
+  group_ids?: string[];
+  recommended_keep_group?: string;
+  file_ids: string[];
+  recommended_keep: string;
+  max_status: "high_confidence" | "needs_review";
+  max_score: number;
+  pair_ids: string[];
+}
+
+export interface DedupeSummary {
+  total_files: number;
+  total_groups?: number;
+  duplicate_pairs: number;
+  high_confidence_pairs: number;
+  needs_review_pairs: number;
+  cluster_count: number;
+  high_confidence_cluster_count: number;
+  redundant_groups?: number;
+  redundant_count: number;
+  total_redundant_count: number;
+}
+
+export interface DedupeHistoryEntry {
+  id: string;
+  action: "move" | "delete";
+  target_folder?: string | null;
+  file_ids: string[];
+  skipped_file_ids: string[];
+  count: number;
+  undo?: {
+    files: { id: string; folder: string; name: string }[];
+    folders_added: string[];
+    folders_removed: string[];
+  } | null;
+  applied_at: number;
+}
+
+export interface DedupeJob {
+  id: string;
+  name: string;
+  status: "queued" | "preparing" | "uploading" | "running" | "done" | "error" | "cancelled";
+  stage: string;
+  progress: number;
+  message: string;
+  error?: string | null;
+  error_code?: string | null;
+  file_ids: string[];
+  file_count: number;
+  group_count?: number;
+  auto_group?: boolean;
+  field_groups?: Record<string, DedupeFieldGroup>;
+  file_snapshots?: Record<string, DedupeFileSnapshot>;
+  engine_ids: string[];
+  upload_mode: "channels" | "composite";
+  remote_analysis_id?: string | null;
+  remote_status?: string | null;
+  quota_reserved?: number | null;
+  tasks_remaining?: number | null;
+  warnings: string[];
+  pairs?: DedupePair[];
+  clusters?: DedupeCluster[];
+  summary: DedupeSummary;
+  dedupe_history?: DedupeHistoryEntry[];
+  created_at: number;
+  updated_at: number;
+  finished_at?: number | null;
 }

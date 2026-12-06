@@ -5,6 +5,11 @@ import type {
   BatchApplyRequest,
   CodeKind,
   CropRequest,
+  DedupeGroupPreview,
+  DedupeJob,
+  DupeLensConfig,
+  DupeLensEngine,
+  DupeLensTestResult,
   FileDetail,
   FileSummary,
   JobInfo,
@@ -87,6 +92,8 @@ export interface ServerSettings {
   local_cache_bytes: number;
   /** The signed-in user may rebuild caches from the file tree. */
   cache_rebuild: boolean;
+  dupelens_configured: boolean;
+  dupelens_engine: string;
 }
 
 export async function serverSettings(): Promise<ServerSettings> {
@@ -94,11 +101,19 @@ export async function serverSettings(): Promise<ServerSettings> {
 }
 
 let cachedSettings: Promise<ServerSettings> | null = null;
+let resolvedSettings: ServerSettings | null = null;
+
+export function peekClientSettings(): ServerSettings | null {
+  return resolvedSettings;
+}
 
 /** Server settings, fetched once per page load (refreshed after an admin changes them). */
 export function clientSettings(refresh = false): Promise<ServerSettings> {
   if (!cachedSettings || refresh) {
-    cachedSettings = serverSettings();
+    cachedSettings = serverSettings().then((next) => {
+      resolvedSettings = next;
+      return next;
+    });
     cachedSettings.catch(() => {
       cachedSettings = null;
     });
@@ -118,6 +133,12 @@ export async function updatePerformance(values: Partial<PerformanceValues>): Pro
 
 export async function resetPerformance(): Promise<PerformanceView> {
   const view = await json<PerformanceView>(await send("/api/admin/performance/reset", "POST"));
+  void clientSettings(true).catch(() => undefined);
+  return view;
+}
+
+export async function applyRecommendedPerformance(): Promise<PerformanceView> {
+  const view = await json<PerformanceView>(await send("/api/admin/performance/recommended", "POST"));
   void clientSettings(true).catch(() => undefined);
   return view;
 }
@@ -175,8 +196,29 @@ export async function adminTransfer(body: {
   );
 }
 
+let workspaceEtag: string | null = null;
+
+export function resetWorkspaceEtag() {
+  workspaceEtag = null;
+}
+
+export async function listWorkspaceIfChanged(): Promise<{ files: FileSummary[]; folders: string[] } | null> {
+  const headers: Record<string, string> = {};
+  if (workspaceEtag) headers["If-None-Match"] = workspaceEtag;
+  const res = await fetch("/api/files", { headers });
+  if (res.status === 304) return null;
+  if (!res.ok) throw await parseError(res);
+  const nextTag = res.headers.get("ETag");
+  if (nextTag) workspaceEtag = nextTag;
+  return res.json() as Promise<{ files: FileSummary[]; folders: string[] }>;
+}
+
 export async function listWorkspace(): Promise<{ files: FileSummary[]; folders: string[] }> {
-  return json(await fetch("/api/files"));
+  const res = await fetch("/api/files");
+  if (!res.ok) throw await parseError(res);
+  const nextTag = res.headers.get("ETag");
+  if (nextTag) workspaceEtag = nextTag;
+  return res.json() as Promise<{ files: FileSummary[]; folders: string[] }>;
 }
 
 export async function createFolder(path: string) {
@@ -305,7 +347,9 @@ export async function startSlideExport(
     t: number;
     z: number;
     scale_bar: boolean;
+    scale_bar_um?: number;
     jpeg_quality?: number;
+    use_file_lut?: boolean;
   },
 ): Promise<{ id: string; width: number; height: number }> {
   return json(
@@ -332,6 +376,132 @@ export async function listJobs(): Promise<JobInfo[]> {
 
 export async function getJob(id: string): Promise<JobInfo> {
   return json(await fetch(`/api/jobs/${id}`));
+}
+
+export interface MoveUndo {
+  files: { id: string; folder: string; name: string }[];
+  folders_removed: string[];
+  folders_added: string[];
+}
+
+export interface MoveResult {
+  moved: number;
+  skipped: number;
+  renamed: number;
+  replaced: number;
+  undo: MoveUndo;
+}
+
+export type MoveConflict = "skip" | "replace" | "rename";
+
+export async function moveItems(body: {
+  file_ids: string[];
+  folders: string[];
+  target_folder: string;
+  conflict?: MoveConflict;
+}): Promise<MoveResult> {
+  return json<MoveResult>(await send("/api/items/move", "POST", body));
+}
+
+export interface OrganizeGroup {
+  source: string;
+  label: string;
+  target: string;
+  count: number;
+  file_ids: string[];
+  names: string[];
+}
+
+export interface OrganizeResult {
+  groups: OrganizeGroup[];
+  files: number;
+  unchanged: number;
+  regroup: boolean;
+  folders_to_prune: string[];
+  moved?: number;
+  pruned?: string[];
+  undo?: MoveUndo;
+}
+
+export async function organizeByMagnification(body: {
+  folder: string;
+  recursive?: boolean;
+  apply?: boolean;
+  unknown_label?: string;
+  file_ids?: string[];
+  since?: number;
+  regroup?: boolean;
+}): Promise<OrganizeResult> {
+  return json(await send("/api/organize/magnification", "POST", body));
+}
+
+export interface MergeChannelMember {
+  file_id: string;
+  file_name: string;
+  key: string;
+  name: string;
+  color: number[];
+  emission_nm: number | null;
+}
+
+export interface MergeChannelGroup {
+  id: string;
+  name: string;
+  output_name: string;
+  folder: string;
+  match_reason: "metadata_group_id" | "filename_and_channel" | "prefix_and_metadata" | string;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  file_ids: string[];
+  channels: MergeChannelMember[];
+}
+
+export interface MergeChannelsResult {
+  groups: MergeChannelGroup[];
+  group_count: number;
+  source_file_count: number;
+  skipped_count: number;
+  created?: FileSummary[];
+  created_count?: number;
+  source_count?: number;
+  source_action?: "archive" | "keep" | "delete";
+  undo?: MoveUndo | null;
+}
+
+export async function mergeChannels(body: {
+  folder?: string;
+  file_ids?: string[];
+  recursive?: boolean;
+  apply?: boolean;
+  group_ids?: string[];
+  source_action?: "archive" | "keep" | "delete";
+  archive_folder?: string;
+}): Promise<MergeChannelsResult> {
+  return json(await send("/api/organize/merge-channels", "POST", body));
+}
+
+export async function undoMove(undo: MoveUndo): Promise<{ restored: number; skipped: number }> {
+  return json(await send("/api/items/undo-move", "POST", undo));
+}
+
+export function thumbUrl(file: { id: string; prepared_at?: number | null }): string {
+  return `/api/files/${file.id}/thumb?v=${file.prepared_at ?? 0}`;
+}
+
+export async function deleteJob(id: string): Promise<void> {
+  const res = await fetch(`/api/jobs/${id}`, { method: "DELETE" });
+  // Already gone (deleted in another tab, or purged): that is what the user wanted.
+  if (!res.ok && res.status !== 404) throw await parseError(res);
+}
+
+export async function clearJobs(body: { scope: "finished" | "all"; job_ids?: string[] }): Promise<string[]> {
+  const data = await json<{ deleted: string[] }>(await send("/api/jobs/clear", "POST", body));
+  return data.deleted;
+}
+
+export function fileDownloadUrl(id: string) {
+  return `/api/files/${id}/download`;
 }
 
 export function jobDownloadUrl(id: string) {
@@ -408,4 +578,834 @@ export async function projectionUrl(
   );
   if (!res.ok) throw await parseError(res);
   return URL.createObjectURL(await res.blob());
+}
+
+// --- analyses (comet assay, EdU, colocalization) ----------------------------------------
+
+export type AnalysisType = "comet" | "edu" | "coloc";
+export type TailDirection = "right" | "left" | "up" | "down";
+export type HeadMode = "auto" | "profile" | "brightest";
+export type CometThresholdMethod = "huang" | "otsu" | "li" | "triangle" | "manual";
+
+export interface CometParams {
+  channel: number | null;
+  tail: TailDirection;
+  background_correction: boolean;
+  head_mode: HeadMode;
+  min_area: number;
+  threshold_method: CometThresholdMethod;
+  threshold_offset: number;
+  threshold_value: number;
+  median_radius: number;
+  rolling_ball_factor: number;
+  opening_iterations: number;
+  max_area: number;
+  exclude_edge: boolean;
+  convexity_min: number;
+  symmetry_max: number;
+  centerline_max: number;
+  outlier_centerline: number;
+  outlier_area_sigma: number;
+}
+
+export const COMET_DEFAULTS: CometParams = {
+  channel: null,
+  tail: "right",
+  background_correction: true,
+  head_mode: "auto",
+  min_area: 400,
+  threshold_method: "huang",
+  threshold_offset: 0,
+  threshold_value: 30,
+  median_radius: 10,
+  rolling_ball_factor: 0.3,
+  opening_iterations: 3,
+  max_area: 0,
+  exclude_edge: true,
+  convexity_min: 0.85,
+  symmetry_max: 0.5,
+  centerline_max: 0.2,
+  outlier_centerline: 0.15,
+  outlier_area_sigma: 2,
+};
+
+export type EduKind = "auto" | "green" | "red" | "farred";
+export type EduCountMode = "nucleus" | "independent";
+export type SegMethod = "otsu" | "li" | "triangle" | "manual";
+export type EduMethod = "li" | "log-otsu" | "otsu" | "manual";
+
+export interface EduParams {
+  nucleus_channel: number | null;
+  edu_channel: number | null;
+  edu_kind: EduKind;
+  count_mode: EduCountMode;
+  smooth_sigma: number;
+  background_radius: number;
+  nucleus_method: SegMethod;
+  nucleus_factor: number;
+  nucleus_threshold: number;
+  split_touching: boolean;
+  split_strength: number;
+  min_area: number;
+  max_area: number;
+  exclude_border: boolean;
+  edu_method: EduMethod;
+  edu_threshold: number;
+  edu_scope: "analysis" | "image";
+  edu_seg_method: SegMethod;
+  edu_seg_factor: number;
+  edu_seg_threshold: number;
+}
+
+export const EDU_DEFAULTS: EduParams = {
+  nucleus_channel: null,
+  edu_channel: null,
+  edu_kind: "auto",
+  count_mode: "nucleus",
+  smooth_sigma: 1.5,
+  background_radius: 0,
+  nucleus_method: "otsu",
+  nucleus_factor: 1,
+  nucleus_threshold: 0,
+  split_touching: true,
+  split_strength: 2,
+  min_area: 0,
+  max_area: 0,
+  exclude_border: false,
+  edu_method: "li",
+  edu_threshold: 0,
+  edu_scope: "analysis",
+  edu_seg_method: "otsu",
+  edu_seg_factor: 1,
+  edu_seg_threshold: 0,
+};
+
+/** EdU parameters that only reclassify nuclei (no new segmentation). */
+export const EDU_CLASSIFY_KEYS = ["count_mode", "edu_method", "edu_threshold", "edu_scope"] as const;
+
+export type ColocThresholdMethod = "bisection" | "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
+export type ColocProfileScale = "raw" | "8bit" | "normalized";
+export type ColocDistanceUnit = "auto" | "um" | "px";
+export type ColocFigureFormat = "png" | "jpg" | "tiff" | "svg" | "pdf";
+export type ColocChartKind = "line_profile" | "cytofluorogram" | "ica" | "ccf" | "group_summary" | "composite";
+export type ColocTableKind = "line_profile" | "group_column" | "summary" | "ccf" | "cytofluorogram";
+
+export interface ColocParams {
+  channel_a: number | null;
+  channel_b: number | null;
+  profile_channels: number[] | null;
+  background_subtract: boolean;
+  background_radius: number;
+  threshold_method: ColocThresholdMethod;
+  threshold_a: number;
+  threshold_b: number;
+  threshold_percentile: number;
+  zero_zero_exclude: boolean;
+  compute_ccf: boolean;
+  ccf_max_shift: number;
+  compute_costes_rand: boolean;
+  costes_rand_iterations: number;
+  psf_px: number;
+  costes_block_size: number;
+  cyto_bins: number;
+  line_width: number;
+  profile_scale: ColocProfileScale;
+  um_per_px_override: number | null;
+}
+
+export const COLOC_DEFAULTS: ColocParams = {
+  channel_a: null,
+  channel_b: null,
+  profile_channels: null,
+  background_subtract: false,
+  background_radius: 0,
+  threshold_method: "bisection",
+  threshold_a: 0,
+  threshold_b: 0,
+  threshold_percentile: 50,
+  zero_zero_exclude: false,
+  compute_ccf: true,
+  ccf_max_shift: 20,
+  compute_costes_rand: false,
+  costes_rand_iterations: 100,
+  psf_px: 3,
+  costes_block_size: 0,
+  cyto_bins: 128,
+  line_width: 1,
+  profile_scale: "raw",
+  um_per_px_override: null,
+};
+
+export interface ColocMetrics {
+  pearson_r: number | null;
+  pearson_r_above: number | null;
+  pearson_r_below: number | null;
+  r2: number | null;
+  spearman_rho: number | null;
+  kendall_tau: number | null;
+  overlap_r: number | null;
+  k1: number | null;
+  k2: number | null;
+  manders_m1: number | null;
+  manders_m2: number | null;
+  manders_tm1: number | null;
+  manders_tm2: number | null;
+  icq: number | null;
+  coloc_pixels?: number;
+  coloc_area_pct: number | null;
+  a_above_pct?: number | null;
+  b_above_pct?: number | null;
+  ols_slope: number | null;
+  ols_intercept: number | null;
+  tls_slope: number | null;
+  tls_intercept: number | null;
+}
+
+export interface ColocThresholds {
+  method_requested: string;
+  method_used: string;
+  ta: number | null;
+  tb: number | null;
+  costes_converged: boolean | null;
+  r_below: number | null;
+}
+
+export interface ColocCytofluorogram {
+  bins: number;
+  a_min: number;
+  a_max: number;
+  b_min: number;
+  b_max: number;
+  max_count: number;
+  cells: [number, number, number][];
+}
+
+export interface ColocIca {
+  icq: number | null;
+  a_norm: number[];
+  b_norm: number[];
+  pdm_norm: number[];
+}
+
+export interface ColocCcf {
+  shifts_px: number[];
+  shifts_um: number[] | null;
+  r_values: (number | null)[];
+  peak_dx_px: number;
+  peak_dx_um: number | null;
+  peak_r: number | null;
+}
+
+export interface ColocRandomization {
+  r_obs: number | null;
+  r_rand_mean?: number | null;
+  r_rand_sd?: number | null;
+  costes_p?: number | null;
+  p_value: number | null;
+  jacop_pct?: number | null;
+  iterations: number;
+  block_size: number;
+  psf_px?: number;
+  hist_edges?: number[];
+  hist_counts?: number[];
+  error?: string;
+}
+
+export interface ColocWarning {
+  code: "y_intercept_high" | "negative_correlation" | "threshold_not_converged" | "saturated_pixels" | "zero_heavy_background" | string;
+  severity: "warning" | "info";
+  ratio?: number;
+  intercept?: number;
+  pct?: number;
+  pct_a?: number;
+  pct_b?: number;
+  fallback?: string;
+}
+
+export interface ColocRegionResult {
+  id?: string;
+  name?: string;
+  pixel_count: number;
+  error?: string;
+  metrics: ColocMetrics;
+  thresholds?: ColocThresholds;
+  warnings?: ColocWarning[];
+  cytofluorogram?: ColocCytofluorogram;
+  ica?: ColocIca;
+  ccf?: ColocCcf | null;
+  randomization?: ColocRandomization | null;
+}
+
+export interface ColocLine {
+  id: string;
+  name: string;
+  points: number[][];
+  line_width: number;
+  scale: ColocProfileScale;
+  smooth?: number;
+  channels: number[] | null;
+}
+
+export interface ColocRoi {
+  id: string;
+  name: string;
+  type: "rect" | "ellipse" | "polygon";
+  points: number[][];
+}
+
+export interface ColocLineProfile {
+  id: string;
+  name: string;
+  n: number;
+  length_px: number;
+  length_um: number | null;
+  line_width: number;
+  scale: ColocProfileScale;
+  smooth?: number;
+  distances_px: number[];
+  distances_um: number[] | null;
+  channels: { index: number; name: string; color: number[]; values: number[]; min: number; max: number; mean: number }[];
+  metrics: Record<string, number | null>;
+}
+
+export interface ColocPlotStyle {
+  title: string;
+  x_label: string;
+  y_label: string;
+  x_min: number | null;
+  x_max: number | null;
+  x_step: number | null;
+  y_min: number | null;
+  y_max: number | null;
+  y_step: number | null;
+  line_width: number;
+  spine_width: number;
+  tick_length: number;
+  font_size: number;
+  width_in: number;
+  height_in: number;
+  dpi: number;
+  legend_pos: "outside right" | "upper right" | "upper left" | "none";
+  font_family: "sans" | "serif";
+  distance_unit: ColocDistanceUnit;
+  show_stats: boolean;
+  transparent: boolean;
+  channel_labels: Record<string, string>;
+  channel_colors: Record<string, string>;
+}
+
+export const COLOC_PLOT_STYLE_DEFAULTS: ColocPlotStyle = {
+  title: "",
+  x_label: "",
+  y_label: "",
+  x_min: null,
+  x_max: null,
+  x_step: null,
+  y_min: null,
+  y_max: null,
+  y_step: null,
+  line_width: 1.8,
+  spine_width: 2.0,
+  tick_length: 6.0,
+  font_size: 12.0,
+  width_in: 6.2,
+  height_in: 4.2,
+  dpi: 300,
+  legend_pos: "outside right",
+  font_family: "sans",
+  distance_unit: "auto",
+  show_stats: false,
+  transparent: false,
+  channel_labels: {},
+  channel_colors: {},
+};
+
+export interface ColocResult {
+  file_id: string;
+  name: string;
+  width: number;
+  height: number;
+  um_per_px: number | null;
+  file_um_per_px?: number | null;
+  channels: ChannelBrief[];
+  channel_a: number;
+  channel_b: number;
+  profile_channels: number[];
+  global: ColocRegionResult;
+  roi_results: Record<string, ColocRegionResult>;
+  line_profiles: Record<string, ColocLineProfile>;
+  lines: ColocLine[];
+  rois: ColocRoi[];
+  plot_style: Partial<ColocPlotStyle>;
+  suggested_psf_px?: number | null;
+  error: string | null;
+  analyzed_at: number | null;
+  params?: ColocParams;
+  preview?: boolean;
+}
+
+export interface ColocSummary {
+  type: "coloc";
+  total: number;
+  groups: { group: string; n: number; metrics: Record<string, Stat>; values: Record<string, number[]> }[];
+}
+
+export interface ChannelBrief {
+  index: number;
+  name: string;
+  color: number[];
+}
+
+export interface EduCounts {
+  nuclei: number;
+  positive: number;
+  independent: number;
+  excluded: number;
+  ratio: number | null;
+  ratio_independent: number | null;
+}
+
+export interface AnalysisFile {
+  file_id: string;
+  name: string;
+  file_name?: string;
+  folder: string;
+  group: string;
+  width: number | null;
+  height: number | null;
+  channels: ChannelBrief[];
+  override: Record<string, unknown> | null;
+  analyzed?: boolean;
+  error?: string | null;
+  /** Comet: valid/outlier/invalid/deleted; EdU: see EduCounts. */
+  counts?: { valid: number; outlier: number; invalid: number; deleted: number } & Partial<EduCounts>;
+  analyzed_at?: number;
+  // EdU
+  partner?: { file_id: string; name: string; channels: ChannelBrief[] } | null;
+  threshold?: number | null;
+  // Coloc
+  coloc?: { pearson_r: number | null; manders_tm1: number | null; manders_tm2: number | null; icq: number | null; overlap_r: number | null };
+  line_count?: number;
+  roi_count?: number;
+}
+
+export interface AnalysisInfo {
+  id: string;
+  type: AnalysisType;
+  name: string;
+  params: CometParams | EduParams | ColocParams;
+  status: "idle" | "queued" | "running" | "done";
+  progress: number;
+  created_at: number;
+  updated_at: number;
+  file_count: number;
+  files: AnalysisFile[] | null;
+  // EdU
+  unpaired?: { file_id: string; name: string; reason: "no_nucleus" | "no_edu" }[];
+  pooled_thresholds?: Record<string, number | null>;
+}
+
+export interface Comet {
+  key: number;
+  num?: number;
+  status: "valid" | "outlier" | "invalid";
+  reasons: string[];
+  outline: number[][];
+  hull?: number[][];
+  head?: { cx: number; cy: number; r: number } | null;
+  metrics?: Record<string, number>;
+  profiles?: { comet: number[]; head: number[]; tail: number[] };
+}
+
+export interface CometResult {
+  file_id: string;
+  name: string;
+  width: number;
+  height: number;
+  channel: number;
+  threshold?: number;
+  comets: Comet[];
+  deleted: number[];
+  um_per_px: number | null;
+  error: string | null;
+  analyzed_at: number | null;
+  params?: CometParams;
+  preview?: boolean;
+}
+
+export interface EduNucleus {
+  key: number;
+  /** Flat [x0, y0, x1, y1, …] in image pixels. */
+  outline: number[];
+  cx: number;
+  cy: number;
+  area: number;
+  dapi: number;
+  edu: number;
+}
+
+export interface EduObject {
+  key: number;
+  outline: number[];
+  cx: number;
+  cy: number;
+  area: number;
+  mean: number;
+}
+
+export interface EduChannelMeta {
+  file_id: string;
+  file: string;
+  channel: number;
+  channel_name: string;
+  color: number[];
+}
+
+export interface EduResult {
+  file_id: string;
+  name: string;
+  width: number;
+  height: number;
+  nuclei: EduNucleus[];
+  edu_objects: EduObject[];
+  marks: Record<string, "positive" | "negative" | "excluded">;
+  edu_deleted: number[];
+  auto_thresholds: Record<string, number | null>;
+  nucleus_level: number;
+  edu_seg_level: number;
+  diameter: number;
+  median_area: number;
+  background_radius: number;
+  nucleus?: EduChannelMeta;
+  edu?: EduChannelMeta;
+  um_per_px: number | null;
+  error: string | null;
+  analyzed_at: number | null;
+  params?: EduParams;
+  preview?: boolean;
+}
+
+export interface Stat {
+  n: number;
+  mean: number | null;
+  sd: number | null;
+  sem: number | null;
+  median: number | null;
+  min: number | null;
+  max: number | null;
+}
+
+export interface AnalysisSummary {
+  total: number;
+  include_outliers: boolean;
+  groups: { group: string; metrics: Record<string, Stat>; values: Record<string, number[]> }[];
+}
+
+export interface EduGroupSummary {
+  group: string;
+  fields: number;
+  nuclei: number;
+  positive: number;
+  independent: number;
+  pooled_percent: number | null;
+  pooled_percent_independent: number | null;
+  percent: Stat;
+  percent_independent: Stat;
+  values: number[];
+  values_independent: number[];
+  names: string[];
+}
+
+export interface EduSummary {
+  type: "edu";
+  count_mode: EduCountMode;
+  groups: EduGroupSummary[];
+  threshold: number | null;
+  pooled: Record<string, number | null>;
+  total: number;
+}
+
+export interface PairingResult {
+  fields: { file_id: string; name: string; folder: string; nucleus: string; edu: string | null }[];
+  unpaired: { file_id: string; name: string; reason: "no_nucleus" | "no_edu" }[];
+}
+
+export async function listAnalyses(): Promise<AnalysisInfo[]> {
+  return (await json<{ analyses: AnalysisInfo[] }>(await fetch("/api/analyses"))).analyses;
+}
+
+export async function createAnalysis(body: {
+  name?: string;
+  type?: AnalysisType;
+  file_ids?: string[];
+  folders?: string[];
+  params?: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>;
+  run?: boolean;
+}): Promise<AnalysisInfo> {
+  return json(await send("/api/analyses", "POST", body));
+}
+
+export async function pairAnalysisFiles(body: { file_ids?: string[]; folders?: string[]; edu_kind?: EduKind }): Promise<PairingResult> {
+  return json(await send("/api/analyses/pairing", "POST", body));
+}
+
+export async function getAnalysis(id: string): Promise<AnalysisInfo> {
+  return json(await fetch(`/api/analyses/${id}`));
+}
+
+export async function updateAnalysis(
+  id: string,
+  body: Partial<{ name: string; params: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>; groups: Record<string, string>; file_ids: string[] }>,
+): Promise<AnalysisInfo> {
+  return json(await send(`/api/analyses/${id}`, "PATCH", body));
+}
+
+export async function deleteAnalysis(id: string): Promise<void> {
+  await json(await send(`/api/analyses/${id}`, "DELETE"));
+}
+
+export async function runAnalysis(id: string, fileIds?: string[]): Promise<{ queued: number }> {
+  return json(await send(`/api/analyses/${id}/run`, "POST", { file_ids: fileIds ?? null }));
+}
+
+export async function getAnalysisResult<T = CometResult>(id: string, fileId: string): Promise<T | null> {
+  const res = await fetch(`/api/analyses/${id}/results/${fileId}`);
+  if (res.status === 202) return null;
+  return json(res);
+}
+
+export const getCometResult = (id: string, fileId: string) => getAnalysisResult<CometResult>(id, fileId);
+
+/** One image analysed with draft parameters; nothing is stored. */
+export async function previewAnalysis<T = CometResult>(id: string, fileId: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  return json(
+    await fetch(`/api/analyses/${id}/preview`, {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ file_id: fileId, params }),
+      signal,
+    }),
+  );
+}
+
+export async function patchAnalysisResult(
+  id: string,
+  fileId: string,
+  body: {
+    deleted?: number[];
+    params?: Record<string, unknown>;
+    reset_params?: boolean;
+    marks?: Record<string, "positive" | "negative" | "excluded">;
+    edu_deleted?: number[];
+    lines?: ColocLine[];
+    rois?: ColocRoi[];
+    plot_style?: Partial<ColocPlotStyle>;
+  },
+): Promise<{ result?: ColocResult; queued?: number }> {
+  return json(await send(`/api/analyses/${id}/results/${fileId}`, "PATCH", body));
+}
+
+export const patchCometResult = patchAnalysisResult;
+
+export async function analysisSummary(id: string, includeOutliers: boolean): Promise<AnalysisSummary> {
+  return json(await fetch(`/api/analyses/${id}/summary?include_outliers=${includeOutliers}`));
+}
+
+export async function eduSummary(id: string): Promise<EduSummary> {
+  return json(await fetch(`/api/analyses/${id}/summary`));
+}
+
+export async function colocSummary(id: string): Promise<ColocSummary> {
+  return json(await fetch(`/api/analyses/${id}/summary`));
+}
+
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (star) {
+    try {
+      return decodeURIComponent(star[1]);
+    } catch {
+      // ignore decode error
+    }
+  }
+  const plain = /filename="([^"]+)"/i.exec(header);
+  return plain ? plain[1] : fallback;
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function exportColocFigure(
+  id: string,
+  body: {
+    chart: ColocChartKind;
+    format: ColocFigureFormat;
+    file_id?: string | null;
+    line_id?: string | null;
+    roi_id?: string | null;
+    metric?: string;
+    style?: Partial<ColocPlotStyle>;
+  },
+): Promise<string> {
+  const res = await fetch(`/api/analyses/${id}/coloc/figure`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await parseError(res);
+  const fname = filenameFromDisposition(res.headers.get("content-disposition"), `coloc_${body.chart}.${body.format}`);
+  triggerBlobDownload(await res.blob(), fname);
+  return fname;
+}
+
+export async function fetchColocTable(
+  id: string,
+  body: {
+    kind: ColocTableKind;
+    file_id?: string | null;
+    line_id?: string | null;
+    roi_id?: string | null;
+    metric?: string;
+    format?: "csv" | "tsv";
+    distance_unit?: ColocDistanceUnit;
+  },
+): Promise<{ text: string; blob: Blob; filename: string }> {
+  const res = await fetch(`/api/analyses/${id}/coloc/table`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await parseError(res);
+  const ext = body.format ?? "csv";
+  const fname = filenameFromDisposition(res.headers.get("content-disposition"), `coloc_${body.kind}.${ext}`);
+  const blob = await res.blob();
+  const text = await blob.text();
+  return { text, blob, filename: fname };
+}
+
+export async function runCostesRandomization(
+  id: string,
+  body: { file_id: string; roi_id?: string | null; iterations?: number; psf_px?: number; block_size?: number },
+): Promise<ColocRandomization> {
+  return json(await send(`/api/analyses/${id}/coloc/randomization`, "POST", body));
+}
+
+export async function batchColocLines(
+  id: string,
+  body: {
+    mode: "auto_per_image" | "copy_to_all" | "clear";
+    file_ids?: string[] | null;
+    source_file_id?: string | null;
+    line_id?: string | null;
+    selected_file_id?: string | null;
+    length_um?: number | null;
+    length_px?: number | null;
+    angle_deg?: number;
+    line_width?: number;
+    scale?: ColocProfileScale;
+    smooth?: number;
+    replace?: boolean;
+  },
+): Promise<{ updated: number; selected_result?: ColocResult | null }> {
+  return json(await send(`/api/analyses/${id}/coloc/batch-lines`, "POST", body));
+}
+
+export async function exportAnalysis(id: string): Promise<{ id: string }> {
+  return json(await send(`/api/analyses/${id}/export`, "POST"));
+}
+
+export function analysisImageUrl(
+  id: string,
+  fileId: string,
+  version: number | null | undefined,
+  opts: { role?: "nucleus" | "edu"; channel?: number | null } = {},
+): string {
+  const extra = `${opts.role ? `&role=${opts.role}` : ""}${opts.channel !== undefined && opts.channel !== null ? `&channel=${opts.channel}` : ""}`;
+  return `/api/analyses/${id}/image/${fileId}?v=${version ?? 0}${extra}`;
+}
+
+export async function getDupeLensConfig(): Promise<DupeLensConfig> {
+  return json(await fetch("/api/dupelens/config"));
+}
+
+export async function testDupeLens(): Promise<DupeLensTestResult> {
+  return json(await send("/api/dupelens/test", "POST"));
+}
+
+export async function getDupeLensEngines(): Promise<{ engines: DupeLensEngine[]; default_engine: string }> {
+  return json(await fetch("/api/dupelens/engines"));
+}
+
+export async function listDedupeJobs(): Promise<DedupeJob[]> {
+  return (await json<{ jobs: DedupeJob[] }>(await fetch("/api/dedupe"))).jobs;
+}
+
+export async function previewDedupeGroups(body: {
+  file_ids?: string[];
+  folders?: string[];
+  auto_group?: boolean;
+}): Promise<DedupeGroupPreview> {
+  return json(await send("/api/dedupe/preview", "POST", body));
+}
+
+export async function createDedupeJob(body: {
+  name?: string;
+  file_ids?: string[];
+  folders?: string[];
+  engine_ids?: string[];
+  upload_mode?: "channels" | "composite";
+  auto_group?: boolean;
+}): Promise<DedupeJob> {
+  return json(await send("/api/dedupe", "POST", body));
+}
+
+export async function getDedupeJob(id: string): Promise<DedupeJob> {
+  return json(await fetch(`/api/dedupe/${encodeURIComponent(id)}`));
+}
+
+export async function cancelDedupeJob(id: string): Promise<DedupeJob> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(id)}/cancel`, "POST"));
+}
+
+export async function deleteDedupeJob(id: string): Promise<void> {
+  await json(await send(`/api/dedupe/${encodeURIComponent(id)}`, "DELETE"));
+}
+
+export function dedupeArtifactUrl(jobId: string, artifactPath: string): string {
+  return `/api/dedupe/${encodeURIComponent(jobId)}/artifact?path=${encodeURIComponent(artifactPath)}`;
+}
+
+export function dedupeReportUrl(jobId: string): string {
+  return `/api/dedupe/${encodeURIComponent(jobId)}/report`;
+}
+
+export async function reviewDedupeFinding(
+  jobId: string,
+  findingId: string,
+  body: { decision: "confirmed" | "excluded" | "uncertain"; note?: string },
+): Promise<DedupeJob> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(jobId)}/findings/${encodeURIComponent(findingId)}/review`, "POST", body));
+}
+
+export async function applyDedupe(
+  jobId: string,
+  body: { remove_file_ids?: string[]; remove_group_ids?: string[]; action: "move" | "delete"; target_folder?: string },
+): Promise<{
+  action: "move" | "delete";
+  count: number;
+  target_folder: string | null;
+  skipped_file_ids: string[];
+  undo?: MoveUndo | null;
+  job: DedupeJob;
+}> {
+  return json(await send(`/api/dedupe/${encodeURIComponent(jobId)}/apply`, "POST", body));
 }

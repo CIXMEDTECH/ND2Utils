@@ -30,6 +30,23 @@ _LOGIN_MAX_FAILURES = 10
 
 _LOCK = RLock()
 _FAILURES: dict[str, list[float]] = {}
+# token hash -> (verified at, user record). Lets the auth middleware answer most requests
+# without reading auth.json in a worker thread. Changes to codes clear it.
+_SESSION_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SESSION_CACHE_TTL = 5.0
+
+
+def cached_session(token: str) -> dict[str, Any] | None:
+    if not token or len(token) > 256:
+        return None
+    hit = _SESSION_CACHE.get(_hash(token))
+    if hit and time.time() - hit[0] < _SESSION_CACHE_TTL:
+        return dict(hit[1])
+    return None
+
+
+def _forget_sessions() -> None:
+    _SESSION_CACHE.clear()
 
 
 class AuthError(Exception):
@@ -59,7 +76,7 @@ def _load() -> dict[str, Any]:
         data = jsoncache.read(path, lambda: {"codes": {}, "sessions": {}}, strict=True)
     except (json.JSONDecodeError, OSError):
         # Never silently start over: that would drop every code and session.
-        raise RuntimeError(f"{path} is unreadable; fix or remove it before starting ND2Utils.")
+        raise RuntimeError(f"{path} is unreadable; fix or remove it before starting Lucida.")
     if not isinstance(data, dict):
         data = {}
     data.setdefault("codes", {})
@@ -70,6 +87,8 @@ def _load() -> dict[str, Any]:
 def _save(data: dict[str, Any]) -> None:
     ensure_dirs()
     jsoncache.write(settings.auth_path, data, mode=0o600)
+    # Codes or sessions changed (disabled, deleted, regenerated…): re-verify everything.
+    _forget_sessions()
 
 
 def code_status(rec: dict[str, Any], now: float | None = None) -> str:
@@ -126,7 +145,7 @@ def ensure_admin() -> dict[str, Any]:
         data["codes"][rec["id"]] = rec
         _save(data)
     banner = "=" * 60
-    print(f"\n{banner}\n ND2Utils admin access code / 管理员授权码:\n\n    {code}\n\n{banner}\n", flush=True)
+    print(f"\n{banner}\n Lucida 明室 admin access code / 管理员授权码:\n\n    {code}\n\n{banner}\n", flush=True)
     return rec
 
 
@@ -193,12 +212,14 @@ def resolve_session(token: str | None) -> dict[str, Any] | None:
         if now - float(sess.get("last_seen_at") or 0) > _TOUCH_INTERVAL:
             sess["last_seen_at"] = now
             _save(data)
+        _SESSION_CACHE[key] = (now, dict(rec))
         return dict(rec)
 
 
 def logout(token: str | None) -> None:
     if not token:
         return
+    _SESSION_CACHE.pop(_hash(token), None)
     with _LOCK:
         data = _load()
         if data["sessions"].pop(_hash(token), None) is not None:

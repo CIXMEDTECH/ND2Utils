@@ -68,6 +68,8 @@ class IdentifySummary(BaseModel):
     voxel_um: list[float] = []
     objective: str | None = None
     magnification: float | None = None
+    zoom: float | None = None
+    calibrated: bool | None = None
     na: float | None = None
     acquired: str | None = None
     instrument: str | None = None
@@ -176,11 +178,13 @@ class ExportRequest(BaseModel):
     # Workspace folders to export recursively; resolved to file_ids by the API.
     folders: list[str] = []
     label: str | None = None
-    format: Literal["ome-tiff", "tiff", "png", "jpeg"]
+    format: Literal["ome-tiff", "tiff", "png", "jpeg", "original"]
     scope: Literal["current", "all"] = "current"
     channels_mode: Literal["composite", "split", "both"] = "composite"
     burn_lut: bool = False
     scale_bar: bool = True
+    # Force one bar length (µm) for every image of the export (a figure); None = per image.
+    scale_bar_um: float | None = None
     separate_scale_bar: bool = False
     flat_structure: bool = False
     include_metadata: bool = True
@@ -190,6 +194,8 @@ class ExportRequest(BaseModel):
     visible: list[bool] | None = None
     crops_by_file: dict[str, CropBoxSpec] | None = None
     channel_edits_by_file: dict[str, list[ChannelEdit]] | None = None
+    use_file_lut: bool = True
+    display_color_overrides: dict[str, list[int]] | None = None
 
 
 class JobInfo(BaseModel):

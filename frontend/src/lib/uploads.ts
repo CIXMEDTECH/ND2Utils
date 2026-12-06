@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { t } from "../i18n";
 import { useApp } from "../store";
-import { uploadFile } from "./api";
+import { organizeByMagnification, uploadFile } from "./api";
+import { readPref, writePref } from "./storage";
 import { detailMessage, isSupportedName, joinPath } from "./format";
 
 /** A file to upload plus its folder relative to the drop target ("" = directly into the target). */
@@ -71,6 +72,17 @@ export function fromDataTransfer(dt: DataTransfer): Promise<PendingUpload[]> {
   })();
 }
 
+const SORT_KEY = "nd2utils.sortAfterUpload";
+
+/** "Sort by magnification after import" (remembered per browser). */
+export function sortAfterUpload(): boolean {
+  return readPref(SORT_KEY) === "1";
+}
+
+export function setSortAfterUpload(value: boolean) {
+  writePref(SORT_KEY, value ? "1" : "0");
+}
+
 export const useUploads = create<UploadState>((set, get) => ({
   progress: null,
   error: null,
@@ -84,30 +96,75 @@ export const useUploads = create<UploadState>((set, get) => ({
       return null;
     }
     set({ error: null });
+    const startedAt = Date.now() / 1000 - 2;
     let lastId: string | null = null;
     let firstError: string | null = null;
-    for (let i = 0; i < files.length; i += 1) {
-      const { file, dir } = files[i];
-      const label = `${t(lang, "uploading")} ${file.name}`;
-      set({ progress: { label: `${label} (${i + 1}/${files.length})`, ratio: i / files.length } });
+    let aborted = false;
+    const CHUNK_THRESHOLD = 32 * 1024 * 1024;
+    const smallItems = files.filter((item) => item.file.size <= CHUNK_THRESHOLD);
+    const largeItems = files.filter((item) => item.file.size > CHUNK_THRESHOLD);
+    const perFileRatio = new Float64Array(files.length);
+    let completed = 0;
+    let lastReport = 0;
+    const reportProgress = (activeName: string, force = false) => {
+      const now = performance.now();
+      if (!force && now - lastReport < 250) return;
+      lastReport = now;
+      let sum = 0;
+      for (let k = 0; k < perFileRatio.length; k++) sum += perFileRatio[k];
+      set({
+        progress: {
+          label: `${t(lang, "uploading")} ${activeName} (${Math.min(completed + 1, files.length)}/${files.length})`,
+          ratio: sum / files.length,
+        },
+      });
+    };
+
+    const runOne = async (item: PendingUpload, idx: number) => {
+      if (aborted) return;
+      reportProgress(item.file.name, true);
       try {
-        const rec = await uploadFile(file, joinPath(target, dir), (ratio) => {
-          set({
-            progress: {
-              label: `${label} · ${Math.round(ratio * 100)}% (${i + 1}/${files.length})`,
-              ratio: (i + ratio) / files.length,
-            },
-          });
+        const rec = await uploadFile(item.file, joinPath(target, item.dir), (ratio) => {
+          perFileRatio[idx] = ratio;
+          reportProgress(item.file.name);
         });
+        perFileRatio[idx] = 1;
+        completed += 1;
         lastId = rec.id;
+        reportProgress(item.file.name, true);
       } catch (err) {
-        firstError ??= `${file.name}: ${detailMessage(err, lang)}`;
-        if ((err as { status?: number }).status === 401) break;
+        perFileRatio[idx] = 1;
+        completed += 1;
+        firstError ??= `${item.file.name}: ${detailMessage(err, lang)}`;
+        if ((err as { status?: number }).status === 401) aborted = true;
       }
+    };
+
+    // Small/medium files upload 3 in parallel; large chunked files run sequentially to keep memory/IO steady.
+    if (smallItems.length) {
+      let cursor = 0;
+      const concurrency = Math.min(3, smallItems.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (!aborted) {
+            const pos = cursor++;
+            if (pos >= smallItems.length) break;
+            await runOne(smallItems[pos], pos);
+          }
+        }),
+      );
+    }
+    for (let j = 0; j < largeItems.length && !aborted; j += 1) {
+      await runOne(largeItems[j], smallItems.length + j);
     }
     try {
       set({ progress: { label: t(lang, "indexing"), ratio: null } });
       const app = useApp.getState();
+      if (lastId && sortAfterUpload()) {
+        await organizeByMagnification({ folder: target, recursive: true, apply: true, since: startedAt, unknown_label: t(lang, "unknownMag") }).catch(
+          () => undefined,
+        );
+      }
       await app.refreshFiles();
       if (lastId) {
         app.select(lastId);

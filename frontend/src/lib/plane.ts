@@ -1,4 +1,5 @@
-import type { LutSetting, PackedPlane } from "./types";
+import { autoScaleUm, type Optics } from "./scalebar";
+import type { LutSetting, PackedPlane, PlaneData } from "./types";
 
 export interface PreviewLayer {
   canvas: HTMLCanvasElement;
@@ -6,6 +7,7 @@ export interface PreviewLayer {
 }
 
 const MAX_PREVIEW_EDGE = 2048;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 export function unpackPlane(buf: ArrayBuffer): PackedPlane {
   const view = new DataView(buf);
@@ -33,15 +35,13 @@ export function unpackPlane(buf: ArrayBuffer): PackedPlane {
     const suggestedMax = view.getFloat32(offset + 4, true);
     offset += 8;
     const count = width * height;
-    const data = new Float32Array(count);
+    let data: PlaneData;
     if (dtype === "u8") {
-      const src = new Uint8Array(buf, offset, count);
-      for (let p = 0; p < count; p++) data[p] = src[p];
+      data = new Uint8Array(buf, offset, count);
     } else if (dtype === "f32") {
-      data.set(new Float32Array(buf, offset, count));
+      data = offset % 4 === 0 ? new Float32Array(buf, offset, count) : new Float32Array(buf.slice(offset, offset + count * 4));
     } else {
-      const src = new Uint16Array(buf, offset, count);
-      for (let p = 0; p < count; p++) data[p] = src[p];
+      data = offset % 2 === 0 ? new Uint16Array(buf, offset, count) : new Uint16Array(buf.slice(offset, offset + count * 2));
     }
     offset += count * item;
     channels.push({
@@ -108,10 +108,38 @@ export function renderComposite(
   for (let i = 3; i < out.length; i += 4) out[i] = 255;
 }
 
-export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[]): PreviewLayer[] {
-  const previewScale = Math.min(1, MAX_PREVIEW_EDGE / Math.max(packed.width, packed.height));
+/** Per-value RGB (and packed RGBA32 on little-endian) for one integer channel. */
+function colorTables(size: number, min: number, max: number, gamma: number, brightness: number, color: number[]) {
+  const [red, green, blue] = color;
+  const span = Math.max(max - min, 1e-6);
+  const linear = Math.abs(gamma - 1) < 1e-6;
+  const inverseGamma = 1 / gamma;
+  const r = new Uint8ClampedArray(size);
+  const g = new Uint8ClampedArray(size);
+  const b = new Uint8ClampedArray(size);
+  const rgba32 = new Uint32Array(size);
+  for (let v = 0; v < size; v++) {
+    let level = (v - min) / span;
+    if (level <= 0) level = 0;
+    else if (level >= 1) level = 1;
+    else if (!linear) level = Math.pow(level, inverseGamma);
+    if (brightness !== 1 && level > 0) level = Math.min(1, level * brightness);
+    const rv = (r[v] = level * red);
+    const gv = (g[v] = level * green);
+    const bv = (b[v] = level * blue);
+    rgba32[v] = (255 << 24) | (bv << 16) | (gv << 8) | rv;
+  }
+  return { r, g, b, rgba32 };
+}
+
+export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[], maxEdge: number = MAX_PREVIEW_EDGE): PreviewLayer[] {
+  const previewScale = Math.min(1, maxEdge / Math.max(packed.width, packed.height));
   const previewWidth = Math.max(1, Math.round(packed.width * previewScale));
   const previewHeight = Math.max(1, Math.round(packed.height * previewScale));
+  const tableSize = packed.dtype === "u8" ? 256 : packed.dtype === "u16" ? 65536 : 0;
+  // Source column/row for every preview column/row (nearest neighbour), computed once.
+  const sourceX = new Uint32Array(previewWidth);
+  for (let x = 0; x < previewWidth; x++) sourceX[x] = Math.min(packed.width - 1, Math.floor(x / previewScale));
   return packed.channels.map((channel, index) => {
     const canvas = document.createElement("canvas");
     canvas.width = previewWidth;
@@ -125,47 +153,57 @@ export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[]): Pr
     const max = lut?.max ?? channel.suggestedMax;
     const gamma = lut?.gamma && lut.gamma > 0 ? lut.gamma : 1;
     const brightness = lut?.brightness !== undefined ? Math.max(0, lut.brightness) : 1;
-    const linear = Math.abs(gamma - 1) < 1e-6;
-    const unitBrightness = Math.abs(brightness - 1) < 1e-6;
-    const inverseGamma = 1 / gamma;
-    const span = Math.max(max - min, 1e-6);
-    const [red, green, blue] = lut?.color ?? channel.color;
-    if (
-      previewWidth === packed.width &&
-      previewHeight === packed.height &&
-      linear &&
-      unitBrightness &&
-      min === 0 &&
-      max === 255
-    ) {
-      const rScale = red / 255;
-      const gScale = green / 255;
-      const bScale = blue / 255;
-      const data = channel.data;
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        const offset = i * 4;
-        output[offset] = v * rScale;
-        output[offset + 1] = v * gScale;
-        output[offset + 2] = v * bScale;
-        output[offset + 3] = 255;
+    const color = lut?.color ?? channel.color;
+    const data = channel.data;
+    if (tableSize) {
+      const { r, g, b, rgba32 } = colorTables(tableSize, min, max, gamma, brightness, color);
+      const same = previewWidth === packed.width && previewHeight === packed.height;
+      if (IS_LITTLE_ENDIAN) {
+        const out32 = new Uint32Array(output.buffer);
+        for (let y = 0; y < previewHeight; y++) {
+          const rowStart = (same ? y : Math.min(packed.height - 1, Math.floor(y / previewScale))) * packed.width;
+          const outRow = y * previewWidth;
+          if (same) {
+            for (let x = 0; x < previewWidth; x++) {
+              out32[outRow + x] = rgba32[data[rowStart + x]];
+            }
+          } else {
+            for (let x = 0; x < previewWidth; x++) {
+              out32[outRow + x] = rgba32[data[rowStart + sourceX[x]]];
+            }
+          }
+        }
+      } else {
+        for (let y = 0; y < previewHeight; y++) {
+          const rowStart = (same ? y : Math.min(packed.height - 1, Math.floor(y / previewScale))) * packed.width;
+          let offset = y * previewWidth * 4;
+          for (let x = 0; x < previewWidth; x++) {
+            const v = data[rowStart + (same ? x : sourceX[x])];
+            output[offset] = r[v];
+            output[offset + 1] = g[v];
+            output[offset + 2] = b[v];
+            output[offset + 3] = 255;
+            offset += 4;
+          }
+        }
       }
       context.putImageData(image, 0, 0);
       return { canvas, name: channel.name };
     }
+    const linear = Math.abs(gamma - 1) < 1e-6;
+    const unitBrightness = Math.abs(brightness - 1) < 1e-6;
+    const inverseGamma = 1 / gamma;
+    const span = Math.max(max - min, 1e-6);
+    const [red, green, blue] = color;
     for (let y = 0; y < previewHeight; y++) {
       const sourceY = Math.min(packed.height - 1, Math.floor(y / previewScale));
       for (let x = 0; x < previewWidth; x++) {
         const pixel = y * previewWidth + x;
-        const sourceX = Math.min(packed.width - 1, Math.floor(x / previewScale));
-        const sourcePixel = sourceY * packed.width + sourceX;
-        let level = (channel.data[sourcePixel] - min) / span;
+        let level = (data[sourceY * packed.width + sourceX[x]] - min) / span;
         if (level <= 0) level = 0;
         else if (level >= 1) level = 1;
         else if (!linear) level = Math.pow(level, inverseGamma);
-        if (!unitBrightness && level > 0) {
-          level = Math.min(1, level * brightness);
-        }
+        if (!unitBrightness && level > 0) level = Math.min(1, level * brightness);
         const offset = pixel * 4;
         output[offset] = level * red;
         output[offset + 1] = level * green;
@@ -180,7 +218,7 @@ export function createPreviewLayers(packed: PackedPlane, luts: LutSetting[]): Pr
 
 function drawLabel(context: CanvasRenderingContext2D, name: string, x: number, y: number): void {
   context.save();
-  context.font = '13px "Geist Mono Variable", ui-monospace, monospace';
+  context.font = '13px "JetBrains Mono Variable", "Noto Sans SC Variable", ui-monospace, monospace';
   context.textBaseline = "top";
   const width = context.measureText(name).width;
   context.fillStyle = "rgb(8 8 10 / 0.92)";
@@ -202,22 +240,38 @@ export function niceScaleUm(umPerPixel: number, width: number): [number, number]
   return [um, width > 24 ? Math.min(px, Math.max(8, width - 24)) : px];
 }
 
-function drawScaleBar(context: CanvasRenderingContext2D, width: number, height: number, umPerPixel: number): void {
-  if (!(umPerPixel > 0)) return;
-  const [um, pixels] = niceScaleUm(umPerPixel, width);
-  const padding = Math.max(8, Math.min(16, Math.round(Math.min(width, height) * 0.04)));
+function drawScaleBar(
+  context: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  umPerPixel: number,
+  optics?: Optics,
+  lengthUm?: number | null,
+): void {
+  const fit = autoScaleUm(umPerPixel, width, optics, lengthUm);
+  if (!fit) return;
+  const [um, pixels] = fit;
+  // Grows with the image, like the exported bar (render.draw_scale_bar).
+  const font = Math.max(12, Math.round(width / 48));
+  const barH = Math.max(3, Math.round(width / 320));
+  const padding = Math.max(8, Math.min(Math.round(width / 64), Math.round(Math.min(width, height) * 0.06)));
   const x1 = width - padding;
   const x0 = x1 - pixels;
-  const y = height - padding;
-  const barY = y - 4;
+  const y1 = height - padding;
+  const barY = y1 - barH;
   context.save();
+  context.font = `${font}px "JetBrains Mono Variable", "Noto Sans SC Variable", ui-monospace, monospace`;
+  context.textBaseline = "bottom";
+  const label = `${Number(um.toPrecision(6))} µm`;
+  const textW = context.measureText(label).width;
+  const margin = Math.max(6, Math.round(font / 2));
+  const boxX0 = Math.min(x0, x1 - textW) - margin;
+  const textBottom = barY - Math.max(3, Math.round(font / 4));
   context.fillStyle = "rgb(8 10 14 / 0.88)";
-  context.fillRect(x0 - 6, barY - 18, pixels + 12, 25);
+  context.fillRect(boxX0, textBottom - font - margin / 2, x1 + margin - boxX0, y1 + margin / 2 - (textBottom - font - margin / 2));
   context.fillStyle = "rgb(240 244 248)";
-  context.fillRect(x0, barY, pixels, 3);
-  context.font = '12px "Geist Mono Variable", ui-monospace, monospace';
-  context.textBaseline = "top";
-  context.fillText(`${Number(um.toPrecision(6))} µm`, x0, barY - 16);
+  context.fillRect(x0, barY, pixels, barH);
+  context.fillText(label, x0, textBottom);
   context.restore();
 }
 
@@ -230,6 +284,9 @@ export function drawPreview(
     scaleBar: boolean;
     visible: boolean[];
     umPerPixel: number;
+    optics?: Optics;
+    /** Force this bar length (one length for a whole Studio project). */
+    scaleUm?: number | null;
   },
 ): void {
   const active = layers
@@ -267,7 +324,7 @@ export function drawPreview(
   }
   if (options.scaleBar) {
     const scaledUmPerPixel = options.umPerPixel * (source.width / previewWidth);
-    drawScaleBar(context, width, height, scaledUmPerPixel);
+    drawScaleBar(context, width, height, scaledUmPerPixel, options.optics, options.scaleUm);
   }
 }
 
@@ -280,6 +337,8 @@ export function drawCroppedPreview(
     scaleBar: boolean;
     visible: boolean[];
     umPerPixel: number;
+    optics?: Optics;
+    scaleUm?: number | null;
   },
 ): void {
   const active = layers
@@ -312,12 +371,18 @@ export function drawCroppedPreview(
 
   if (options.scaleBar && options.umPerPixel > 0) {
     const croppedUmPerPx = options.umPerPixel * (crop.w / sw);
-    drawScaleBar(context, sw, sh, croppedUmPerPx);
+    drawScaleBar(context, sw, sh, croppedUmPerPx, options.optics, options.scaleUm);
   }
 }
 
-export function histogram(data: Float32Array, bins = 128, hi?: number): number[] {
-  const max = hi ?? Math.max(1, data.reduce((a, b) => (b > a ? b : a), 0));
+export function histogram(data: PlaneData, bins = 128, hi?: number): number[] {
+  let max = hi ?? 1;
+  if (hi === undefined) {
+    max = 1;
+    for (let i = 0; i < data.length; i++) {
+      if (data[i] > max) max = data[i];
+    }
+  }
   const counts = new Array(bins).fill(0);
   const scale = (bins - 1) / max;
   for (let i = 0; i < data.length; i++) {

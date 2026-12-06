@@ -6,7 +6,15 @@ services:
     environment:
       ND2UTILS_BIND_HOST: "0.0.0.0"
       ND2UTILS_MAX_UPLOAD_BYTES: "8589934592"
+      ND2UTILS_IN_MEMORY_LIMIT_BYTES: "1073741824"
       ND2UTILS_TTL_HOURS: "24"
+      # DupeLens image deduplication service (optional; leave URL/CODE empty to disable)
+      # Example: http://dupelens:8080 (same Docker network) or http://host.docker.internal:8282
+      ND2UTILS_DUPELENS_URL: "${ND2UTILS_DUPELENS_URL:-}"
+      ND2UTILS_DUPELENS_CODE: "${ND2UTILS_DUPELENS_CODE:-}"
+      ND2UTILS_DUPELENS_ENGINE: "${ND2UTILS_DUPELENS_ENGINE:-dupelens-scientific}"
+      ND2UTILS_DUPELENS_TIMEOUT_SECONDS: "${ND2UTILS_DUPELENS_TIMEOUT_SECONDS:-600}"
+    shm_size: "1g"
     volumes:
       - ./data:/data
     restart: unless-stopped

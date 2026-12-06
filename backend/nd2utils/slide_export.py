@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -20,10 +21,12 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from nd2utils.config import settings
+from nd2utils.export_jobs import _link_or_copy, resolve_original_file
 from nd2utils.models import LutSetting
 from nd2utils.ometiff import TILE, Slide, iter_tiles, open_slide, read_region
 from nd2utils.render import _font, apply_lut, nice_scale_um
-from nd2utils.store import get_file_detail, get_owned_job, source_path, upsert_job
+from nd2utils.scalebar import auto_scale_um
+from nd2utils.store import JobCancelled, get_file_detail, get_owned_job, job_cancelled, source_path, upsert_job
 
 
 def max_raster_pixels() -> int:
@@ -32,7 +35,7 @@ def max_raster_pixels() -> int:
     return int(perf.value("raster_max_mpx")) * 1_000_000
 
 MAX_JPEG_EDGE = 65_500
-SlideFormat = Literal["ome-tiff", "tiff", "png", "jpeg"]
+SlideFormat = Literal["ome-tiff", "tiff", "png", "jpeg", "original"]
 
 
 class SlideExportRequest(BaseModel):
@@ -49,6 +52,7 @@ class SlideExportRequest(BaseModel):
     scale_bar: bool = True
     jpeg_quality: int = Field(default=92, ge=40, le=100)
     pyramid: bool = True
+    use_file_lut: bool = True
 
 
 class ExportPlan(BaseModel):
@@ -69,6 +73,18 @@ class SlideExportError(ValueError):
 
 
 def plan(slide: Slide, req: SlideExportRequest, voxel_um: list[float] | None) -> ExportPlan:
+    if req.format == "original":
+        um = float(voxel_um[0]) if voxel_um and voxel_um[0] else None
+        return ExportPlan(
+            level=0,
+            x=0,
+            y=0,
+            width=slide.width,
+            height=slide.height,
+            downsample=1.0,
+            channels=list(range(slide.n_channels)),
+            um_per_px=um,
+        )
     if not 0 <= req.level < len(slide.levels):
         raise SlideExportError("Resolution level out of range.", "bad_level")
     channels = list(dict.fromkeys(req.channels)) or list(range(slide.n_channels))
@@ -143,11 +159,13 @@ class Compositor:
         return (acc * 255.0 + 0.5).astype(np.uint8)
 
 
-def _scale_bar_patch(width: int, height: int, um_per_px: float | None) -> tuple[int, int, np.ndarray] | None:
+def _scale_bar_patch(
+    width: int, height: int, um_per_px: float | None, magnification: float | None = None
+) -> tuple[int, int, np.ndarray] | None:
     """The scale bar box for the bottom-right corner, as (x, y, RGBA patch). Same look as render.draw_scale_bar."""
     if not um_per_px or width < 64 or height < 48:
         return None
-    um, px = nice_scale_um(um_per_px, width)
+    um, px = auto_scale_um(um_per_px, width, magnification) or nice_scale_um(um_per_px, width)
     pad = 16
     patch_w = min(px + pad + 12, width)
     patch_h = 44
@@ -159,7 +177,7 @@ def _scale_bar_patch(width: int, height: int, um_per_px: float | None) -> tuple[
     y0 = y - 4
     draw.rectangle([x0 - 6, y0 - 18, x1 + 6, y + 4], fill=(8, 8, 10, 255))
     draw.rectangle([x0, y0, x1, y0 + 3], fill=(240, 244, 248, 255))
-    draw.text((x0, y0 - 16), f"{um:g} um", fill=(240, 244, 248, 255), font=_font(12))
+    draw.text((x0, y0 - 16), f"{um:g} µm", fill=(240, 244, 248, 255), font=_font(12))
     return width - patch_w, height - patch_h, np.asarray(img)
 
 
@@ -295,14 +313,35 @@ def _composite_tiles(slide: Slide, p: ExportPlan, req: SlideExportRequest, compo
                 progress(done / total)
 
 
+def _native_slide_luts(slide: Slide, meta: dict[str, Any], req_luts: list[LutSetting]) -> list[LutSetting]:
+    channels = meta.get("channels") or []
+    bits_sig = meta.get("bits_significant")
+    dtype_max = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
+    fallback_max = float(2 ** int(bits_sig) - 1) if bits_sig else dtype_max
+    out: list[LutSetting] = []
+    for c in range(slide.n_channels):
+        ch = channels[c] if c < len(channels) else {}
+        lo = float(ch["lut_min"]) if ch.get("lut_min") is not None else 0.0
+        smax = ch.get("suggested_max")
+        data_max = float(smax) if smax is not None and float(smax) > 0 else fallback_max
+        fmax = ch.get("lut_max")
+        hi = float(fmax) if fmax is not None and float(fmax) > lo else max(data_max, lo + 1.0)
+        gamma = float(ch.get("lut_gamma") or 1.0)
+        color = list(ch.get("color") or [255, 255, 255])
+        vis = req_luts[c].visible if c < len(req_luts) else bool(ch.get("visible", True))
+        out.append(LutSetting(min=lo, max=hi, gamma=gamma, visible=vis, color=color))
+    return out
+
+
 def write_composite(slide: Slide, p: ExportPlan, req: SlideExportRequest, meta: dict[str, Any], dest: Path, progress) -> None:
     colors = [c.get("color") or [255, 255, 255] for c in meta.get("channels") or []]
-    shown = [c for c in p.channels if not (c < len(req.luts) and not req.luts[c].visible)]
+    luts = _native_slide_luts(slide, meta, req.luts) if req.use_file_lut else req.luts
+    shown = [c for c in p.channels if not (c < len(luts) and not luts[c].visible)]
     if not shown:
         raise SlideExportError("Nothing to export: all channels are hidden.", "empty")
     p = p.model_copy(update={"channels": shown})
-    compose = Compositor(slide, shown, req.luts, colors)
-    patch = _scale_bar_patch(p.width, p.height, p.um_per_px) if req.scale_bar else None
+    compose = Compositor(slide, shown, luts, colors)
+    patch = _scale_bar_patch(p.width, p.height, p.um_per_px, meta.get("magnification")) if req.scale_bar else None
     if req.format == "tiff":
         resolution = (1e4 / p.um_per_px, 1e4 / p.um_per_px) if p.um_per_px else None
         with tifffile.TiffWriter(dest, bigtiff=p.width * p.height * 3 > 2**31) as tif:
@@ -361,7 +400,11 @@ def output_name(meta: dict[str, Any], p: ExportPlan, req: SlideExportRequest, fu
 
 
 def run_slide_export(job_id: str, file_id: str, req: SlideExportRequest, owner_id: str) -> None:
-    rec = get_owned_job(job_id, owner_id) or {}
+    if job_cancelled(job_id):
+        return  # deleted while it was queued
+    rec = get_owned_job(job_id, owner_id)
+    if rec is None:
+        return
     rec.update({"status": "running", "progress": 0.01, "message": "Preparing export"})
     upsert_job(rec)
     dest: Path | None = None
@@ -369,11 +412,26 @@ def run_slide_export(job_id: str, file_id: str, req: SlideExportRequest, owner_i
         meta = get_file_detail(file_id, owner_id)
         if not meta:
             raise FileNotFoundError("File not found.")
+        folder = settings.exports_dir / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        if req.format == "original":
+            src_path, orig_name, _ = resolve_original_file(file_id, meta)
+            dest = folder / orig_name
+            _link_or_copy(src_path, dest)
+            rec.update(
+                {
+                    "status": "done",
+                    "progress": 1.0,
+                    "message": "Export complete",
+                    "download_name": orig_name,
+                    "zip_path": str(dest),
+                }
+            )
+            upsert_job(rec)
+            return
         slide = open_slide(source_path(file_id), file_id)
         p = plan(slide, req, meta.get("voxel_um"))
         name = output_name(meta, p, req, full=req.region is None)
-        folder = settings.exports_dir / job_id
-        folder.mkdir(parents=True, exist_ok=True)
         dest = folder / name
         last = [0.0]
 
@@ -400,6 +458,10 @@ def run_slide_export(job_id: str, file_id: str, req: SlideExportRequest, owner_i
             }
         )
         upsert_job(rec)
+    except JobCancelled:
+        if dest is not None:
+            dest.unlink(missing_ok=True)
+        shutil.rmtree(settings.exports_dir / job_id, ignore_errors=True)
     except Exception as exc:
         if dest is not None:
             dest.unlink(missing_ok=True)

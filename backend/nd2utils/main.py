@@ -5,23 +5,28 @@ import gzip
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import time
 import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any, Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile
+import anyio
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from nd2utils import __version__, auth, lifio, ometiff, perf, prepare, slide_render
+from nd2utils import __version__, analyses, auth, dupelens, lifio, merge_channels, naming, ometiff, perf, prepare, slide_render
 from nd2utils.config import ensure_dirs, repo_root, settings
-from nd2utils.export_jobs import _write_ome_tiff, new_job_id, run_export
+from nd2utils.export_jobs import _write_ome_tiff, new_job_id, resolve_original_file, run_export
 from nd2utils.models import (
     BatchApplyRequest,
     BatchItemApply,
@@ -86,6 +91,7 @@ from nd2utils.store import (
     migrate_index,
     normalize_filename,
     normalize_folder,
+    prune_empty_folders,
     purge_expired,
     remove_file_data,
     rename_folder,
@@ -96,6 +102,13 @@ from nd2utils.store import (
     upsert_file,
     upsert_files,
     upsert_job,
+    fail_interrupted_jobs,
+    move_items,
+    undo_move,
+    delete_jobs,
+    workspace_etag,
+    workspace_snapshot,
+    JobCancelled,
     workspace_usage,
 )
 
@@ -118,23 +131,118 @@ async def _purge_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Sync routes, auth lookups and file reads share this pool; scale with container CPUs.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = max(128, (perf._container_cpu_count() or 4) * 16)
     ensure_dirs()
     auth.ensure_admin()
     migrate_index()
     perf.apply()
     purge_expired()
+    # Jobs that were queued or running when the server stopped will never finish.
+    fail_interrupted_jobs()
+    analyses.reset_interrupted()
+    dupelens.fail_interrupted()
     # Files imported before background preparation existed (or interrupted by a restart).
     prepare.schedule_missing()
+    # Optics fields added in 1.1 (zoom, calibrated) and the better TIFF metadata reader: bring
+    # older records up to date in the background.
+    asyncio.get_running_loop().run_in_executor(None, prepare.backfill_metadata)
     task = asyncio.create_task(_purge_loop())
     yield
     task.cancel()
     prepare.shutdown()
+    analyses.shutdown()
+    dupelens.shutdown()
     close_all()
     ometiff.close_all()
 
 
+class _CompressibleGZipMiddleware:
+    """Compress eligible text/JSON responses >= 1024 B without touching binary/pre-gzipped streams."""
+
+    _PREFIXES = ("application/json", "text/", "application/javascript", "image/svg+xml")
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 4):
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        accept = ""
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"accept-encoding":
+                accept = v.decode("latin-1").lower()
+                break
+        if "gzip" not in accept:
+            await self.app(scope, receive, send)
+            return
+
+        start_message = None
+        should_gzip = False
+        chunks: list[bytes] = []
+
+        async def send_wrapper(message):
+            nonlocal start_message, should_gzip
+            mtype = message["type"]
+            if mtype == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", [])]
+                ctype = ""
+                has_enc = False
+                for k, v in headers:
+                    kl = k.lower()
+                    if kl == b"content-type":
+                        ctype = v.decode("latin-1").lower().split(";")[0].strip()
+                    elif kl == b"content-encoding":
+                        has_enc = True
+                status = message.get("status", 200)
+                if (
+                    not has_enc
+                    and status not in (204, 304)
+                    and ctype != "text/event-stream"
+                    and any(ctype.startswith(p) for p in self._PREFIXES)
+                ):
+                    should_gzip = True
+                    start_message = message
+                    return
+                await send(message)
+                return
+
+            if mtype == "http.response.body":
+                if not should_gzip:
+                    await send(message)
+                    return
+                body = message.get("body", b"")
+                more = bool(message.get("more_body", False))
+                chunks.append(body)
+                if more:
+                    return
+                full = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+                raw_headers = list(start_message.get("headers", []))
+                if len(full) >= self.minimum_size:
+                    compressed = gzip.compress(full, compresslevel=self.compresslevel)
+                    headers = [(k, v) for k, v in raw_headers if k.lower() != b"content-length"]
+                    headers.append((b"content-encoding", b"gzip"))
+                    headers.append((b"content-length", str(len(compressed)).encode("ascii")))
+                    if not any(k.lower() == b"vary" for k, _ in headers):
+                        headers.append((b"vary", b"Accept-Encoding"))
+                    start_message["headers"] = headers
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": compressed, "more_body": False})
+                else:
+                    await send(start_message)
+                    await send({"type": "http.response.body", "body": full, "more_body": False})
+                return
+
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 app = FastAPI(
-    title="ND2Utils",
+    title="Lucida",
     version=__version__,
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -142,6 +250,7 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 
+app.add_middleware(_CompressibleGZipMiddleware, minimum_size=1024, compresslevel=4)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -166,7 +275,12 @@ def _unauthorized() -> JSONResponse:
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     token = request.cookies.get(SESSION_COOKIE)
-    user = await run_in_threadpool(auth.resolve_session, token) if token else None
+    user = None
+    if token:
+        # Recently verified sessions are answered from memory, without a thread hop.
+        user = auth.cached_session(token)
+        if user is None:
+            user = await run_in_threadpool(auth.resolve_session, token)
     request.state.user = user
     path = request.url.path
     if path.startswith("/api/") and path not in _PUBLIC_API and user is None:
@@ -268,10 +382,12 @@ def _source_name(raw: str | None) -> str:
 
 def _identify(path: Path, file_id: str, name: str, size: int, created: float) -> dict[str, Any]:
     if ometiff.is_tiff_name(name):
-        return ometiff.identify_path(path, file_id, name, size, created)
-    rec = identify_path(path, file_id, name, size, created)
-    rec["format"] = "nd2"
-    return rec
+        rec = ometiff.identify_path(path, file_id, name, size, created)
+    else:
+        rec = identify_path(path, file_id, name, size, created)
+        rec["format"] = "nd2"
+    rec["meta_rev"] = prepare.META_REV
+    return naming.enrich(rec)
 
 
 def _ingest_file(
@@ -516,6 +632,8 @@ def get_settings(user: CurrentUser) -> dict[str, Any]:
         "local_cache_auto": values["local_cache"] and values["local_cache_auto"],
         "local_cache_bytes": values["local_cache_mb"] * 1024 * 1024,
         "cache_rebuild": _may_rebuild(user),
+        "dupelens_configured": dupelens.is_configured(),
+        "dupelens_engine": settings.dupelens_engine,
     }
 
 
@@ -546,10 +664,27 @@ def api_admin_reset_performance(_admin: AdminUser) -> dict[str, Any]:
     return _performance_view()
 
 
+@app.post("/api/admin/performance/recommended")
+def api_admin_recommended_performance(_admin: AdminUser) -> dict[str, Any]:
+    perf.apply_recommended()
+    return _performance_view()
+
+
 def _gated(job, *args) -> None:
     """Run an export job once the export gate (Settings → Performance) lets it."""
-    with perf.export_slot():
-        job(*args)
+    try:
+        with perf.export_slot():
+            job(*args)
+    except JobCancelled:
+        pass  # deleted by its owner
+    except Exception:  # the job records its own error; keep the worker alive
+        log.exception("Export job failed")
+
+
+def _submit_export(job, *args) -> None:
+    # A dedicated pool, not the request thread pool: queued jobs wait on the export gate
+    # without holding threads that requests need.
+    perf.export_executor().submit(_gated, job, *args)
 
 
 # --- admin: access codes ----------------------------------------------------
@@ -661,22 +796,51 @@ def api_admin_transfer(body: TransferBody, _admin: AdminUser) -> dict[str, Any]:
 _SUMMARY_KEYS = (
     "id", "name", "folder", "format", "levels", "size_bytes", "status", "error", "version", "dtype",
     "shape", "axes", "width", "height", "channels", "voxel_um",
-    "objective", "magnification", "na", "acquired", "instrument",
+    "objective", "magnification", "zoom", "calibrated", "na", "acquired", "instrument",
     "software", "bits_significant", "is_rgb", "created_at", "prepare", "prepared_at",
     "cropped", "crop", "edited", "edits", "orig_width", "orig_height",
+    "composite_group_id", "merged", "merge_sources",
 )
 
 
+_LISTING_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_LISTING_LOCK = Lock()
+
+
 def _workspace_listing(owner_id: str) -> dict[str, Any]:
-    files = [{k: rec.get(k) for k in _SUMMARY_KEYS} for rec in list_files(owner_id)]
+    raw_files, folders = workspace_snapshot(owner_id)
+    files = [{k: rec.get(k) for k in _SUMMARY_KEYS} for rec in raw_files]
     for item in files:
         item["folder"] = item.get("folder") or ""
-    return {"files": files, "folders": list_folders(owner_id)}
+    return {"files": files, "folders": folders}
+
+
+def _workspace_listing_bytes(owner_id: str, etag: str) -> bytes:
+    key = (owner_id, etag)
+    with _LISTING_LOCK:
+        hit = _LISTING_CACHE.get(key)
+        if hit is not None:
+            _LISTING_CACHE.move_to_end(key)
+            return hit
+    payload = json.dumps(_workspace_listing(owner_id), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _LISTING_LOCK:
+        _LISTING_CACHE[key] = payload
+        while len(_LISTING_CACHE) > 16:
+            _LISTING_CACHE.popitem(last=False)
+    return payload
 
 
 @app.get("/api/files")
-def api_list_files(owner_id: Owner) -> dict[str, Any]:
-    return _workspace_listing(owner_id)
+def api_list_files(request: Request, owner_id: Owner) -> Response:
+    etag = workspace_etag(owner_id)
+    inm = request.headers.get("if-none-match")
+    if inm:
+        bare_etag = etag.removeprefix("W/")
+        candidates = {part.strip().removeprefix("W/") for part in inm.split(",")}
+        if bare_etag in candidates or "*" in candidates:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
+    body = _workspace_listing_bytes(owner_id, etag)
+    return Response(content=body, media_type="application/json", headers={"ETag": etag, "Cache-Control": "no-store"})
 
 
 @app.post("/api/folders")
@@ -712,26 +876,232 @@ def api_delete_folder(body: FolderBody, owner_id: Owner) -> dict[str, Any]:
     return {"path": folder, "removed_files": removed}
 
 
-@app.post("/api/files")
-async def api_upload(owner_id: Owner, folder: str = "", file: UploadFile = File(...)) -> dict[str, Any]:
-    name = _source_name(file.filename)
-    target = _folder_arg(folder)
-    tmp = settings.staging_dir / f"{uuid.uuid4().hex}.nd2"
-    tmp.parent.mkdir(parents=True, exist_ok=True)
+def _copy_upload(src: Any, dest: Path) -> int:
+    """Copy a spooled upload to `dest`, enforcing the size limit (runs in a worker thread)."""
     size = 0
-    with tmp.open("wb") as fh:
+    with dest.open("wb") as fh:
         while True:
-            chunk = await file.read(8 * 1024 * 1024)
+            chunk = src.read(8 * 1024 * 1024)
             if not chunk:
                 break
             size += len(chunk)
             if size > settings.max_upload_bytes:
-                fh.close()
-                tmp.unlink(missing_ok=True)
                 raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File exceeds upload limit."})
             fh.write(chunk)
+    return size
+
+
+# Plain `def` routes: the disk writes and parsing run in the thread pool, never on the
+# event loop, so a large upload cannot stall every other request.
+class MoveBody(BaseModel):
+    file_ids: list[str] = []
+    folders: list[str] = []
+    target_folder: str = ""
+    conflict: Literal["skip", "replace", "rename"] = "skip"
+
+
+@app.post("/api/items/move")
+def api_move_items(body: MoveBody, owner_id: Owner) -> dict[str, Any]:
+    """Move files and folders inside the workspace (drag and drop, cut/paste, "Move to…")."""
+    if not body.file_ids and not body.folders:
+        raise HTTPException(status_code=400, detail={"code": "empty", "message": "Select files or folders first."})
     try:
-        rec = await run_in_threadpool(_ingest_file, tmp, name, owner_id, size, target)
+        return move_items(
+            owner_id,
+            file_ids=body.file_ids,
+            folders=body.folders,
+            target_folder=_folder_arg(body.target_folder),
+            conflict=body.conflict,
+        )
+    except PathError as exc:
+        raise _bad_path(exc) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "File or folder not found."}) from exc
+
+
+class OrganizeBody(BaseModel):
+    folder: str = ""
+    recursive: bool = True
+    apply: bool = False
+    unknown_label: str = "未知倍镜"
+    # Only these files, or only files imported since this time (seconds); None = all.
+    file_ids: list[str] | None = None
+    since: float | None = None
+    # Sort again from scratch: files already in magnification folders are taken out of them
+    # and placed by their current label (subfolders included; other folders are kept).
+    regroup: bool = False
+
+
+_MAG_FOLDER = re.compile(r"^\d+(?:\.\d+)?x(?: zoom\d+(?:\.\d+)?)?$", re.I)
+UNKNOWN_MAG_LABELS = ("未知倍镜", "unknown magnification", "unknown")
+
+
+def is_mag_folder(name: str, unknown: str = "") -> bool:
+    """A folder made by "sort by magnification": "100x", "60x zoom1.21", or the unknown label."""
+    name = name.strip()
+    return bool(_MAG_FOLDER.match(name)) or name.lower() in {u.lower() for u in (*UNKNOWN_MAG_LABELS, unknown) if u}
+
+
+def regroup_base(folder: str, root: str, unknown: str) -> str:
+    """The folder without its trailing magnification folders, never above `root`."""
+    parts = folder.split("/") if folder else []
+    floor = len(root.split("/")) if root else 0
+    while len(parts) > floor and is_mag_folder(parts[-1], unknown):
+        parts.pop()
+    return "/".join(parts)
+
+
+def magnification_label(rec: dict[str, Any], unknown: str) -> str:
+    """Folder name for a file's optics: "100x", or "100x zoom3" for a zoomed confocal scan."""
+    mag = rec.get("magnification")
+    if not mag:
+        return unknown
+    label = f"{float(mag):g}x"
+    zoom = rec.get("zoom")
+    if zoom and abs(float(zoom) - 1.0) > 0.05:
+        label += f" zoom{round(float(zoom), 2):g}"
+    return label
+
+
+@app.post("/api/organize/magnification")
+def api_organize_by_magnification(body: OrganizeBody, owner_id: Owner) -> dict[str, Any]:
+    """Sort the files of a folder into one subfolder per objective (and confocal zoom).
+
+    Each file goes into a subfolder of the folder it is in now. `apply=false` returns only the
+    plan (for the preview dialog); files already in a folder of their label are left alone."""
+    root = _folder_arg(body.folder)
+    if root and root not in list_folders(owner_id):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Folder not found."})
+    unknown = (body.unknown_label or "unknown").strip()[:60] or "unknown"
+    recursive = body.recursive or body.regroup
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    only = set(body.file_ids) if body.file_ids is not None else None
+    unchanged = 0
+    prune: set[str] = set()
+    for rec in list_files(owner_id):
+        if only is not None and rec["id"] not in only:
+            continue
+        if body.since is not None and float(rec.get("created_at") or 0) < body.since:
+            continue
+        folder = rec.get("folder") or ""
+        if recursive:
+            if root and folder != root and not folder.startswith(root + "/"):
+                continue
+        elif folder != root:
+            continue
+        label = magnification_label(rec, unknown)
+        if body.regroup:
+            base = regroup_base(folder, root, unknown)
+            target = "/".join(p for p in (base, label) if p)
+            if folder == target:
+                unchanged += 1
+                continue
+            # The magnification folders the file leaves (removed afterwards if empty).
+            parts = folder.split("/")
+            for depth in range(len(base.split("/")) if base else 0, len(parts)):
+                prune.add("/".join(parts[: depth + 1]))
+        else:
+            if folder.rsplit("/", 1)[-1] == label:
+                unchanged += 1
+                continue  # already sorted
+            base, target = folder, "/".join(p for p in (folder, label) if p)
+        groups.setdefault((folder, label, target), []).append(rec)
+    plan = [
+        {
+            "source": folder,
+            "label": label,
+            "target": target,
+            "count": len(recs),
+            "file_ids": [r["id"] for r in recs],
+            "names": [r.get("name") for r in recs[:6]],
+        }
+        for (folder, label, target), recs in sorted(groups.items())
+    ]
+    if prune:
+        # Folders that end up without files (preview; apply checks again).
+        moving = {fid for g in plan for fid in g["file_ids"]}
+        staying = {rec.get("folder") or "" for rec in list_files(owner_id) if rec["id"] not in moving}
+        staying.update(g["target"] for g in plan)
+        prune = {f for f in prune if not any(u == f or u.startswith(f + "/") for u in staying)}
+    result: dict[str, Any] = {
+        "groups": plan,
+        "files": sum(g["count"] for g in plan),
+        "unchanged": unchanged,
+        "regroup": body.regroup,
+        "folders_to_prune": sorted(prune),
+    }
+    if body.apply and plan:
+        undo = {"files": [], "folders_removed": [], "folders_added": []}
+        moved = 0
+        for group in plan:
+            out = move_items(owner_id, file_ids=group["file_ids"], folders=[], target_folder=group["target"], conflict="rename")
+            moved += out["moved"]
+            undo["files"].extend(out["undo"]["files"])
+            undo["folders_added"].append(group["target"])
+        if prune:
+            undo["folders_removed"] = prune_empty_folders(owner_id, sorted(prune))
+        result.update({"moved": moved, "undo": undo, "pruned": undo["folders_removed"]})
+    return result
+
+
+class MergeChannelsBody(BaseModel):
+    folder: str = ""
+    file_ids: list[str] | None = None
+    recursive: bool = True
+    apply: bool = False
+    group_ids: list[str] | None = None
+    source_action: Literal["archive", "keep", "delete"] = "archive"
+    archive_folder: str = merge_channels.DEFAULT_ARCHIVE_FOLDER
+
+
+@app.post("/api/organize/merge-channels")
+def api_merge_channels(body: MergeChannelsBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        if not body.apply:
+            return merge_channels.plan_merge(
+                owner_id,
+                folder=body.folder,
+                file_ids=body.file_ids,
+                recursive=body.recursive,
+            )
+        return merge_channels.apply_merge(
+            owner_id,
+            folder=body.folder,
+            file_ids=body.file_ids,
+            recursive=body.recursive,
+            group_ids=body.group_ids,
+            source_action=body.source_action,
+            archive_folder=body.archive_folder,
+        )
+    except PathError as exc:
+        raise _bad_path(exc) from exc
+    except merge_channels.MergeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+class UndoMoveBody(BaseModel):
+    files: list[dict[str, str]] = []
+    folders_removed: list[str] = []
+    folders_added: list[str] = []
+
+
+@app.post("/api/items/undo-move")
+def api_undo_move(body: UndoMoveBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        return undo_move(owner_id, body.model_dump())
+    except PathError as exc:
+        raise _bad_path(exc) from exc
+
+
+@app.post("/api/files")
+def api_upload(owner_id: Owner, folder: str = "", file: UploadFile = File(...)) -> dict[str, Any]:
+    name = _source_name(file.filename)
+    target = _folder_arg(folder)
+    tmp = settings.staging_dir / f"{uuid.uuid4().hex}.nd2"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        size = _copy_upload(file.file, tmp)
+        rec = _ingest_file(tmp, name, owner_id, size, target)
     finally:
         tmp.unlink(missing_ok=True)
     return _public(rec)
@@ -755,7 +1125,7 @@ def api_chunk_init(body: ChunkInit, owner_id: Owner) -> dict[str, str]:
 
 
 @app.put("/api/uploads/{upload_id}/chunk")
-async def api_chunk(
+def api_chunk(
     upload_id: str,
     owner_id: Owner,
     offset: int = 0,
@@ -767,13 +1137,12 @@ async def api_chunk(
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Upload session missing."})
     if offset < 0 or offset > settings.max_upload_bytes:
         raise HTTPException(status_code=400, detail={"code": "bad_offset", "message": "Invalid chunk offset."})
-    data = await file.read()
     with dest.open("r+b") as fh:
         if offset > dest.stat().st_size:
             fh.seek(offset - 1)
             fh.write(b"\0")
         fh.seek(offset)
-        fh.write(data)
+        shutil.copyfileobj(file.file, fh, 8 * 1024 * 1024)
         size = fh.seek(0, 2)
     if size > settings.max_upload_bytes:
         raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File exceeds upload limit."})
@@ -826,6 +1195,21 @@ def api_file(file_id: str, owner_id: Owner) -> dict[str, Any]:
     return _public(get_file_detail(file_id, owner_id) or {})
 
 
+@app.get("/api/files/{file_id}/download")
+def api_download_original_file(file_id: str, owner_id: Owner) -> FileResponse:
+    """Download the exact originally uploaded file without conversion."""
+    rec = _owned_file(file_id, owner_id)
+    try:
+        disk_path, orig_name, _ = resolve_original_file(file_id, rec)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "missing", "message": "Source file missing."}) from exc
+    return FileResponse(
+        disk_path,
+        filename=orig_name,
+        media_type=_DOWNLOAD_TYPES.get(Path(orig_name).suffix.lower(), "application/octet-stream"),
+    )
+
+
 @app.patch("/api/files/{file_id}")
 def api_update_file(file_id: str, body: FilePatch, owner_id: Owner) -> dict[str, Any]:
     rec = _owned_file(file_id, owner_id)
@@ -837,7 +1221,7 @@ def api_update_file(file_id: str, body: FilePatch, owner_id: Owner) -> dict[str,
             raise _bad_path(exc) from exc
     else:
         name = _source_name(body.name) if body.name is not None else rec.get("name")
-        if not rec.get("cropped") and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name)):
+        if not rec.get("cropped") and not rec.get("merged") and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name)):
             raise HTTPException(status_code=400, detail={"code": "bad_extension", "message": "Keep the file extension when renaming."})
     folder = _folder_arg(body.folder) if body.folder is not None else rec.get("folder") or ""
     clash = find_file(owner_id, folder, name)
@@ -930,6 +1314,9 @@ def _execute_crop_or_edit(
     folder: str | None = None,
     t: int = 0,
     z: int = 0,
+    defer_index: bool = False,
+    reserved_names: set[tuple[str, str]] | None = None,
+    reserved_lock: Lock | None = None,
 ) -> dict[str, Any]:
     rec = _need(file_id, owner_id)
     detail = get_file_detail(file_id, owner_id) or dict(rec)
@@ -1090,19 +1477,22 @@ def _execute_crop_or_edit(
         }
         if cropped_flag:
             updated_rec.pop("levels", None)
-        upsert_file(updated_rec)
         # Drop existing display/autoscale cache and rebuild synchronously so preview updates immediately
         for kind in ("display", "autoscale"):
             (settings.cache_dir / file_id / f"{kind}_0_0_0.{'json' if kind == 'autoscale' else 'bin.gz'}").unlink(missing_ok=True)
         slide_render.forget(file_id)
         prepare.get(file_id, updated_rec, src_file, "display", (0, 0, 0))
         ready_at = round(time.time(), 3)
-        final_rec = update_file(file_id, owner_id, {"prepare": "ready", "prepared_at": ready_at})
-        return _public(final_rec or {**updated_rec, "prepare": "ready", "prepared_at": ready_at})
+        updated_rec["prepare"] = "ready"
+        updated_rec["prepared_at"] = ready_at
+        if defer_index:
+            return updated_rec
+        upsert_file(updated_rec)
+        return _public(updated_rec)
 
     # mode == "new"
     target_folder = _folder_arg(folder) if folder is not None else (rec.get("folder") or "")
-    if target_folder:
+    if target_folder and not defer_index:
         create_folder(owner_id, target_folder)
     if name and name.strip():
         try:
@@ -1124,15 +1514,28 @@ def _execute_crop_or_edit(
         else:
             raw_name = f"{stem}_{tag}.nd2"
 
-    if fmt == "lif":
-        final_name = _unique_filename(owner_id, target_folder, raw_name)
-    elif fmt in ("ome-tiff", "tiff"):
-        if not ometiff.is_tiff_name(raw_name):
-            raw_name = f"{raw_name}.ome.tif"
-        final_name = _unique_filename(owner_id, target_folder, raw_name)
+    if fmt in ("ome-tiff", "tiff") and not ometiff.is_tiff_name(raw_name):
+        raw_name = f"{raw_name}.ome.tif"
+    elif fmt not in ("lif", "ome-tiff", "tiff") and not raw_name.lower().endswith(".nd2"):
+        raw_name = f"{raw_name}.nd2"
+
+    if reserved_names is not None and reserved_lock is not None:
+        with reserved_lock:
+            final_name = _unique_filename(owner_id, target_folder, raw_name)
+            n_try = 2
+            while (target_folder, final_name.lower()) in reserved_names:
+                lower = raw_name.lower()
+                ext = ""
+                stem = raw_name
+                for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif"):
+                    if lower.endswith(suffix):
+                        ext = raw_name[-len(suffix) :]
+                        stem = raw_name[: -len(suffix)]
+                        break
+                final_name = f"{stem} ({n_try}){ext}"
+                n_try += 1
+            reserved_names.add((target_folder, final_name.lower()))
     else:
-        if not raw_name.lower().endswith(".nd2"):
-            raw_name = f"{raw_name}.nd2"
         final_name = _unique_filename(owner_id, target_folder, raw_name)
 
     new_id = uuid.uuid4().hex
@@ -1249,11 +1652,14 @@ def _execute_crop_or_edit(
             "prepare": "pending",
         }
         new_rec.pop("levels", None)
-        upsert_file(new_rec)
         prepare.get(new_id, new_rec, dst_file, "display", (0, 0, 0))
         ready_at = round(time.time(), 3)
-        updated = update_file(new_id, owner_id, {"prepare": "ready", "prepared_at": ready_at})
-        return _public(updated or {**new_rec, "prepare": "ready", "prepared_at": ready_at})
+        new_rec["prepare"] = "ready"
+        new_rec["prepared_at"] = ready_at
+        if defer_index:
+            return new_rec
+        upsert_file(new_rec)
+        return _public(new_rec)
     except Exception:
         remove_file_data(new_id)
         raise
@@ -1403,8 +1809,17 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
     if not items:
         raise HTTPException(status_code=400, detail={"code": "empty", "message": "Select at least one image."})
 
-    results: list[dict[str, Any]] = []
     for item in items:
+        _need(item.file_id, owner_id)
+    if body.mode == "new" and body.folder:
+        target_folder = _folder_arg(body.folder)
+        if target_folder:
+            create_folder(owner_id, target_folder)
+
+    reserved_names: set[tuple[str, str]] = set()
+    reserved_lock = Lock()
+
+    def process_item(item: BatchItemApply) -> dict[str, Any]:
         rec = _need(item.file_id, owner_id)
         src_w = int(rec.get("width") or 0)
         src_h = int(rec.get("height") or 0)
@@ -1440,7 +1855,7 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
         elif crop_spec is not None and not crop_spec.ratio_label and body.ratio_label:
             crop_spec = crop_spec.model_copy(update={"ratio_label": body.ratio_label})
 
-        out = _execute_crop_or_edit(
+        return _execute_crop_or_edit(
             item.file_id,
             owner_id,
             crop=crop_spec,
@@ -1448,9 +1863,20 @@ def api_batch_apply(body: BatchApplyRequest, owner_id: Owner) -> dict[str, Any]:
             mode=body.mode,
             name=item.name,
             folder=body.folder,
+            defer_index=True,
+            reserved_names=reserved_names,
+            reserved_lock=reserved_lock,
         )
-        results.append(out)
 
+    if len(items) == 1:
+        raw_results = [process_item(items[0])]
+    else:
+        workers = min(len(items), max(2, int(perf.value("prepare_workers"))))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="batch-apply") as pool:
+            raw_results = list(pool.map(process_item, items))
+
+    upsert_files(raw_results)
+    results = [_public(rec) for rec in raw_results]
     return {"files": results, "mode": body.mode, "count": len(results)}
 
 
@@ -1535,9 +1961,11 @@ def api_preview(
         planes,
         rec.get("channels") or [],
         composite=composite,
-        scale_bar=scale_bar,
+        scale_bar=scale_bar and rec.get("calibrated") is not False,
         visible=vis,
         voxel_um=rec.get("voxel_um"),
+        magnification=rec.get("magnification"),
+        zoom=rec.get("zoom"),
     )
     fmt = "png" if format == "png" else "jpeg"
     payload = encode_image(rgb, fmt, quality)
@@ -1553,10 +1981,10 @@ def _gzip_response(request: Request, body: bytes) -> Response:
     return Response(content=gzip.decompress(body), media_type="application/octet-stream", headers=headers)
 
 
-def _prepared(file_id: str, owner_id: str, kind: str, t: int, z: int, p: int) -> Any:
+def _prepared(file_id: str, owner_id: str, kind: str, t: int, z: int, p: int, *, wait: bool = True) -> Any:
     rec = _need(file_id, owner_id)
     coords = (max(t, 0), max(z, 0), max(p, 0))
-    return prepare.get(file_id, rec, source_path(file_id), kind, coords)
+    return prepare.get(file_id, rec, source_path(file_id), kind, coords, wait=wait)
 
 
 @app.get("/api/files/{file_id}/display")
@@ -1572,11 +2000,29 @@ def api_display(
     """8-bit, auto-contrasted channels for the workspace preview (same layout as /plane).
 
     `wire=gzip` sends the stored gzip file as is (application/gzip): browsers keep it compressed
-    in their local cache and decompress it themselves."""
-    body = _prepared(file_id, owner_id, "display", t, z, p)
+    in their local cache and decompress it themselves.
+
+    A file that is still being prepared answers 202 at once (and jumps the queue) instead of
+    tying up a request thread; the client shows a placeholder until `prepare` is "ready"."""
+    try:
+        body = _prepared(file_id, owner_id, "display", t, z, p, wait=False)
+    except prepare.Pending:
+        return JSONResponse(status_code=202, content={"status": "pending"})
     if wire == "gzip":
         return Response(content=body, media_type="application/gzip")
     return _gzip_response(request, body)
+
+
+@app.get("/api/files/{file_id}/thumb")
+def api_thumb(file_id: str, owner_id: Owner, v: str = "") -> Response:
+    """256 px JPEG for the folder view. With `v` (the file's prepared_at) it is cached for good."""
+    rec = _need(file_id, owner_id)
+    try:
+        body = prepare.thumbnail(file_id, rec)
+    except prepare.Pending:
+        return JSONResponse(status_code=202, content={"status": "pending"})
+    headers = {"Cache-Control": "private, max-age=31536000, immutable"} if v else {"Cache-Control": "no-cache"}
+    return Response(content=body, media_type="image/jpeg", headers=headers)
 
 
 @app.get("/api/files/{file_id}/plane")
@@ -1629,8 +2075,10 @@ def api_projection(
         planes,
         rec.get("channels") or [],
         composite=True,
-        scale_bar=scale_bar,
+        scale_bar=scale_bar and rec.get("calibrated") is not False,
         voxel_um=rec.get("voxel_um"),
+        magnification=rec.get("magnification"),
+        zoom=rec.get("zoom"),
     )
     return Response(content=encode_image(rgb, "jpeg", 88), media_type="image/jpeg")
 
@@ -1816,15 +2264,19 @@ def api_slide_render(
 def api_slide_export(
     file_id: str,
     body: SlideExportRequest,
-    background: BackgroundTasks,
     owner_id: Owner,
 ) -> dict[str, Any]:
     rec = _need_slide(file_id, owner_id)
-    slide = prepare.ensure_slide(file_id, source_path(file_id))
-    try:
-        planned = plan_slide_export(slide, body, rec.get("voxel_um"))
-    except SlideExportError as exc:
-        raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
+    if body.format == "original":
+        out_w = int(rec.get("width") or 0)
+        out_h = int(rec.get("height") or 0)
+    else:
+        slide = prepare.ensure_slide(file_id, source_path(file_id))
+        try:
+            planned = plan_slide_export(slide, body, rec.get("voxel_um"))
+        except SlideExportError as exc:
+            raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
+        out_w, out_h = planned.width, planned.height
     job_id = new_job_id()
     upsert_job(
         {
@@ -1841,33 +2293,38 @@ def api_slide_export(
             "_owner": owner_id,
         }
     )
-    background.add_task(_gated, run_slide_export, job_id, file_id, body, owner_id)
-    return {"id": job_id, "status": "queued", "width": planned.width, "height": planned.height}
+    _submit_export(run_slide_export, job_id, file_id, body, owner_id)
+    return {"id": job_id, "status": "queued", "width": out_w, "height": out_h}
 
 
 def _resolve_export(body: ExportRequest, owner_id: str) -> tuple[list[str], str | None]:
     ids: list[str] = []
     label = body.label
+    is_original = body.format == "original"
     for raw in body.folders:
         folder = _folder_arg(raw)
         if folder and folder not in list_folders(owner_id):
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Folder not found."})
-        # Slides are exported region by region from the slide viewer, not in batches.
-        ids.extend(rec["id"] for rec in files_in_folder(owner_id, folder) if not prepare.is_slide(rec))
+        # Slides are exported region by region from the slide viewer, except when exporting original files as-is.
+        ids.extend(rec["id"] for rec in files_in_folder(owner_id, folder) if is_original or not prepare.is_slide(rec))
         if label is None and len(body.folders) == 1 and folder:
             label = folder.rsplit("/", 1)[-1]
     ids.extend(body.file_ids)
     unique = list(dict.fromkeys(ids))
     for fid in unique:
-        _need_nd2(fid, owner_id)
+        if is_original:
+            _owned_file(fid, owner_id)
+        else:
+            _need_nd2(fid, owner_id)
     return unique, label
 
 
 @app.post("/api/export")
-def api_export(body: ExportRequest, background: BackgroundTasks, owner_id: Owner) -> dict[str, Any]:
+def api_export(body: ExportRequest, owner_id: Owner) -> dict[str, Any]:
     file_ids, label = _resolve_export(body, owner_id)
     if not file_ids:
-        raise HTTPException(status_code=400, detail={"code": "empty", "message": "There are no ND2 files to export."})
+        msg = "There are no files to export." if body.format == "original" else "There are no ND2 files to export."
+        raise HTTPException(status_code=400, detail={"code": "empty", "message": msg})
     body = body.model_copy(update={"file_ids": file_ids, "folders": [], "label": label})
     job_id = new_job_id()
     upsert_job(
@@ -1885,13 +2342,500 @@ def api_export(body: ExportRequest, background: BackgroundTasks, owner_id: Owner
             "_owner": owner_id,
         }
     )
-    background.add_task(_gated, run_export, job_id, body, owner_id)
+    _submit_export(run_export, job_id, body, owner_id)
     return {"id": job_id, "status": "queued", "file_count": len(file_ids)}
+
+
+# --- analyses (comet assay, EdU) --------------------------------------------------
+
+
+class AnalysisCreate(BaseModel):
+    name: str = ""
+    type: Literal["comet", "edu", "coloc"] = "comet"
+    file_ids: list[str] = []
+    folders: list[str] = []
+    params: dict[str, Any] | None = None
+    run: bool = True
+
+
+class PairingBody(BaseModel):
+    file_ids: list[str] = []
+    folders: list[str] = []
+    edu_kind: str = "auto"
+
+
+class PreviewBody(BaseModel):
+    file_id: str
+    params: dict[str, Any] | None = None
+
+
+class AnalysisPatch(BaseModel):
+    name: str | None = None
+    params: dict[str, Any] | None = None
+    groups: dict[str, str] | None = None
+    file_ids: list[str] | None = None
+
+
+class ResultPatch(BaseModel):
+    deleted: list[int] | None = None
+    # EdU: per-nucleus classes set by hand ("positive" / "negative" / "excluded") and EdU
+    # objects removed from the independent count.
+    marks: dict[str, str] | None = None
+    edu_deleted: list[int] | None = None
+    # Colocalization: persisted lines, ROIs and Prism figure styling.
+    lines: list[dict[str, Any]] | None = None
+    rois: list[dict[str, Any]] | None = None
+    plot_style: dict[str, Any] | None = None
+    # Per-image parameters (re-analyses that image); null removes the override.
+    params: dict[str, Any] | None = None
+    reset_params: bool = False
+
+
+class ColocFigureBody(BaseModel):
+    chart: Literal["line_profile", "cytofluorogram", "ica", "ccf", "group_summary", "composite"]
+    format: Literal["png", "jpg", "tiff", "svg", "pdf"] = "png"
+    file_id: str | None = None
+    line_id: str | None = None
+    roi_id: str | None = None
+    metric: str = "pearson_r"
+    style: dict[str, Any] | None = None
+
+
+class ColocTableBody(BaseModel):
+    kind: Literal["line_profile", "group_column", "summary", "ccf", "cytofluorogram"]
+    file_id: str | None = None
+    line_id: str | None = None
+    roi_id: str | None = None
+    metric: str = "pearson_r"
+    format: Literal["csv", "tsv"] = "csv"
+    distance_unit: Literal["auto", "um", "px"] | None = None
+
+
+class ColocRandBody(BaseModel):
+    file_id: str
+    roi_id: str | None = None
+    iterations: int | None = None
+    psf_px: float | None = None
+    block_size: int | None = None
+
+
+class ColocBatchLinesBody(BaseModel):
+    mode: Literal["auto_per_image", "copy_to_all", "clear"]
+    file_ids: list[str] | None = None
+    source_file_id: str | None = None
+    line_id: str | None = None
+    selected_file_id: str | None = None
+    length_um: float | None = None
+    length_px: float | None = None
+    angle_deg: float = 0.0
+    line_width: int = 3
+    scale: str = "raw"
+    smooth: float = 1.0
+    replace: bool = True
+
+
+def _need_analysis(analysis_id: str, owner_id: str) -> dict[str, Any]:
+    rec = analyses.get_owned(analysis_id, owner_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Analysis not found."})
+    return rec
+
+
+def _analysis_view(rec: dict[str, Any], owner_id: str, full: bool) -> dict[str, Any]:
+    out = _public(rec)
+    out["type"] = analyses.rec_type(rec)
+    is_edu = out["type"] == "edu"
+    pooled = None
+    if is_edu and full:
+        from nd2utils import edu_results
+
+        pooled = edu_results.pooled_thresholds(rec)
+        out["pooled_thresholds"] = pooled
+    partners = rec.get("partners") or {}
+    names = rec.get("names") or {}
+    files = []
+    for fid in rec["file_ids"]:
+        f = get_owned_file(fid, owner_id)
+        if not f:
+            continue
+        item = {
+            "file_id": fid,
+            "name": names.get(fid) or f.get("name"),
+            "file_name": f.get("name"),
+            "folder": f.get("folder") or "",
+            "group": (rec.get("groups") or {}).get(fid, "/"),
+            "width": f.get("width"),
+            "height": f.get("height"),
+            "channels": f.get("channels") or [],
+            "override": (rec.get("overrides") or {}).get(fid),
+        }
+        if is_edu:
+            partner = get_owned_file(partners[fid], owner_id) if fid in partners else None
+            item["partner"] = {"file_id": partner["id"], "name": partner.get("name"), "channels": partner.get("channels") or []} if partner else None
+        if full:
+            if is_edu:
+                item.update(edu_results.field_summary(rec, fid, pooled or {}))
+            elif out["type"] == "coloc":
+                from nd2utils import coloc_results
+
+                item.update(coloc_results.field_summary(rec, fid))
+            else:
+                item.update(analyses.file_summary(analyses.read_result(rec["id"], fid)))
+        files.append(item)
+    out["files"] = files if full else None
+    out["file_count"] = len(files)
+    out.pop("source_ids", None)
+    return out
+
+
+def _json_gz(request: Request, payload: Any) -> Response:
+    """Large JSON (EdU results hold thousands of outlines), gzip-compressed when accepted."""
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {"Vary": "Accept-Encoding", "Cache-Control": "no-store"}
+    if len(body) > 4096 and "gzip" in request.headers.get("accept-encoding", ""):
+        body = gzip.compress(body, compresslevel=5)
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+def _analysis_file_ids(owner_id: str, file_ids: list[str], folders: list[str]) -> list[str]:
+    ids = list(file_ids)
+    for raw in folders:
+        folder = _folder_arg(raw)
+        ids.extend(rec["id"] for rec in files_in_folder(owner_id, folder))
+    if not ids:
+        raise HTTPException(status_code=400, detail={"code": "empty", "message": "Select images first."})
+    for fid in ids:
+        _need(fid, owner_id)  # 404 for unknown or someone else's files
+    return list(dict.fromkeys(ids))
+
+
+@app.get("/api/analyses")
+def api_list_analyses(owner_id: Owner) -> dict[str, Any]:
+    return {"analyses": [_analysis_view(rec, owner_id, full=False) for rec in analyses.list_analyses(owner_id)]}
+
+
+@app.post("/api/analyses/pairing")
+def api_analysis_pairing(body: PairingBody, owner_id: Owner) -> dict[str, Any]:
+    """EdU fields (nuclear + EdU channel, possibly two files) among the chosen files."""
+    ids = _analysis_file_ids(owner_id, body.file_ids, body.folders)
+    return analyses.pairing_preview(owner_id, ids, body.edu_kind)
+
+
+@app.post("/api/analyses")
+def api_create_analysis(body: AnalysisCreate, owner_id: Owner) -> dict[str, Any]:
+    ids = _analysis_file_ids(owner_id, body.file_ids, body.folders)
+    try:
+        rec = analyses.create(owner_id, name=body.name, file_ids=ids, params=body.params, kind=body.type)
+    except analyses.NoFields as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "no_fields", "message": "No image has both a nuclear (DAPI/Hoechst) and an EdU channel.", "unpaired": exc.unpaired},
+        ) from exc
+    if body.run:
+        analyses.run(rec["id"], owner_id)
+    return _analysis_view(analyses.get_owned(rec["id"], owner_id) or rec, owner_id, full=True)
+
+
+@app.get("/api/analyses/{analysis_id}")
+def api_get_analysis(analysis_id: str, owner_id: Owner) -> dict[str, Any]:
+    return _analysis_view(_need_analysis(analysis_id, owner_id), owner_id, full=True)
+
+
+@app.patch("/api/analyses/{analysis_id}")
+def api_update_analysis(analysis_id: str, body: AnalysisPatch, owner_id: Owner) -> dict[str, Any]:
+    _need_analysis(analysis_id, owner_id)
+    rec = analyses.update(analysis_id, owner_id, body.model_dump(exclude_unset=True))
+    return _analysis_view(rec or _need_analysis(analysis_id, owner_id), owner_id, full=True)
+
+
+@app.delete("/api/analyses/{analysis_id}")
+def api_delete_analysis(analysis_id: str, owner_id: Owner) -> dict[str, str]:
+    if not analyses.delete(analysis_id, owner_id):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Analysis not found."})
+    return {"id": analysis_id, "status": "deleted"}
+
+
+class RunBody(BaseModel):
+    file_ids: list[str] | None = None
+
+
+@app.post("/api/analyses/{analysis_id}/run")
+def api_run_analysis(analysis_id: str, body: RunBody, owner_id: Owner) -> dict[str, Any]:
+    _need_analysis(analysis_id, owner_id)
+    return {"queued": analyses.run(analysis_id, owner_id, body.file_ids)}
+
+
+def _need_analysis_file(analysis_id: str, file_id: str, owner_id: str) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    return rec
+
+
+@app.get("/api/analyses/{analysis_id}/results/{file_id}")
+def api_analysis_result(analysis_id: str, file_id: str, owner_id: Owner, request: Request) -> Response:
+    rec = _need_analysis_file(analysis_id, file_id, owner_id)
+    if analyses.rec_type(rec) == "edu":
+        from nd2utils import edu_results
+
+        res = edu_results.full_result(analysis_id, file_id)
+    else:
+        res = analyses.read_result(analysis_id, file_id)
+    if res is None:
+        return JSONResponse(status_code=202, content={"status": "pending"})
+    return _json_gz(request, res)
+
+
+@app.post("/api/analyses/{analysis_id}/preview")
+def api_analysis_preview(analysis_id: str, body: PreviewBody, owner_id: Owner, request: Request) -> Response:
+    """Analyse one image with draft parameters; nothing is stored."""
+    rec = _need_analysis_file(analysis_id, body.file_id, owner_id)
+    try:
+        res = analyses.preview(rec, owner_id, body.file_id, body.params)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    return _json_gz(request, res)
+
+
+@app.patch("/api/analyses/{analysis_id}/results/{file_id}")
+def api_patch_result(analysis_id: str, file_id: str, body: ResultPatch, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    out: dict[str, Any] = {}
+    if body.deleted is not None:
+        out["result"] = analyses.set_deleted(analysis_id, file_id, body.deleted)
+    if (body.marks is not None or body.edu_deleted is not None) and analyses.rec_type(rec) == "edu":
+        from nd2utils import edu_results
+
+        out["edits"] = edu_results.set_edits(analysis_id, file_id, body.marks, body.edu_deleted)
+    if (body.lines is not None or body.rois is not None or body.plot_style is not None) and analyses.rec_type(rec) == "coloc":
+        from nd2utils import coloc_results
+
+        try:
+            out["result"] = coloc_results.set_annotations(rec, owner_id, file_id, body.lines, body.rois, body.plot_style)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    if body.params is not None or body.reset_params:
+        analyses.set_override(analysis_id, owner_id, file_id, None if body.reset_params else body.params)
+        out["queued"] = analyses.run(analysis_id, owner_id, [file_id])
+    return out
+
+
+def _disposition(fname: str) -> str:
+    from urllib.parse import quote
+
+    ascii_name = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in fname) or "download"
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(fname)}"
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/figure")
+def api_coloc_figure(analysis_id: str, body: ColocFigureBody, owner_id: Owner) -> Response:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        content, mime, fname = coloc_results.render_figure_for_analysis(
+            rec,
+            owner_id,
+            body.chart,
+            body.format,
+            file_id=body.file_id,
+            line_id=body.line_id,
+            roi_id=body.roi_id,
+            metric=body.metric,
+            style_dict=body.style,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Content-Disposition": _disposition(fname), "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/table")
+def api_coloc_table(analysis_id: str, body: ColocTableBody, owner_id: Owner) -> Response:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        content, mime, _, fname = coloc_results.prism_table(
+            rec,
+            owner_id,
+            body.kind,
+            file_id=body.file_id,
+            line_id=body.line_id,
+            roi_id=body.roi_id,
+            metric=body.metric,
+            fmt=body.format,
+            distance_unit=body.distance_unit,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Content-Disposition": _disposition(fname), "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/randomization")
+def api_coloc_randomization(analysis_id: str, body: ColocRandBody, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis_file(analysis_id, body.file_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        return coloc_results.run_randomization(
+            rec,
+            owner_id,
+            body.file_id,
+            roi_id=body.roi_id,
+            iterations=body.iterations,
+            psf_px=body.psf_px,
+            block_size=body.block_size,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
+@app.post("/api/analyses/{analysis_id}/coloc/batch-lines")
+def api_coloc_batch_lines(analysis_id: str, body: ColocBatchLinesBody, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "coloc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not a colocalization analysis."})
+    from nd2utils import coloc_results
+
+    try:
+        return coloc_results.apply_batch_lines(
+            rec,
+            owner_id,
+            mode=body.mode,
+            file_ids=body.file_ids,
+            source_file_id=body.source_file_id,
+            line_id=body.line_id,
+            length_um=body.length_um,
+            length_px=body.length_px,
+            angle_deg=body.angle_deg,
+            line_width=body.line_width,
+            scale=body.scale,
+            smooth=body.smooth,
+            replace=body.replace,
+            selected_file_id=body.selected_file_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
+@app.get("/api/analyses/{analysis_id}/image/{file_id}")
+def api_analysis_image(
+    analysis_id: str, file_id: str, owner_id: Owner, role: Literal["nucleus", "edu"] | None = None, channel: int | None = None
+) -> Response:
+    _need_analysis_file(analysis_id, file_id, owner_id)
+    try:
+        body = analyses.analysis_image(analysis_id, owner_id, file_id, role, channel)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "unreadable", "message": str(exc)}) from exc
+    return Response(content=body, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/analyses/{analysis_id}/summary")
+def api_analysis_summary(analysis_id: str, owner_id: Owner, include_outliers: bool = False) -> dict[str, Any]:
+    return analyses.summary(_need_analysis(analysis_id, owner_id), include_outliers)
+
+
+def run_analysis_export(job_id: str, analysis_id: str, owner_id: str) -> None:
+    rec = get_owned_job(job_id, owner_id)
+    if rec is None:
+        return
+    analysis = analyses.get_owned(analysis_id, owner_id) or {}
+    kind = analyses.rec_type(analysis)
+    stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(analysis.get("name") or kind)).strip("_") or kind
+    name = f"{stem}_{kind}_{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    dest = settings.exports_dir / name
+    rec.update({"status": "running", "progress": 0.02, "message": "Writing tables"})
+    upsert_job(rec)
+    try:
+
+        def progress(ratio: float) -> None:
+            rec["progress"] = 0.05 + 0.9 * ratio
+            rec["message"] = "Drawing overlays"
+            upsert_job(rec)
+
+        analyses.export_archive(analysis_id, owner_id, dest, progress)
+        rec.update({"status": "done", "progress": 1.0, "message": "Export complete", "download_name": name, "zip_path": str(dest)})
+        upsert_job(rec)
+    except JobCancelled:
+        dest.unlink(missing_ok=True)
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        rec.update({"status": "error", "error": str(exc), "message": str(exc)})
+        upsert_job(rec)
+
+
+@app.post("/api/analyses/{analysis_id}/export")
+def api_export_analysis(analysis_id: str, owner_id: Owner) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    job_id = new_job_id()
+    upsert_job(
+        {
+            "id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "message": "Queued",
+            "created_at": time.time(),
+            "download_name": None,
+            "error": None,
+            "format": f"{analyses.rec_type(rec)} · csv",
+            "file_ids": list(rec["file_ids"]),
+            "label": rec.get("name"),
+            "_owner": owner_id,
+        }
+    )
+    _submit_export(run_analysis_export, job_id, analysis_id, owner_id)
+    return {"id": job_id, "status": "queued"}
 
 
 @app.get("/api/jobs")
 def api_jobs(owner_id: Owner) -> dict[str, Any]:
     return {"jobs": [_public(job) for job in list_jobs(owner_id)[:50]]}
+
+
+@app.delete("/api/jobs/{job_id}")
+def api_delete_job(job_id: str, owner_id: Owner) -> dict[str, str]:
+    """Delete an export record and its download; a queued or running export is cancelled."""
+    if not delete_jobs(owner_id, [job_id]):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Job not found."})
+    return {"id": job_id, "status": "deleted"}
+
+
+class JobsClearBody(BaseModel):
+    scope: Literal["finished", "all"] = "finished"
+    job_ids: list[str] | None = None
+
+
+@app.post("/api/jobs/clear")
+def api_clear_jobs(body: JobsClearBody, owner_id: Owner) -> dict[str, Any]:
+    deleted = delete_jobs(owner_id, body.job_ids, finished_only=body.scope == "finished")
+    return {"deleted": deleted, "count": len(deleted)}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1938,7 +2882,171 @@ def api_job_download(job_id: str, owner_id: Owner) -> FileResponse:
     return FileResponse(zip_path, filename=name, media_type=_DOWNLOAD_TYPES.get(Path(name).suffix.lower(), "application/octet-stream"))
 
 
-_DOWNLOAD_TYPES = {".zip": "application/zip", ".tif": "image/tiff", ".png": "image/png", ".jpg": "image/jpeg"}
+_DOWNLOAD_TYPES = {
+    ".zip": "application/zip",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+}
+
+
+# --- DupeLens deduplication -------------------------------------------------
+
+
+def _raise_dupelens(exc: dupelens.DupeLensError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+class DedupePreviewBody(BaseModel):
+    file_ids: list[str] = []
+    folders: list[str] = []
+    auto_group: bool = True
+
+
+class DedupeCreateBody(BaseModel):
+    name: str = ""
+    file_ids: list[str] = []
+    folders: list[str] = []
+    engine_ids: list[str] = []
+    upload_mode: Literal["channels", "composite"] = "channels"
+    auto_group: bool = True
+
+
+class DedupeReviewBody(BaseModel):
+    decision: Literal["confirmed", "excluded", "uncertain"]
+    note: str = ""
+
+
+class DedupeApplyBody(BaseModel):
+    remove_file_ids: list[str] = []
+    remove_group_ids: list[str] = []
+    action: Literal["move", "delete"] = "move"
+    target_folder: str = dupelens.DEFAULT_TARGET_FOLDER
+
+
+@app.get("/api/dupelens/config")
+def api_dupelens_config(user: CurrentUser) -> dict[str, Any]:
+    return dupelens.config_summary(is_admin=user.get("role") == "admin")
+
+
+@app.post("/api/dupelens/test")
+async def api_dupelens_test(_user: CurrentUser) -> dict[str, Any]:
+    return await run_in_threadpool(dupelens.test_connection)
+
+
+@app.get("/api/dupelens/engines")
+async def api_dupelens_engines(_user: CurrentUser) -> dict[str, Any]:
+    try:
+        engines = await run_in_threadpool(dupelens.list_engines)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return {"engines": engines, "default_engine": settings.dupelens_engine}
+
+
+@app.get("/api/dedupe")
+def api_list_dedupe(owner_id: Owner) -> dict[str, Any]:
+    return {"jobs": [dupelens.job_view(rec, owner_id, full=False) for rec in dupelens.list_jobs(owner_id)]}
+
+
+@app.post("/api/dedupe/preview")
+def api_preview_dedupe(body: DedupePreviewBody, owner_id: Owner) -> dict[str, Any]:
+    if not body.file_ids and not body.folders:
+        return {"file_count": 0, "group_count": 0, "multi_file_groups": 0, "groups": []}
+    ids: list[str] = list(body.file_ids)
+    for folder in body.folders:
+        ids.extend(rec["id"] for rec in files_in_folder(owner_id, _folder_arg(folder)))
+    unique_ids = list(dict.fromkeys(ids))
+    if not unique_ids:
+        return {"file_count": 0, "group_count": 0, "multi_file_groups": 0, "groups": []}
+    for fid in unique_ids:
+        _need(fid, owner_id)
+    return dupelens.preview_groups(owner_id, unique_ids, auto_group=body.auto_group)
+
+
+@app.post("/api/dedupe")
+def api_create_dedupe(body: DedupeCreateBody, owner_id: Owner) -> dict[str, Any]:
+    ids = _analysis_file_ids(owner_id, body.file_ids, body.folders)
+    try:
+        rec = dupelens.create_job(
+            owner_id,
+            name=body.name,
+            file_ids=ids,
+            engine_ids=body.engine_ids,
+            upload_mode=body.upload_mode,
+            auto_group=body.auto_group,
+        )
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.get("/api/dedupe/{job_id}")
+def api_get_dedupe(job_id: str, owner_id: Owner) -> dict[str, Any]:
+    rec = dupelens.get_owned(job_id, owner_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.post("/api/dedupe/{job_id}/cancel")
+def api_cancel_dedupe(job_id: str, owner_id: Owner) -> dict[str, Any]:
+    rec = dupelens.cancel_job(job_id, owner_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return dupelens.job_view(rec, owner_id, full=True)
+
+
+@app.delete("/api/dedupe/{job_id}")
+def api_delete_dedupe(job_id: str, owner_id: Owner) -> dict[str, str]:
+    if not dupelens.delete_job(job_id, owner_id):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Dedupe job not found."})
+    return {"id": job_id, "status": "deleted"}
+
+
+@app.get("/api/dedupe/{job_id}/artifact")
+def api_dedupe_artifact(job_id: str, path: str, owner_id: Owner) -> Response:
+    try:
+        body = dupelens.get_artifact(job_id, owner_id, path)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return Response(content=body, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/api/dedupe/{job_id}/report")
+def api_dedupe_report(job_id: str, owner_id: Owner) -> Response:
+    try:
+        body = dupelens.get_report(job_id, owner_id)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+    return Response(
+        content=body,
+        media_type="text/html; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="dupelens-report-{job_id[:8]}.html"'},
+    )
+
+
+@app.post("/api/dedupe/{job_id}/findings/{finding_id}/review")
+def api_review_dedupe_finding(job_id: str, finding_id: str, body: DedupeReviewBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        return dupelens.review_finding(job_id, owner_id, finding_id, body.decision, body.note)
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
+
+
+@app.post("/api/dedupe/{job_id}/apply")
+def api_apply_dedupe(job_id: str, body: DedupeApplyBody, owner_id: Owner) -> dict[str, Any]:
+    try:
+        return dupelens.apply_dedupe(
+            job_id,
+            owner_id,
+            remove_file_ids=body.remove_file_ids,
+            remove_group_ids=body.remove_group_ids,
+            action=body.action,
+            target_folder=body.target_folder,
+        )
+    except dupelens.DupeLensError as exc:
+        _raise_dupelens(exc)
 
 
 # Vite puts content-hashed bundles under /assets: their URL changes whenever their content does.

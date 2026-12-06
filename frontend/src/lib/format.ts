@@ -19,8 +19,8 @@ export function isSupportedName(name: string): boolean {
   return lower.endsWith(".nd2") || isSlideName(name) || isLifName(name);
 }
 
-export function isSlide(file: Pick<FileSummary, "format" | "name" | "cropped"> | null | undefined): boolean {
-  if (!file || file.cropped) return false;
+export function isSlide(file: Pick<FileSummary, "format" | "name" | "cropped" | "merged"> | null | undefined): boolean {
+  if (!file || file.cropped || file.merged) return false;
   return file.format ? file.format === "ome-tiff" || file.format === "tiff" : isSlideName(file.name);
 }
 
@@ -106,6 +106,14 @@ export function detailMessage(err: unknown, lang: Lang = "en"): string {
     code_expired: "loginExpired",
     code_disabled: "loginDisabled",
     rate_limited: "loginRateLimited",
+    dupelens_unconfigured: "dupelensErrUnconfigured",
+    dupelens_too_few: "dupelensErrTooFew",
+    dupelens_too_many: "dupelensErrTooMany",
+    dupelens_quota: "dupelensErrQuota",
+    dupelens_auth: "dupelensErrAuth",
+    dupelens_forbidden: "dupelensErrForbidden",
+    dupelens_unreachable: "dupelensErrUnreachable",
+    dupelens_error: "dupelensErrGeneric",
   };
   const normalized = code ?? (message === "network" || message.includes("Failed to fetch") ? "network" : "");
   if (normalized && keyByCode[normalized]) return t(lang, keyByCode[normalized]);

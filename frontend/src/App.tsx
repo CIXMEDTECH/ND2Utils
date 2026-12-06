@@ -10,6 +10,16 @@ const Studio = lazyPage(() => import("./pages/Studio").then((module) => module.S
 const Advanced = lazyPage(() => import("./pages/Advanced").then((module) => module.Advanced));
 const Slide = lazyPage(() => import("./pages/Slide").then((module) => module.Slide));
 const Jobs = lazyPage(() => import("./pages/Jobs").then((module) => module.Jobs));
+const AnalysisHub = lazyPage(() => import("./pages/Analysis").then((module) => module.AnalysisHub));
+const CometTool = lazyPage(() => import("./pages/Analysis").then((module) => module.CometTool));
+const AnalysisDetail = lazyPage(() => import("./pages/Analysis").then((module) => module.AnalysisDetail));
+const AnalysisRedirect = lazyPage(() => import("./pages/Analysis").then((module) => module.AnalysisRedirect));
+const EduTool = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduTool));
+const EduDetail = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduDetail));
+const ColocTool = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocTool));
+const ColocDetail = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocDetail));
+const DedupeHub = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeHub));
+const DedupeDetail = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeDetail));
 const Settings = lazyPage(() => import("./pages/Settings").then((module) => module.Settings));
 const Login = lazyPage(() => import("./pages/Login").then((module) => module.Login));
 
@@ -27,7 +37,7 @@ export function App() {
   }, [checkAuth]);
 
   const fallback = (
-    <div role="status" className="flex min-h-[100dvh] items-center justify-center gap-2 bg-[var(--bg)] font-mono text-[11px] text-[var(--text-dim)]">
+    <div role="status" className="flex min-h-[100dvh] items-center justify-center gap-2 bg-[var(--bg)] font-mono text-xs text-[var(--text-dim)]">
       <span className="spinner h-3.5 w-3.5 border-[var(--line-strong)] border-t-[var(--accent)]" />
       {t(lang, "loadingPage")}
     </div>
@@ -52,6 +62,16 @@ export function App() {
         <Route path="/advanced" element={<Advanced />} />
         <Route path="/advanced/:fileId" element={<Advanced />} />
         <Route path="/slide/:fileId" element={<Slide />} />
+        <Route path="/analysis" element={<AnalysisHub />} />
+        <Route path="/analysis/comet" element={<CometTool />} />
+        <Route path="/analysis/comet/:analysisId" element={<AnalysisDetail />} />
+        <Route path="/analysis/edu" element={<EduTool />} />
+        <Route path="/analysis/edu/:analysisId" element={<EduDetail />} />
+        <Route path="/analysis/coloc" element={<ColocTool />} />
+        <Route path="/analysis/coloc/:analysisId" element={<ColocDetail />} />
+        <Route path="/analysis/:analysisId" element={<AnalysisRedirect />} />
+        <Route path="/dedupe" element={<DedupeHub />} />
+        <Route path="/dedupe/:jobId" element={<DedupeDetail />} />
         <Route path="/jobs" element={<Jobs />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/settings/:section" element={<Settings />} />

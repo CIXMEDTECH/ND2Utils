@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { FolderSimplePlus, UploadSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { t } from "../i18n";
-import { fromDataTransfer, fromFileList, type PendingUpload, useUploads } from "../lib/uploads";
+import { fromDataTransfer, fromFileList, type PendingUpload, setSortAfterUpload, sortAfterUpload, useUploads } from "../lib/uploads";
 import { useApp } from "../store";
 import { folderInputId } from "./DropZone";
 import { UPLOAD_ACCEPT } from "../lib/format";
@@ -21,6 +21,7 @@ export function UploadBar({ inputId }: { inputId: string }) {
   const clearError = useUploads((s) => s.clearError);
   const upload = useUploads((s) => s.upload);
   const [over, setOver] = useState(false);
+  const [sortAfter, setSortAfter] = useState(sortAfterUpload);
 
   async function handle(items: PendingUpload[] | Promise<PendingUpload[]>) {
     if (progress) return;
@@ -30,7 +31,7 @@ export function UploadBar({ inputId }: { inputId: string }) {
   }
 
   const button =
-    "inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 text-[12px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40";
+    "inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 text-sm font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40";
 
   return (
     <div
@@ -88,12 +89,23 @@ export function UploadBar({ inputId }: { inputId: string }) {
           <FolderSimplePlus size={14} /> {t(lang, "chooseFolder")}
         </button>
       </div>
-      <p className="mt-1.5 truncate px-0.5 text-[10.5px] text-[var(--text-dim)]" title={`/${currentFolder}`}>
+      <label className="mt-1.5 flex items-center gap-1.5 px-0.5 text-xs text-[var(--text-dim)]">
+        <input
+          type="checkbox"
+          checked={sortAfter}
+          onChange={(event) => {
+            setSortAfter(event.target.checked);
+            setSortAfterUpload(event.target.checked);
+          }}
+        />
+        {t(lang, "organizeAfterUpload")}
+      </label>
+      <p className="mt-1 truncate px-0.5 text-2xs text-[var(--text-dim)]" title={`/${currentFolder}`}>
         {over ? t(lang, "dropActive") : `${t(lang, "dropShort")} · ${t(lang, "uploadTarget")} /${currentFolder}`}
       </p>
       {progress && (
         <div className="mt-1.5" role="status">
-          <p className="truncate font-mono text-[10px] text-[var(--accent)]">{progress.label}</p>
+          <p className="truncate font-mono text-2xs text-[var(--accent)]">{progress.label}</p>
           <div className="mt-1 h-1 overflow-hidden rounded-full bg-[var(--line)]">
             <div
               className={`h-full rounded-full bg-[var(--accent)] transition-[width] duration-200 ${progress.ratio == null ? "progress-indeterminate w-1/3" : ""}`}
@@ -103,7 +115,7 @@ export function UploadBar({ inputId }: { inputId: string }) {
         </div>
       )}
       {!progress && error && (
-        <p role="alert" className="mt-1.5 flex items-start gap-1 text-[11px] leading-4 text-[var(--danger)]">
+        <p role="alert" className="mt-1.5 flex items-start gap-1 text-xs leading-4 text-[var(--danger)]">
           <WarningCircle size={13} className="mt-px shrink-0" />
           <span className="min-w-0 flex-1">{error}</span>
           <button type="button" onClick={clearError} className="shrink-0 rounded p-0.5 hover:bg-[var(--bg)]" aria-label={t(lang, "close")}>

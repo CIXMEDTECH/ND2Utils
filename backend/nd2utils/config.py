@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     port: int = 8080
     in_memory_limit_bytes: int = 256 * 1024 * 1024
     purge_interval_seconds: int = 600
+    dupelens_url: str = ""
+    dupelens_code: str = ""
+    dupelens_engine: str = "dupelens-scientific"
+    dupelens_timeout_seconds: int = 600
 
     @property
     def uploads_dir(self) -> Path:
@@ -56,6 +60,22 @@ class Settings(BaseSettings):
     def projects_path(self) -> Path:
         return self.data_dir / "projects.json"
 
+    @property
+    def analyses_path(self) -> Path:
+        return self.data_dir / "analyses.json"
+
+    @property
+    def analyses_dir(self) -> Path:
+        return self.data_dir / "analyses"
+
+    @property
+    def dedupe_path(self) -> Path:
+        return self.data_dir / "dedupe.json"
+
+    @property
+    def dedupe_dir(self) -> Path:
+        return self.data_dir / "dedupe"
+
 
 settings = Settings()
 
@@ -67,5 +87,6 @@ def ensure_dirs() -> None:
         settings.cache_dir,
         settings.exports_dir,
         settings.staging_dir,
+        settings.dedupe_dir,
     ):
         p.mkdir(parents=True, exist_ok=True)

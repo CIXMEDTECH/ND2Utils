@@ -4,11 +4,20 @@ import {
   ArrowClockwise,
   ArrowCounterClockwise,
   ArrowsLeftRight,
+  Binoculars,
+  ChartBar,
+  Dna,
+  ClipboardText,
+  ArrowElbowDownRight,
+  FolderOpen,
+  Scissors,
   Check,
   CheckCircle,
   Copy,
+  CopySimple,
   Crop,
   Crosshair,
+  DownloadSimple,
   Export as ExportIcon,
   Eye,
   File as FileIcon,
@@ -31,6 +40,11 @@ import { CropOverlay, centerCropBoxAt, defaultCropBox, fitCropToAspect, type Cro
 import { folderInputId } from "../components/DropZone";
 import { ExportPanel } from "../components/ExportPanel";
 import { FileTree, type TreeTarget } from "../components/FileTree";
+import { FolderView } from "../components/FolderView";
+import { MergeChannelsDialog, type MergeTarget } from "../components/MergeChannelsDialog";
+import { MoveDialog } from "../components/MoveDialog";
+import { MoveToast } from "../components/MoveToast";
+import { OrganizeDialog } from "../components/OrganizeDialog";
 import { ConfirmDialog, Modal, NameDialog } from "../components/Modal";
 import { Glass } from "../components/Glass";
 import { Guide } from "../components/Guide";
@@ -42,25 +56,33 @@ import { ZoomStage } from "../components/ZoomStage";
 import { t } from "../i18n";
 import {
   clientSettings,
+  createAnalysis,
   createFolder,
   createProject,
   cropFile,
   deleteFile,
   deleteFolder,
   detectNuclei,
+  fileDownloadUrl,
   getFile,
+  listProjects,
+  peekClientSettings,
   rebuildCache,
   renameFolder,
   resetFile,
   slideInfo,
   updateFile,
+  updateProject,
 } from "../lib/api";
-import { forget as forgetPreviews, getDisplay, prefetch as prefetchPreviews } from "../lib/previewCache";
+import { forget as forgetPreviews, getDisplay, isPending, prefetch as prefetchPreviews } from "../lib/previewCache";
+import { resolveDisplayColor } from "../lib/channelColors";
 import { axisSize, baseName, detailMessage, fileExtension, formatUm, isSlide, joinPath, parentPath } from "../lib/format";
 import { segmentNucleiFromPacked } from "../lib/nucleus";
-import { createPreviewLayers, drawPreview, niceScaleUm, unpackPlane } from "../lib/plane";
+import { createPreviewLayers, drawPreview, unpackPlane } from "../lib/plane";
+import { autoScaleUm } from "../lib/scalebar";
 import { readPref, writePref } from "../lib/storage";
 import { countFilesIn, orderedFiles } from "../lib/tree";
+import { currentSelection, performMove, selectionFor, type MoveSet } from "../lib/moves";
 import type { Rect, SlideViewer, ViewState } from "../lib/slide";
 import type { ExportTarget, FileSummary, LutSetting, NucleusResult, PackedPlane, SlideInfo } from "../lib/types";
 import { useApp } from "../store";
@@ -92,7 +114,10 @@ type NameAction =
   | { mode: "renameFolder"; path: string }
   | { mode: "renameFile"; file: FileSummary };
 
-type DeleteAction = { type: "folder"; path: string } | { type: "file"; file: FileSummary };
+type DeleteAction =
+  | { type: "folder"; path: string }
+  | { type: "file"; file: FileSummary }
+  | { type: "selection"; items: MoveSet };
 
 const UPLOAD_INPUT = "workspace-nd2-upload";
 const TREE_WIDTH_KEY = "nd2utils.treeWidth";
@@ -127,9 +152,13 @@ export function Workspace() {
   const lockedChannels = useApp((s) => s.lockedChannels);
   const resolveVisibleChannels = useApp((s) => s.resolveVisibleChannels);
   const updateLockedChannels = useApp((s) => s.updateLockedChannels);
+  const displayColors = useApp((s) => s.displayColors);
 
   const nav = useNavigate();
-  const [mayRebuild, setMayRebuild] = useState(false);
+  const [mayRebuild, setMayRebuild] = useState(() => peekClientSettings()?.cache_rebuild ?? false);
+  const [dupelensConfigured, setDupelensConfigured] = useState(
+    () => peekClientSettings()?.dupelens_configured ?? false,
+  );
   const [tab, setTab] = useState<WorkspaceTab>("identify");
   const [q, setQ] = useState("");
   const [copied, setCopied] = useState(false);
@@ -145,6 +174,12 @@ export function Workspace() {
   const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
   const [nameAction, setNameAction] = useState<NameAction | null>(null);
   const [deleteAction, setDeleteAction] = useState<DeleteAction | null>(null);
+  const [moveDialog, setMoveDialog] = useState<MoveSet | null>(null);
+  const [organizeFolder, setOrganizeFolder] = useState<string | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<MergeTarget>(null);
+  const folderView = useApp((s) => s.folderView);
+  const checkedFolders = useApp((s) => s.checkedFolders);
+  const clipboard = useApp((s) => s.clipboard);
   const [transferSeed, setTransferSeed] = useState<TransferSeed | null>(null);
   const [treeWidth, setTreeWidth] = useState(() => clampTreeWidth(Number(readPref(TREE_WIDTH_KEY)) || TREE_WIDTH_DEFAULT));
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -167,6 +202,8 @@ export function Workspace() {
   const [restoring, setRestoring] = useState(false);
 
   const closeMenu = useCallback(() => setMenu(null), []);
+  const secondaryAction =
+    "inline-flex min-h-10 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line-strong)] bg-[var(--bg)] px-3 text-sm font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]";
 
   useEffect(() => {
     void refreshFiles().catch((err) => setError(detailMessage(err, lang)));
@@ -174,7 +211,10 @@ export function Workspace() {
 
   useEffect(() => {
     void clientSettings()
-      .then((s) => setMayRebuild(s.cache_rebuild))
+      .then((s) => {
+        setMayRebuild(s.cache_rebuild);
+        setDupelensConfigured(Boolean(s.dupelens_configured));
+      })
       .catch(() => undefined);
   }, []);
 
@@ -206,12 +246,13 @@ export function Workspace() {
     setPendingDelete(null);
   }, [selectedId]);
 
-  const selected = files.find((file) => file.id === selectedId) ?? null;
+  const selected = useMemo(() => files.find((file) => file.id === selectedId) ?? null, [files, selectedId]);
 
-  // Apply channel visibility on file switch or when channel lock changes
+  // Apply channel visibility on file switch or when channel lock changes. Depends on the
+  // selected file object, which the store keeps while that file is unchanged.
   const previewFileId = useRef<string | null>(null);
   useEffect(() => {
-    const file = files.find((item) => item.id === selectedId);
+    const file = selected;
     if (!file) {
       previewFileId.current = null;
       setVisible([]);
@@ -226,7 +267,7 @@ export function Workspace() {
     } else if (channelLocked) {
       setVisible(resolveVisibleChannels(file.channels));
     }
-  }, [channelLocked, files, lockedChannels, resolveVisibleChannels, selectedId]);
+  }, [channelLocked, selected, lockedChannels, resolveVisibleChannels, selectedId]);
 
   const channelVisible = useMemo(
     () => selected?.channels.map((_, index) => visible[index] ?? true) ?? [],
@@ -416,11 +457,18 @@ export function Workspace() {
     }
   }
 
-  async function handleOpenInStudio(ids: string[]) {
+  async function handleOpenInStudio(ids: string[], projectId?: string) {
     const targetIds = ids.filter((id) => Boolean(files.find((f) => f.id === id)));
     if (targetIds.length === 0) return;
     try {
       setError(null);
+      if (projectId) {
+        const existing = (await listProjects()).find((p) => p.id === projectId);
+        const merged = [...new Set([...(existing?.file_ids ?? []), ...targetIds])];
+        await updateProject(projectId, { file_ids: merged });
+        nav(`/studio/${projectId}`);
+        return;
+      }
       const proj = await createProject({
         name: `${t(lang, "newProject")} ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
         file_ids: targetIds,
@@ -429,6 +477,57 @@ export function Workspace() {
     } catch (err) {
       setError(detailMessage(err, lang));
     }
+  }
+
+  /** New analysis of these files/folders; it opens in set-up mode (tune, preview, then run). */
+  async function startAnalysis(type: "comet" | "edu", items: MoveSet, label: string) {
+    try {
+      setError(null);
+      const rec = await createAnalysis({ type, name: label, file_ids: items.file_ids, folders: items.folders, run: false });
+      nav(`/analysis/${type}/${rec.id}`);
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    }
+  }
+
+  function analysisMenuItems(items: MoveSet, label: string, count?: number): MenuItem[] {
+    const suffix = count && count > 1 ? ` (${count})` : "";
+    return [
+      { key: "comet", label: `${t(lang, "cometAnalyze")}${suffix}`, icon: <ChartBar size={15} />, onSelect: () => void startAnalysis("comet", items, label) },
+      { key: "edu", label: `${t(lang, "eduAnalyze")}${suffix}`, icon: <Dna size={15} />, onSelect: () => void startAnalysis("edu", items, label) },
+    ];
+  }
+
+  /** "Analyse ▾" buttons: the analysis tools as a small menu under the button. */
+  function openAnalysisMenu(event: React.MouseEvent, items: MoveSet, label: string) {
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    setMenu({ x: box.left, y: box.bottom + 6, title: t(lang, "analysis"), items: analysisMenuItems(items, label) });
+  }
+
+  /** "Add to project": pick one of the recent projects or start a new one (it used to create a
+   * new project on every click). */
+  function openProjectPicker(event: React.MouseEvent, ids: string[]) {
+    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    void listProjects()
+      .catch(() => [])
+      .then((projects) => {
+        const items: MenuItem[] = [
+          {
+            key: "new",
+            label: t(lang, "newProject"),
+            icon: <FolderSimplePlus size={15} />,
+            onSelect: () => void handleOpenInStudio(ids),
+          },
+          ...projects.slice(0, 8).map((project, index) => ({
+            key: project.id,
+            label: `${project.name} · ${project.file_ids.length}`,
+            icon: <SquaresFour size={15} />,
+            separated: index === 0,
+            onSelect: () => void handleOpenInStudio(ids, project.id),
+          })),
+        ];
+        setMenu({ x: box.left, y: box.bottom + 6, title: t(lang, "addToProject"), items });
+      });
   }
 
   // Slides are shown with the tiled viewer, zoomable down to full resolution.
@@ -449,9 +548,25 @@ export function Workspace() {
   }, [lang, selected, selectedIsSlide, slide?.id]);
 
   const slideDisplay = useMemo(
-    () => (slideReady && slide ? loadDisplay(slide).map((d, i) => ({ ...d, visible: channelVisible[i] ?? true })) : []),
-    [channelVisible, slide, slideReady],
+    () =>
+      slideReady && slide
+        ? loadDisplay(slide, displayColors).map((d, i) => ({ ...d, visible: channelVisible[i] ?? true }))
+        : [],
+    [channelVisible, displayColors, slide, slideReady],
   );
+
+  const displayColorsKey = useMemo(() => JSON.stringify(displayColors), [displayColors]);
+  const displayChannels = useMemo(
+    () =>
+      selected
+        ? selected.channels.map((ch) => ({
+            ...ch,
+            color: resolveDisplayColor(ch.color, ch.name, displayColors),
+          }))
+        : [],
+    [displayColors, selected],
+  );
+  const channelsKey = useMemo(() => JSON.stringify(selected?.channels ?? null), [selected?.channels]);
 
   useEffect(() => {
     if (!selected || isSlide(selected)) {
@@ -460,6 +575,7 @@ export function Workspace() {
       return;
     }
     let cancelled = false;
+    let pending = false;
     const file = selected;
     setLoadingPreview(true);
     void getDisplay(file)
@@ -479,7 +595,7 @@ export function Workspace() {
             gamma: typeof chMeta?.lut_gamma === "number" && chMeta.lut_gamma > 0 ? chMeta.lut_gamma : 1,
             brightness: typeof chMeta?.brightness === "number" ? chMeta.brightness : 1,
             visible: chMeta?.visible ?? true,
-            color: chMeta?.color ?? channel.color,
+            color: resolveDisplayColor(chMeta?.color ?? channel.color, chMeta?.name ?? channel.name, displayColors),
           };
         });
         const layers = createPreviewLayers(packed, luts);
@@ -494,17 +610,26 @@ export function Workspace() {
         });
       })
       .catch((err) => {
+        // Still being prepared: keep the loading state; the file list refresh that reports
+        // `prepare: "ready"` changes prepared_at and runs this effect again.
+        if (isPending(err)) {
+          pending = true;
+          return;
+        }
         if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
           setError(detailMessage(err, lang));
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingPreview(false);
+        if (!cancelled && !pending) setLoadingPreview(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [lang, selected?.channels, selected?.height, selected?.id, selected?.prepared_at, selected?.width]);
+    // channelsKey, not the channels array: a file-list refresh creates a new array even when
+    // nothing changed, and re-decoding the preview on every poll is what made imports janky.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang, channelsKey, displayColorsKey, selected?.height, selected?.id, selected?.prepared_at, selected?.prepare, selected?.width]);
 
   // Ordered files for keyboard navigation and neighbour prefetching
   const allOrdered = useMemo(() => orderedFiles(folders, files), [folders, files]);
@@ -521,6 +646,33 @@ export function Workspace() {
     }, 120);
     return () => window.clearTimeout(handle);
   }, [order, previewReady, selectedId]);
+
+  // Ctrl/⌘+X cut, Ctrl/⌘+V paste into the current folder, Esc clears the selection.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const el = event.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      const app = useApp.getState();
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "x") {
+        const items = currentSelection();
+        if (!items.file_ids.length && !items.folders.length && app.selectedId) items.file_ids.push(app.selectedId);
+        if (!items.file_ids.length && !items.folders.length) return;
+        event.preventDefault();
+        app.setClipboard(items);
+      } else if (mod && event.key.toLowerCase() === "v" && app.clipboard) {
+        event.preventDefault();
+        const items = app.clipboard;
+        app.setClipboard(null);
+        void performMove(items, app.currentFolder);
+      } else if (event.key === "Escape" && !event.defaultPrevented) {
+        if (app.clipboard) app.setClipboard(null);
+        else app.clearSelection();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // ArrowUp / ArrowDown continuous file stepping
   useEffect(() => {
@@ -586,17 +738,52 @@ export function Workspace() {
     drawPreview(canvas, localPreview.dimensions, localPreview.layers, {
       composite: cropping ? true : composite,
       // When cropping is active, the CropOverlay renders its own adaptive scale bar inside the crop box
-      scaleBar: cropping ? false : scaleBar,
+      scaleBar: cropping ? false : scaleBar && selected.calibrated !== false,
       visible: channelVisible,
       umPerPixel: Number(selected.voxel_um?.[0] || 0),
+      optics: selected,
     });
   }, [channelVisible, composite, cropping, localPreview, scaleBar, selected]);
 
-  const selectedIds = files.filter((file) => checked[file.id]).map((file) => file.id);
-  const exportIds = (selectedIds.length ? selectedIds : selected ? [selected.id] : []).filter(
-    (id) => !isSlide(files.find((file) => file.id === id)),
+  const filesById = useMemo(() => new Map(files.map((file) => [file.id, file])), [files]);
+  const selectedIds = useMemo(() => files.filter((file) => checked[file.id]).map((file) => file.id), [checked, files]);
+  const pickedCount = useMemo(
+    () => selectedIds.length + Object.values(checkedFolders).filter(Boolean).length,
+    [checkedFolders, selectedIds.length],
   );
-  const allChecked = files.length > 0 && files.every((file) => checked[file.id]);
+  const barButton =
+    "inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-sm text-[var(--text)] transition-colors hover:bg-[var(--bg-elev)]";
+  const allExportIds = useMemo(
+    () => (selectedIds.length ? selectedIds : selected ? [selected.id] : []),
+    [selected, selectedIds],
+  );
+  const exportIds = useMemo(
+    () => allExportIds.filter((id) => !isSlide(filesById.get(id))),
+    [allExportIds, filesById],
+  );
+  const exportModalCounts = useMemo(() => {
+    if (!exportTarget) return null;
+    const seenAll = new Set<string>(exportTarget.fileIds);
+    for (const folder of exportTarget.folders) {
+      for (const f of files) {
+        if (!folder || f.folder === folder || f.folder.startsWith(`${folder}/`)) {
+          seenAll.add(f.id);
+        }
+      }
+    }
+    let nd2Count = 0;
+    for (const id of seenAll) {
+      if (!isSlide(filesById.get(id))) nd2Count += 1;
+    }
+    const nd2FileIds = exportTarget.fileIds.filter((id) => !isSlide(filesById.get(id)));
+    return {
+      allCount: seenAll.size,
+      nd2Count,
+      nd2FileIds,
+      originalOnly: nd2Count === 0 && seenAll.size > 0,
+    };
+  }, [exportTarget, files, filesById]);
+  const allChecked = useMemo(() => files.length > 0 && files.every((file) => checked[file.id]), [checked, files]);
 
   const metaBlob = useMemo(() => {
     if (!detail) return "";
@@ -664,8 +851,52 @@ export function Workspace() {
     if (target.type === "folder") {
       const path = target.path;
       const count = countFilesIn(files, path);
+      const picked = selectionFor({ folder: path });
       items.push(
-        { key: "export", label: t(lang, "exportEllipsis"), icon: <ExportIcon size={15} />, disabled: count === 0, onSelect: () => exportFolder(path) },
+        { key: "open-folder", label: t(lang, "openFolder"), icon: <FolderOpen size={15} />, onSelect: () => useApp.getState().openFolderView(path) },
+        ...(path
+          ? [
+              { key: "cut", label: t(lang, "cut"), icon: <Scissors size={15} />, onSelect: () => useApp.getState().setClipboard(picked) },
+              { key: "move", label: t(lang, "moveTo"), icon: <ArrowElbowDownRight size={15} />, onSelect: () => setMoveDialog(picked) },
+            ]
+          : []),
+        ...(clipboard
+          ? [
+              {
+                key: "paste",
+                label: `${t(lang, "pasteHere")} (${clipboard.file_ids.length + clipboard.folders.length})`,
+                icon: <ClipboardText size={15} />,
+                onSelect: () => {
+                  useApp.getState().setClipboard(null);
+                  void performMove(clipboard, path);
+                },
+              },
+            ]
+          : []),
+        { key: "organize", label: t(lang, "organizeByMag"), icon: <Binoculars size={15} />, disabled: count === 0, onSelect: () => setOrganizeFolder(path) },
+        {
+          key: "merge-channels",
+          label: t(lang, "mergeChannelsMenu"),
+          icon: <Stack size={15} />,
+          disabled: count < 2,
+          onSelect: () => setMergeTarget({ folder: path, label: path || t(lang, "workspaceRoot") }),
+        },
+        ...(dupelensConfigured
+          ? [
+              {
+                key: "dedupe",
+                label: t(lang, "dedupeMenuCheck"),
+                icon: <CopySimple size={15} />,
+                disabled: count < 2,
+                onSelect: () => nav("/dedupe", { state: { folders: [path], name: path || t(lang, "workspaceRoot") } }),
+              },
+            ]
+          : []),
+        ...analysisMenuItems(
+          picked.folders.length || picked.file_ids.length ? picked : { file_ids: [], folders: [path] },
+          path.split("/").pop() || t(lang, "workspaceRoot"),
+        ).map((item) => ({ ...item, disabled: count === 0 })),
+        { key: "export", label: t(lang, "exportEllipsis"), icon: <ExportIcon size={15} />, separated: true, disabled: count === 0, onSelect: () => exportFolder(path) },
         { key: "upload", label: t(lang, "uploadFilesHere"), icon: <UploadSimple size={15} />, separated: true, onSelect: () => uploadInto(path, false) },
         { key: "upload-dir", label: t(lang, "uploadFolderHere"), icon: <FolderSimplePlus size={15} />, onSelect: () => uploadInto(path, true) },
         { key: "mkdir", label: t(lang, "newFolder"), icon: <FolderPlus size={15} />, onSelect: () => setNameAction({ mode: "newFolder", parent: path }) },
@@ -715,6 +946,37 @@ export function Workspace() {
         icon: <SquaresFour size={15} />,
         onSelect: () => void handleOpenInStudio((exportChecked ? checkedFiles : [file]).map((f) => f.id)),
       },
+      ...analysisMenuItems(selectionFor({ file: file.id }), file.folder.split("/").pop() || file.name, exportChecked ? checkedFiles.length : undefined),
+      ...(exportChecked
+        ? [
+            {
+              key: "merge-channels",
+              label: `${t(lang, "mergeChannelsMenu")} (${checkedFiles.length})`,
+              icon: <Stack size={15} />,
+              onSelect: () =>
+                setMergeTarget({
+                  fileIds: checkedFiles.map((f) => f.id),
+                  label: `${checkedFiles.length} ${t(lang, "nFiles")}`,
+                }),
+            },
+          ]
+        : []),
+      ...(dupelensConfigured && exportChecked
+        ? [
+            {
+              key: "dedupe",
+              label: `${t(lang, "dedupeMenuCheck")} (${checkedFiles.length})`,
+              icon: <CopySimple size={15} />,
+              onSelect: () =>
+                nav("/dedupe", {
+                  state: {
+                    fileIds: checkedFiles.map((f) => f.id),
+                    name: `${checkedFiles.length} ${t(lang, "nFiles")}`,
+                  },
+                }),
+            },
+          ]
+        : []),
       isSlide(file)
         ? { key: "slide", label: t(lang, "openSlide"), icon: <Stack size={15} />, onSelect: () => nav(`/slide/${file.id}`) }
         : { key: "advanced", label: t(lang, "openAdvanced"), icon: <SlidersHorizontal size={15} />, onSelect: () => nav(`/advanced/${file.id}`) },
@@ -735,6 +997,23 @@ export function Workspace() {
         separated: true,
         onSelect: () => exportFiles(exportChecked ? checkedFiles : [file]),
       },
+      ...(!exportChecked
+        ? [
+            {
+              key: "download-original",
+              label: t(lang, "downloadOriginal"),
+              icon: <DownloadSimple size={15} />,
+              onSelect: () => {
+                const a = document.createElement("a");
+                a.href = fileDownloadUrl(file.id);
+                a.download = "";
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+              },
+            },
+          ]
+        : []),
       ...(isAdmin
         ? [
             {
@@ -759,11 +1038,18 @@ export function Workspace() {
             },
           ]
         : []),
-      { key: "rename", label: t(lang, "rename"), icon: <PencilSimple size={15} />, separated: true, onSelect: () => setNameAction({ mode: "renameFile", file }) },
+      { key: "cut", label: t(lang, "cut"), icon: <Scissors size={15} />, separated: true, onSelect: () => useApp.getState().setClipboard(selectionFor({ file: file.id })) },
+      { key: "move", label: t(lang, "moveTo"), icon: <ArrowElbowDownRight size={15} />, onSelect: () => setMoveDialog(selectionFor({ file: file.id })) },
+      { key: "rename", label: t(lang, "rename"), icon: <PencilSimple size={15} />, onSelect: () => setNameAction({ mode: "renameFile", file }) },
       { key: "delete", label: t(lang, "delete"), icon: <Trash size={15} />, danger: true, onSelect: () => setDeleteAction({ type: "file", file }) },
     );
     setMenu({ x, y, title: joinPath(file.folder, file.name), items });
   }
+
+  // A stable callback for the memoised tree (openMenu itself changes on every render).
+  const openMenuRef = useRef(openMenu);
+  openMenuRef.current = openMenu;
+  const stableOpenMenu = useCallback((target: TreeTarget, x: number, y: number) => openMenuRef.current(target, x, y), []);
 
   async function rebuild(body: { file_ids?: string[]; folders?: string[] }, affected: FileSummary[]) {
     try {
@@ -799,7 +1085,13 @@ export function Workspace() {
 
   async function submitDelete() {
     if (!deleteAction) return;
-    if (deleteAction.type === "folder") {
+    if (deleteAction.type === "selection") {
+      // Folders first (their files go with them), then loose files that are still there.
+      for (const path of deleteAction.items.folders) await deleteFolder(path).catch(() => undefined);
+      const remaining = new Set(useApp.getState().files.map((f) => f.id));
+      for (const id of deleteAction.items.file_ids) if (remaining.has(id)) await deleteFile(id).catch(() => undefined);
+      useApp.getState().clearSelection();
+    } else if (deleteAction.type === "folder") {
       await deleteFolder(deleteAction.path);
       if (useApp.getState().currentFolder.startsWith(deleteAction.path)) setCurrentFolder(parentPath(deleteAction.path));
     } else {
@@ -821,7 +1113,7 @@ export function Workspace() {
   }
 
   const umPerPx = Number(selected?.voxel_um?.[0] || slide?.um_per_px || 0);
-  const newScaleBarUm = umPerPx > 0 && cropBox.w > 0 ? niceScaleUm(umPerPx, cropBox.w)[0] : 0;
+  const newScaleBarUm = autoScaleUm(umPerPx, cropBox.w, selected ?? undefined)?.[0] ?? 0;
 
   // Shared Crop Control Bar rendered when cropping is active
   const cropToolbar = cropping && selected && (
@@ -831,27 +1123,27 @@ export function Workspace() {
       onDoubleClick={(e) => e.stopPropagation()}
       className="fade-in absolute inset-x-3 top-14 z-30 mx-auto max-w-3xl"
     >
-      <Glass tone="dark" shape="island" className="flex flex-col gap-2.5 p-3 text-[11.5px] text-white shadow-2xl">
+      <Glass tone="dark" shape="island" className="flex flex-col gap-2.5 p-3 text-xs text-white shadow-2xl">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-sky-400/20 text-sky-300">
               <Crop size={14} weight="bold" />
             </span>
             <span className="font-semibold tracking-tight">{t(lang, "cropTitle")}</span>
-            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-sky-200">
+            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-sky-200">
               {Math.round(cropBox.w)} × {Math.round(cropBox.h)} px
             </span>
             {newScaleBarUm > 0 && (
-              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-emerald-300">
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-2xs tabular-nums text-emerald-300">
                 {t(lang, "cropNewScale")}: {formatUm(newScaleBarUm)}
               </span>
             )}
           </div>
-          <span className="hidden text-[11px] text-white/50 sm:inline">{t(lang, "cropRegionInfo")}</span>
+          <span className="hidden text-xs text-white/50 sm:inline">{t(lang, "cropRegionInfo")}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-[11px] text-white/60">{t(lang, "cropRatio")}:</span>
+          <span className="mr-1 text-xs text-white/60">{t(lang, "cropRatio")}:</span>
           {ASPECT_PRESETS.map((preset) => {
             const active = aspectPreset === preset.key;
             const label =
@@ -866,7 +1158,7 @@ export function Workspace() {
                 type="button"
                 onClick={() => setAspectPreset(preset.key)}
                 aria-pressed={active}
-                className={`cursor-pointer rounded-md px-2 py-1 font-mono text-[11px] transition-colors ${
+                className={`cursor-pointer rounded-md px-2 py-1 font-mono text-xs transition-colors ${
                   active
                     ? "bg-sky-400 font-semibold text-slate-950 shadow-sm"
                     : "bg-white/8 text-white/75 hover:bg-white/15 hover:text-white"
@@ -878,7 +1170,7 @@ export function Workspace() {
           })}
 
           {aspectPreset === "custom" && (
-            <div className="ml-1 inline-flex items-center gap-1 rounded-md border border-white/15 bg-black/40 px-1.5 py-0.5 font-mono text-[11px]">
+            <div className="ml-1 inline-flex items-center gap-1 rounded-md border border-white/15 bg-black/40 px-1.5 py-0.5 font-mono text-xs">
               <input
                 type="number"
                 min={0.1}
@@ -906,7 +1198,7 @@ export function Workspace() {
             type="button"
             disabled={detectingNucleus}
             onClick={() => void handleDetectNucleus()}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-400/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-400/30 disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-400/20 px-2.5 py-1 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-400/30 disabled:opacity-50"
             title={t(lang, "autoNucleusCenter")}
           >
             <Crosshair size={13} weight="bold" />
@@ -922,7 +1214,7 @@ export function Workspace() {
                     key={nuc.id}
                     type="button"
                     onClick={() => handleSelectNucleus(nuc.id)}
-                    className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                    className={`cursor-pointer rounded px-1.5 py-0.5 font-mono text-2xs transition-colors ${
                       isTarget
                         ? "bg-emerald-400 font-bold text-slate-950"
                         : "bg-white/10 text-emerald-200 hover:bg-white/20"
@@ -938,14 +1230,14 @@ export function Workspace() {
 
         <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2">
           <label className="flex min-w-[180px] flex-1 items-center gap-2 rounded-lg border border-white/12 bg-black/35 px-2.5 py-1">
-            <span className="shrink-0 text-[11px] text-white/55">{t(lang, "fileName")}</span>
+            <span className="shrink-0 text-xs text-white/55">{t(lang, "fileName")}</span>
             <input
               type="text"
               value={cropName}
               onChange={(e) => setCropName(e.target.value)}
               placeholder={`${selected.name.replace(/\.[^.]+$/, "")}_crop_${Math.round(cropBox.w)}x${Math.round(cropBox.h)}`}
               aria-label={t(lang, "cropNamePlaceholder")}
-              className="min-w-0 flex-1 bg-transparent font-mono text-[11px] text-white placeholder:text-white/30 focus:outline-none"
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs text-white placeholder:text-white/30 focus:outline-none"
             />
           </label>
 
@@ -953,7 +1245,7 @@ export function Workspace() {
             <button
               type="button"
               onClick={resetCropBox}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/8 px-2.5 text-[11px] text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/8 px-2.5 text-xs text-white/75 transition-colors hover:bg-white/15 hover:text-white"
             >
               <ArrowCounterClockwise size={13} />
               {t(lang, "cropReset")}
@@ -961,7 +1253,7 @@ export function Workspace() {
             <button
               type="button"
               onClick={() => setCropping(false)}
-              className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/8 px-2.5 text-[11px] text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-white/8 px-2.5 text-xs text-white/75 transition-colors hover:bg-white/15 hover:text-white"
             >
               <X size={13} />
               {t(lang, "cropCancel")}
@@ -970,7 +1262,7 @@ export function Workspace() {
               type="button"
               disabled={croppingBusy}
               onClick={() => void handleCreateCrop("inplace")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-emerald-400/20 px-2.5 text-[11px] font-semibold text-emerald-200 transition-all hover:bg-emerald-400/30 disabled:opacity-50"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-emerald-400/20 px-2.5 text-xs font-semibold text-emerald-200 transition-all hover:bg-emerald-400/30 disabled:opacity-50"
             >
               <Check size={13} weight="bold" />
               {croppingBusy ? t(lang, "applyingChanges") : t(lang, "applyInplace")}
@@ -979,7 +1271,7 @@ export function Workspace() {
               type="button"
               disabled={croppingBusy}
               onClick={() => void handleCreateCrop("new")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sky-400 px-3 text-[11px] font-semibold text-slate-950 shadow-sm transition-all hover:bg-sky-300 disabled:opacity-50"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-sky-400 px-3 text-xs font-semibold text-slate-950 shadow-sm transition-all hover:bg-sky-300 disabled:opacity-50"
             >
               <Sparkle size={13} weight="fill" />
               {croppingBusy ? t(lang, "cropCreating") : t(lang, "cropSaveNew")}
@@ -1015,10 +1307,86 @@ export function Workspace() {
           >
             <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors group-hover:bg-[var(--accent)] group-focus-visible:bg-[var(--accent)] group-active:bg-[var(--accent)]" />
           </div>
-          <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-[12px] text-[var(--text-dim)]">
+          {pickedCount > 0 && (
+            <div className="flex flex-wrap items-center gap-1 border-b border-[var(--line)] bg-[var(--accent-soft)] px-2 py-1.5 text-sm">
+              <span className="mr-auto px-1 font-medium text-[var(--accent)]">
+                {t(lang, "selectedItems")} {pickedCount} {t(lang, "items")}
+              </span>
+              <button type="button" onClick={() => setMoveDialog(currentSelection())} className={barButton} title={t(lang, "moveTo")}>
+                <ArrowElbowDownRight size={15} className="shrink-0" />
+                {t(lang, "moveTo")}
+              </button>
+              {selectedIds.length > 0 && (
+                <button type="button" onClick={(event) => openProjectPicker(event, selectedIds)} className={barButton} title={t(lang, "addToProject")}>
+                  <SquaresFour size={15} className="shrink-0" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={(event) => openAnalysisMenu(event, currentSelection(), `${pickedCount} ${t(lang, "items")}`)}
+                className={barButton}
+                title={t(lang, "analysis")}
+                aria-haspopup="menu"
+              >
+                <ChartBar size={15} className="shrink-0" />
+              </button>
+              {selectedIds.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMergeTarget({
+                      fileIds: selectedIds,
+                      label: `${selectedIds.length} ${t(lang, "nFiles")}`,
+                    })
+                  }
+                  className={barButton}
+                  title={t(lang, "mergeChannelsMenu")}
+                >
+                  <Stack size={15} className="shrink-0" />
+                </button>
+              )}
+              {dupelensConfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sel = currentSelection();
+                    nav("/dedupe", {
+                      state: {
+                        fileIds: sel.file_ids,
+                        folders: sel.folders,
+                        name: `${pickedCount} ${t(lang, "items")}`,
+                      },
+                    });
+                  }}
+                  className={barButton}
+                  title={t(lang, "navDedupe")}
+                >
+                  <CopySimple size={15} className="shrink-0" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const sel = currentSelection();
+                  setExportTarget({ fileIds: sel.file_ids, folders: sel.folders, label: `${pickedCount} ${t(lang, "items")}` });
+                }}
+                className={barButton}
+                title={t(lang, "exportSelected")}
+              >
+                <ExportIcon size={15} className="shrink-0" />
+              </button>
+              <button type="button" onClick={() => setDeleteAction({ type: "selection", items: currentSelection() })} className={`${barButton} text-[var(--danger)]`} title={t(lang, "deleteSelected")}>
+                <Trash size={15} className="shrink-0" />
+              </button>
+              <button type="button" onClick={() => useApp.getState().clearSelection()} className={barButton} title={t(lang, "clearSelection")}>
+                <X size={14} className="shrink-0" />
+              </button>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-sm text-[var(--text-dim)]">
             <span className="inline-flex items-center gap-2 font-medium text-[var(--text)]">
               {t(lang, "files")}
-              <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent)]">
+              <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-2xs font-semibold text-[var(--accent)]">
                 {files.length}
               </span>
             </span>
@@ -1027,7 +1395,7 @@ export function Workspace() {
                 <button
                   type="button"
                   onClick={() => void handleOpenInStudio(selectedIds.length > 0 ? selectedIds : selected ? [selected.id] : [])}
-                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:opacity-90"
+                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-1 text-xs font-medium text-[var(--accent)] transition-colors hover:opacity-90"
                   title={t(lang, "addToProject")}
                 >
                   <SquaresFour size={13} weight="duotone" />
@@ -1039,7 +1407,7 @@ export function Workspace() {
                 <button
                   type="button"
                   onClick={() => checkAll(!allChecked)}
-                  className="rounded-md px-1.5 py-1 text-[11px] transition-colors hover:bg-[var(--bg)] hover:text-[var(--text)]"
+                  className="rounded-md px-1.5 py-1 text-xs transition-colors hover:bg-[var(--bg)] hover:text-[var(--text)]"
                 >
                   {t(lang, allChecked ? "clearSelection" : "selectAll")}
                 </button>
@@ -1060,27 +1428,29 @@ export function Workspace() {
           </div>
 
           {error && (
-            <p role="alert" className="mx-3 mb-2 rounded-lg bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] px-2.5 py-1.5 text-[12px] leading-5 text-[var(--danger)]">
+            <p role="alert" className="mx-3 mb-2 rounded-lg bg-[color-mix(in_srgb,var(--danger)_10%,transparent)] px-2.5 py-1.5 text-sm leading-5 text-[var(--danger)]">
               {error}
             </p>
           )}
 
           <div className="min-h-0 flex-1 overflow-auto border-t border-[var(--line)] max-lg:max-h-[70dvh]">
-            <FileTree onMenu={openMenu} />
+            <FileTree onMenu={stableOpenMenu} />
             {files.length === 0 && (
-              <p className="mx-3 my-4 rounded-xl border border-dashed border-[var(--line)] px-4 py-8 text-center text-[12px] leading-5 text-[var(--text-dim)]">
+              <p className="mx-3 my-4 rounded-xl border border-dashed border-[var(--line)] px-4 py-8 text-center text-sm leading-5 text-[var(--text-dim)]">
                 <FileIcon size={24} weight="duotone" className="mx-auto mb-2 text-[var(--accent)]" />
                 {t(lang, "emptyFiles")}
               </p>
             )}
           </div>
-          <p className="border-t border-[var(--line)] px-3 py-2 text-[11px] leading-4 text-[var(--text-dim)]">{t(lang, "treeHint")}</p>
+          <p className="border-t border-[var(--line)] px-3 py-2 text-xs leading-4 text-[var(--text-dim)]">
+            {clipboard ? `${t(lang, "cut")}: ${clipboard.file_ids.length + clipboard.folders.length} ${t(lang, "items")} · Ctrl/⌘+V` : t(lang, "dragHint")}
+          </p>
         </Glass>
 
         {/* Center Pane: Optical Viewport */}
         <main className="relative min-h-[450px] bg-[var(--well)]">
           {cropToast && (
-            <div className="fade-in absolute right-3 top-14 z-30 flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-slate-950/90 px-3 py-2 text-[12px] text-emerald-200 shadow-xl backdrop-blur">
+            <div className="fade-in absolute right-3 top-14 z-30 flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-slate-950/90 px-3 py-2 text-sm text-emerald-200 shadow-xl backdrop-blur">
               <CheckCircle size={16} weight="fill" className="shrink-0 text-emerald-400" />
               <span>
                 {t(lang, "cropSuccess")}: <strong className="font-mono text-white">{cropToast.name}</strong>
@@ -1092,7 +1462,7 @@ export function Workspace() {
                   setTab("export");
                   setCropToast(null);
                 }}
-                className="ml-1 rounded-md bg-emerald-400/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-400/30"
+                className="ml-1 rounded-md bg-emerald-400/20 px-2 py-0.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/30"
               >
                 {t(lang, "export")}
               </button>
@@ -1107,16 +1477,18 @@ export function Workspace() {
             </div>
           )}
 
-          {selected && selectedIsSlide ? (
+          {folderView !== null ? (
+            <FolderView path={folderView} onMenu={stableOpenMenu} />
+          ) : selected && selectedIsSlide ? (
             <div className="flex h-full min-h-[450px] flex-col">
-              <div className="flex min-h-10 items-center gap-1.5 border-b border-white/[0.07] bg-black/30 px-3 text-[11px] text-white/65">
+              <div className="flex min-h-10 items-center gap-1.5 border-b border-white/[0.07] bg-black/30 px-3 text-xs text-white/65">
                 <SlideZoomControls viewer={slideViewer} view={slideReady ? slideView : null} />
                 <span className="mx-1 h-4 w-px bg-white/10" aria-hidden />
                 <button
                   type="button"
                   onClick={() => (cropping ? setCropping(false) : startCropping())}
                   aria-pressed={cropping}
-                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors ${
                     cropping ? "bg-sky-400 text-slate-950 shadow-sm" : "text-white/75 hover:bg-white/10 hover:text-white"
                   }`}
                 >
@@ -1160,7 +1532,7 @@ export function Workspace() {
                       type="button"
                       onClick={() => setScaleBar((value) => !value)}
                       aria-pressed={scaleBar}
-                      className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                      className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                         scaleBar ? "bg-sky-400 text-slate-950 shadow-sm" : "text-white/70 hover:bg-white/10 hover:text-white"
                       }`}
                     >
@@ -1170,7 +1542,7 @@ export function Workspace() {
                   {cropToolbar}
                   {selected.channels.length > 0 && (
                     <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-10rem,34rem)] overflow-visible p-1">
-                      <ChannelToggles channels={selected.channels} visible={channelVisible} onToggle={toggleChannel} />
+                      <ChannelToggles channels={displayChannels} visible={channelVisible} onToggle={toggleChannel} />
                     </Glass>
                   )}
                 </SlideStage>
@@ -1198,6 +1570,7 @@ export function Workspace() {
                     imageWidth={imageDimensions.width}
                     imageHeight={imageDimensions.height}
                     umPerPixel={umPerPx}
+                    optics={selected ?? undefined}
                     crop={cropBox}
                     aspectRatio={activeAspectRatio}
                     scaleBar={scaleBar}
@@ -1229,7 +1602,7 @@ export function Workspace() {
                     type="button"
                     onClick={action}
                     aria-pressed={active}
-                    className={`cursor-pointer rounded-md px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                    className={`cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                       active ? "bg-white text-slate-950 shadow-sm" : "text-white/70 hover:bg-white/10 hover:text-white"
                     }`}
                   >
@@ -1243,7 +1616,7 @@ export function Workspace() {
                       type="button"
                       onClick={() => (cropping ? setCropping(false) : startCropping())}
                       aria-pressed={cropping}
-                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                         cropping
                           ? "bg-sky-400 text-slate-950 shadow-sm"
                           : "text-sky-300 hover:bg-sky-400/15 hover:text-sky-200"
@@ -1261,7 +1634,7 @@ export function Workspace() {
 
               {selected && selected.channels.length > 0 && (
                 <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-1.5rem,36rem)] overflow-visible p-1">
-                  <ChannelToggles channels={selected.channels} visible={channelVisible} onToggle={toggleChannel} />
+                  <ChannelToggles channels={displayChannels} visible={channelVisible} onToggle={toggleChannel} />
                 </Glass>
               )}
             </ZoomStage>
@@ -1270,7 +1643,7 @@ export function Workspace() {
 
         {/* Right Pane: Inspector & Export */}
         <Glass as="aside" shape="panel" className="flex min-h-0 flex-col border-t lg:border-l lg:border-t-0">
-          <div className="flex gap-1 border-b border-[var(--line)] p-2 text-[12px]" role="tablist">
+          <div className="flex gap-1 border-b border-[var(--line)] p-2 text-sm" role="tablist">
             {WORKSPACE_TABS.map(({ key, label }) => (
               <button
                 key={key}
@@ -1291,7 +1664,7 @@ export function Workspace() {
 
           <div className="min-h-0 flex-1 overflow-auto p-4">
             {!selected && (
-              <div className="flex min-h-48 flex-col items-center justify-center text-center text-[13px] leading-5 text-[var(--text-dim)]">
+              <div className="flex min-h-48 flex-col items-center justify-center text-center text-base leading-5 text-[var(--text-dim)]">
                 <FileIcon size={26} weight="duotone" className="mb-3 text-[var(--accent)]" />
                 <p className="max-w-[27ch]">{t(lang, "noneSelected")}</p>
               </div>
@@ -1304,18 +1677,24 @@ export function Workspace() {
                     {/* Header Summary Card */}
                     <div className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
                       <div className="flex items-start justify-between gap-2">
-                        <h2 className="truncate text-[13px] font-semibold tracking-tight text-[var(--text)]" title={selected.name}>
+                        <h2 className="truncate text-base font-semibold tracking-tight text-[var(--text)]" title={selected.name}>
                           {selected.name}
                         </h2>
                         <div className="flex shrink-0 items-center gap-1">
+                          {selected.merged && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-2xs font-medium text-emerald-600 dark:text-emerald-400">
+                              <Stack size={11} weight="bold" />
+                              {t(lang, "mergeChannelsBadge")}
+                            </span>
+                          )}
                           {selected.edited && (
-                            <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-500">
+                            <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-2xs font-medium text-amber-500">
                               <SlidersHorizontal size={11} weight="bold" />
                               {t(lang, "editedBadge")}
                             </span>
                           )}
                           {selected.cropped && (
-                            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent)]">
+                            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-2xs font-medium text-[var(--accent)]">
                               <Crop size={11} weight="bold" />
                               {t(lang, "croppedBadge")}
                               {selected.crop?.ratio_label ? ` ${selected.crop.ratio_label}` : ""}
@@ -1323,7 +1702,7 @@ export function Workspace() {
                           )}
                         </div>
                       </div>
-                      <p className="mt-1 font-mono text-[11px] tabular-nums text-[var(--text-dim)]">
+                      <p className="mt-1 font-mono text-xs tabular-nums text-[var(--text-dim)]">
                         {selected.width ?? "–"} × {selected.height ?? "–"} px
                         {selected.voxel_um?.[0]
                           ? ` · ${formatUm((selected.width ?? 0) * selected.voxel_um[0])} × ${formatUm((selected.height ?? 0) * selected.voxel_um[0])}`
@@ -1334,9 +1713,9 @@ export function Workspace() {
                     {/* Channels Card with Lock */}
                     <div className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3">
                       <div className="mb-2 flex items-center justify-between">
-                        <span className="text-[11.5px] font-semibold text-[var(--text-dim)]">{t(lang, "channels")}</span>
+                        <span className="text-xs font-semibold text-[var(--text-dim)]">{t(lang, "channels")}</span>
                         {channelLocked && (
-                          <span className="inline-flex items-center gap-1 font-mono text-[10px] text-amber-500">
+                          <span className="inline-flex items-center gap-1 font-mono text-2xs text-amber-500">
                             <LockSimple size={11} weight="fill" />
                             {t(lang, "channelsLocked")}
                           </span>
@@ -1344,13 +1723,13 @@ export function Workspace() {
                       </div>
                       <ChannelToggles
                         variant="list"
-                        channels={selected.channels}
+                        channels={displayChannels}
                         visible={channelVisible}
                         onToggle={toggleChannel}
                       />
                     </div>
 
-                    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/30 p-3 text-[12.5px]">
+                    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/30 p-3 text-sm">
                       {isSlide(selected) ? (
                         <>
                           <dt className="text-[var(--text-dim)]">{t(lang, "format")}</dt>
@@ -1387,78 +1766,110 @@ export function Workspace() {
                       <dd>
                         {selected.objective ?? "–"}
                         {selected.na ? ` · NA ${selected.na}` : ""}
+                        {selected.zoom && Math.abs(selected.zoom - 1) > 0.05 ? ` · zoom ${Number(selected.zoom.toFixed(2))}×` : ""}
                       </dd>
                       <dt className="text-[var(--text-dim)]">{t(lang, "voxel")}</dt>
-                      <dd className="font-mono tabular-nums">{formatUm(selected.voxel_um?.[0])}/px</dd>
+                      <dd className="font-mono tabular-nums">
+                        {selected.calibrated === false ? t(lang, "uncalibrated") : `${formatUm(selected.voxel_um?.[0])}/px`}
+                      </dd>
+                      <dt className="text-[var(--text-dim)]">{t(lang, "scaleBar")}</dt>
+                      <dd className="font-mono tabular-nums">
+                        {(() => {
+                          const bar = selected.calibrated === false ? null : autoScaleUm(Number(selected.voxel_um?.[0] || 0), Number(selected.width || 0), selected);
+                          if (!bar) return "–";
+                          return `${bar[0]} µm ${t(lang, selected.magnification ? "scaleBarAutoMag" : "scaleBarAutoWidth")}`;
+                        })()}
+                      </dd>
                       <dt className="text-[var(--text-dim)]">{t(lang, "instrument")}</dt>
                       <dd>{selected.instrument ?? "–"}</dd>
                       <dt className="text-[var(--text-dim)]">{t(lang, "software")}</dt>
                       <dd>{selected.software ?? "–"}</dd>
                       <dt className="text-[var(--text-dim)]">{t(lang, "acquired")}</dt>
-                      <dd className="font-mono text-[11px] tabular-nums">{selected.acquired ?? "–"}</dd>
+                      <dd className="font-mono text-xs tabular-nums">{selected.acquired ?? "–"}</dd>
                     </dl>
 
-                    <div className="mt-5 flex flex-wrap gap-2">
+                    <div className="mt-5 grid gap-2">
                       {isSlide(selected) ? (
-                        <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action min-h-9 flex-1 px-3 text-[12px]">
-                          <Stack size={15} />
+                        <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action w-full min-h-10 px-3">
+                          <Stack size={18} className="shrink-0" />
                           {t(lang, "openSlide")}
                         </button>
                       ) : (
-                        <button type="button" onClick={() => nav(`/advanced/${selected.id}`)} className="primary-action min-h-9 flex-1 px-3 text-[12px]">
-                          <SlidersHorizontal size={15} />
+                        <button type="button" onClick={() => nav(`/advanced/${selected.id}`)} className="primary-action w-full min-h-10 px-3">
+                          <SlidersHorizontal size={18} className="shrink-0" />
                           {t(lang, "openAdvanced")}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => (cropping ? setCropping(false) : startCropping())}
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-[var(--line-strong)] bg-[var(--bg)] px-3 text-[12px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                      >
-                        <Crop size={14} weight="bold" />
-                        {t(lang, "cropTool")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenInStudio(selectedIds.length > 0 ? selectedIds : [selected.id])}
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-[var(--line-strong)] bg-[var(--bg)] px-3 text-[12px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                        title={t(lang, "addToProject")}
-                      >
-                        <SquaresFour size={14} weight="duotone" />
-                        {t(lang, "studio")}
-                      </button>
-                      {(selected.cropped || selected.edited) && (
+                      <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          disabled={restoring}
-                          onClick={() => void handleRestoreOriginal(selected.id)}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 text-[12px] font-medium text-[var(--text-dim)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:opacity-50"
-                          title={t(lang, "restoreOriginal")}
+                          onClick={() => (cropping ? setCropping(false) : startCropping())}
+                          className={secondaryAction}
                         >
-                          <ArrowCounterClockwise size={14} />
-                          {t(lang, "restoreOriginal")}
+                          <Crop size={16} weight="bold" className="shrink-0" />
+                          <span className="truncate">{t(lang, "cropTool")}</span>
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={(event) => openProjectPicker(event, selectedIds.length > 0 ? selectedIds : [selected.id])}
+                          className={secondaryAction}
+                          title={t(lang, "addToProject")}
+                          aria-haspopup="menu"
+                        >
+                          <SquaresFour size={16} weight="duotone" className="shrink-0" />
+                          <span className="truncate">{t(lang, "studio")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(event) =>
+                            openAnalysisMenu(
+                              event,
+                              selectedIds.length > 0 ? { file_ids: selectedIds, folders: [] } : { file_ids: [selected.id], folders: [] },
+                              selected.folder.split("/").pop() || selected.name,
+                            )
+                          }
+                          className={secondaryAction}
+                          title={t(lang, "analysis")}
+                          aria-haspopup="menu"
+                        >
+                          <ChartBar size={16} weight="duotone" className="shrink-0" />
+                          <span className="truncate">{t(lang, "analyzeShort")}</span>
+                        </button>
+                        {(selected.cropped || selected.edited) && (
+                          <button
+                            type="button"
+                            disabled={restoring}
+                            onClick={() => void handleRestoreOriginal(selected.id)}
+                            className={`${secondaryAction} text-[var(--text-dim)] disabled:opacity-50`}
+                            title={t(lang, "restoreOriginal")}
+                          >
+                            <ArrowCounterClockwise size={16} className="shrink-0" />
+                            <span className="truncate">{t(lang, "restoreOriginal")}</span>
+                          </button>
+                        )}
+                      </div>
                       {pendingDelete !== selected.id && (
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(selected.id)}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-2.5 text-[12px] text-[var(--danger)] transition-colors hover:bg-[color-mix(in_srgb,var(--danger)_10%,transparent)]"
-                          title={t(lang, "delete")}
-                        >
-                          <Trash size={14} />
-                        </button>
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete(selected.id)}
+                            className="inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 text-sm text-[var(--danger)] transition-colors hover:bg-[color-mix(in_srgb,var(--danger)_10%,transparent)]"
+                          >
+                            <Trash size={16} className="shrink-0" />
+                            {t(lang, "delete")}
+                          </button>
+                        </div>
                       )}
                     </div>
 
                     {pendingDelete === selected.id && (
                       <div className="mt-4 overflow-hidden rounded-xl border border-[color-mix(in_srgb,var(--danger)_28%,var(--line))] bg-[color-mix(in_srgb,var(--danger)_6%,var(--bg))] p-3">
-                        <p className="text-[12px] leading-5 text-[var(--text-dim)]">{t(lang, "deleteHint")}</p>
+                        <p className="text-sm leading-5 text-[var(--text-dim)]">{t(lang, "deleteHint")}</p>
                         <div className="mt-3 flex gap-2">
-                          <button type="button" onClick={() => void confirmDelete()} className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--danger)] px-3 text-[11px] font-medium text-white">
+                          <button type="button" onClick={() => void confirmDelete()} className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--danger)] px-3 text-xs font-medium text-white">
                             <Check size={13} /> {t(lang, "confirmDelete")}
                           </button>
-                          <button type="button" onClick={() => setPendingDelete(null)} className="inline-flex h-8 items-center gap-1 rounded-lg px-3 text-[11px] text-[var(--text-dim)] hover:bg-[var(--bg)]">
+                          <button type="button" onClick={() => setPendingDelete(null)} className="inline-flex h-8 items-center gap-1 rounded-lg px-3 text-xs text-[var(--text-dim)] hover:bg-[var(--bg)]">
                             <X size={13} /> {t(lang, "cancel")}
                           </button>
                         </div>
@@ -1469,7 +1880,7 @@ export function Workspace() {
 
                 {tab === "metadata" && (
                   <div className="flex flex-col gap-3">
-                    {loadingDetail && <p className="text-[12px] text-[var(--text-dim)]">{t(lang, "loadingFile")}</p>}
+                    {loadingDetail && <p className="text-sm text-[var(--text-dim)]">{t(lang, "loadingFile")}</p>}
                     {!loadingDetail && detail && (
                       <>
                         <label className="relative block">
@@ -1478,7 +1889,7 @@ export function Workspace() {
                             value={q}
                             onChange={(event) => setQ(event.target.value)}
                             placeholder={t(lang, "searchMeta")}
-                            className="h-9 w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] pl-9 pr-3 text-[12.5px] transition-colors focus:border-[var(--accent)] focus:outline-none"
+                            className="h-9 w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] pl-9 pr-3 text-sm transition-colors focus:border-[var(--accent)] focus:outline-none"
                           />
                         </label>
                         <button
@@ -1488,7 +1899,7 @@ export function Workspace() {
                             setCopied(true);
                             window.setTimeout(() => setCopied(false), 1200);
                           }}
-                          className="inline-flex min-h-8 items-center gap-1.5 self-start rounded-lg px-2 text-[12px] text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                          className="inline-flex min-h-8 items-center gap-1.5 self-start rounded-lg px-2 text-sm text-[var(--accent)] hover:bg-[var(--accent-soft)]"
                         >
                           {copied ? <Check size={14} weight="bold" /> : <Copy size={14} />}
                           {copied ? t(lang, "copied") : t(lang, "copyJson")}
@@ -1496,22 +1907,22 @@ export function Workspace() {
 
                         {filteredText.map((row) => (
                           <section key={row.k}>
-                            <h3 className="text-[11.5px] font-semibold text-[var(--text-dim)]">{row.k}</h3>
-                            <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 font-mono text-[10px] leading-relaxed">
+                            <h3 className="text-xs font-semibold text-[var(--text-dim)]">{row.k}</h3>
+                            <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 font-mono text-2xs leading-relaxed">
                               {row.v}
                             </pre>
                           </section>
                         ))}
                         {detail.events?.length ? (
                           <section>
-                            <h3 className="text-[11.5px] font-semibold text-[var(--text-dim)]">{t(lang, "events")}</h3>
-                            <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 font-mono text-[10px] leading-relaxed">
+                            <h3 className="text-xs font-semibold text-[var(--text-dim)]">{t(lang, "events")}</h3>
+                            <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--line)] bg-[var(--bg)] p-2.5 font-mono text-2xs leading-relaxed">
                               {JSON.stringify(detail.events, null, 2)}
                             </pre>
                           </section>
                         ) : null}
                         {filteredText.length === 0 && !detail.events?.length && (
-                          <p className="py-6 text-center text-[12px] text-[var(--text-dim)]">
+                          <p className="py-6 text-center text-sm text-[var(--text-dim)]">
                             {t(lang, q ? "noSearchResults" : "noMetadata")}
                           </p>
                         )}
@@ -1522,21 +1933,23 @@ export function Workspace() {
 
                 {tab === "export" && (
                   <>
-                    <p className="mb-3 truncate font-mono text-[11.5px] text-[var(--text-dim)]" title={exportIds.length === 1 ? joinPath(selected.folder, selected.name) : undefined}>
+                    <p className="mb-3 truncate font-mono text-xs text-[var(--text-dim)]" title={allExportIds.length === 1 ? joinPath(selected.folder, selected.name) : undefined}>
                       {selectedIds.length
                         ? `${t(lang, "checkedCount")} ${selectedIds.length} ${t(lang, "nFiles")}`
                         : joinPath(selected.folder, selected.name)}
                     </p>
-                    {exportIds.length > 0 ? (
-                      <ExportPanel fileIds={exportIds} visible={channelVisible} />
-                    ) : (
-                      <div className="flex flex-col gap-3">
+                    <ExportPanel
+                      fileIds={exportIds}
+                      originalFileIds={allExportIds}
+                      originalOnly={exportIds.length === 0 && allExportIds.length > 0}
+                      visible={channelVisible}
+                    />
+                    {exportIds.length === 0 && isSlide(selected) && (
+                      <div className="mt-4 flex flex-col gap-3 border-t border-[var(--line)] pt-4">
                         <Guide title="export" body="slideExportHint" />
-                        {isSlide(selected) && (
-                          <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action min-h-9 self-start px-4 text-[12px]">
-                            {t(lang, "openSlide")}
-                          </button>
-                        )}
+                        <button type="button" onClick={() => nav(`/slide/${selected.id}`)} className="primary-action min-h-9 self-start px-4 text-sm">
+                          {t(lang, "openSlide")}
+                        </button>
                       </div>
                     )}
                   </>
@@ -1546,7 +1959,7 @@ export function Workspace() {
           </div>
 
           {selected && (
-            <p className="border-t border-[var(--line)] px-4 py-2 font-mono text-[10px] text-[var(--text-dim)] tabular-nums">
+            <p className="border-t border-[var(--line)] px-4 py-2 font-mono text-2xs text-[var(--text-dim)] tabular-nums">
               T{axisSize(selected.axes, "T")} · Z{axisSize(selected.axes, "Z")} · C{axisSize(selected.axes, "C")} · P{axisSize(selected.axes, "P")}
             </p>
           )}
@@ -1570,7 +1983,7 @@ export function Workspace() {
         subtitle={
           exportTarget && (
             <>
-              <span className="block truncate font-mono text-[11px] text-[var(--text)]">/{exportTarget.label}</span>
+              <span className="block truncate font-mono text-xs text-[var(--text)]">/{exportTarget.label}</span>
               {t(lang, "exportStructureHint")}
             </>
           )
@@ -1578,11 +1991,14 @@ export function Workspace() {
         onClose={() => setExportTarget(null)}
         width={460}
       >
-        {exportTarget && (
+        {exportTarget && exportModalCounts && (
           <ExportPanel
-            fileIds={exportTarget.fileIds}
+            fileIds={exportModalCounts.nd2FileIds}
+            originalFileIds={exportTarget.fileIds}
             folders={exportTarget.folders}
-            fileCount={exportTarget.folders.reduce((sum, f) => sum + countFilesIn(files, f), exportTarget.fileIds.length)}
+            fileCount={exportModalCounts.nd2Count}
+            originalFileCount={exportModalCounts.allCount}
+            originalOnly={exportModalCounts.originalOnly}
             visible={channelVisible}
           />
         )}
@@ -1605,11 +2021,18 @@ export function Workspace() {
 
       <ConfirmDialog
         open={Boolean(deleteAction)}
-        title={t(lang, deleteAction?.type === "folder" ? "deleteFolder" : "delete")}
+        title={t(lang, deleteAction?.type === "folder" ? "deleteFolder" : deleteAction?.type === "selection" ? "deleteSelected" : "delete")}
         body={
-          deleteAction && (
+          deleteAction?.type === "selection" ? (
             <>
-              <span className="mb-1 block truncate font-mono text-[11px] text-[var(--text)]">
+              <span className="mb-1 block font-mono text-xs text-[var(--text)]">
+                {deleteAction.items.file_ids.length} {t(lang, "nFiles")} · {deleteAction.items.folders.length} {t(lang, "subfolders")}
+              </span>
+              {t(lang, "deleteSelectedHint")}
+            </>
+          ) : deleteAction && (
+            <>
+              <span className="mb-1 block truncate font-mono text-xs text-[var(--text)]">
                 /{deleteAction.type === "folder" ? deleteAction.path : joinPath(deleteAction.file.folder, deleteAction.file.name)}
               </span>
               {t(lang, deleteAction.type === "folder" ? "deleteFolderHint" : "deleteHint")}
@@ -1621,6 +2044,10 @@ export function Workspace() {
         onConfirm={submitDelete}
         onClose={() => setDeleteAction(null)}
       />
+      {moveDialog && <MoveDialog items={moveDialog} onClose={() => setMoveDialog(null)} />}
+      <OrganizeDialog folder={organizeFolder} onClose={() => setOrganizeFolder(null)} />
+      <MergeChannelsDialog target={mergeTarget} onClose={() => setMergeTarget(null)} />
+      <MoveToast />
     </Shell>
   );
 }
