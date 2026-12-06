@@ -413,25 +413,26 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
                 return path
 
         channels = [dict(c) for c in (meta.get("channels") or [])]
-        # Apply optional per-file channel edits passed from Studio live session
-        file_ch_edits = (req.channel_edits_by_file or {}).get(file_id)
-        if file_ch_edits:
-            for idx, ed in enumerate(file_ch_edits):
-                target_idx = ed.index if ed.index is not None else idx
-                if 0 <= target_idx < len(channels):
-                    ch = channels[target_idx]
-                    if ed.brightness is not None:
-                        ch["brightness"] = float(ed.brightness)
-                    if ed.min_pct is not None:
-                        ch["min_pct"] = float(ed.min_pct)
-                    if ed.max_pct is not None:
-                        ch["max_pct"] = float(ed.max_pct)
-                    if ed.gamma is not None:
-                        ch["lut_gamma"] = float(ed.gamma)
-                    if ed.visible is not None:
-                        ch["visible"] = bool(ed.visible)
-                    if ed.color and len(ed.color) >= 3:
-                        ch["color"] = [int(ed.color[0]) & 255, int(ed.color[1]) & 255, int(ed.color[2]) & 255]
+        if not req.use_file_lut:
+            # Apply optional per-file channel edits passed from Studio live session
+            file_ch_edits = (req.channel_edits_by_file or {}).get(file_id)
+            if file_ch_edits:
+                for idx, ed in enumerate(file_ch_edits):
+                    target_idx = ed.index if ed.index is not None else idx
+                    if 0 <= target_idx < len(channels):
+                        ch = channels[target_idx]
+                        if ed.brightness is not None:
+                            ch["brightness"] = float(ed.brightness)
+                        if ed.min_pct is not None:
+                            ch["min_pct"] = float(ed.min_pct)
+                        if ed.max_pct is not None:
+                            ch["max_pct"] = float(ed.max_pct)
+                        if ed.gamma is not None:
+                            ch["lut_gamma"] = float(ed.gamma)
+                        if ed.visible is not None:
+                            ch["visible"] = bool(ed.visible)
+                        if ed.color and len(ed.color) >= 3:
+                            ch["color"] = [int(ed.color[0]) & 255, int(ed.color[1]) & 255, int(ed.color[2]) & 255]
 
         file_crop = (req.crops_by_file or {}).get(file_id)
 
@@ -471,7 +472,19 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
                 planes = [np.ascontiguousarray(pl[..., cy0:cy1, cx0:cx1]) for pl in planes]
                 meta = {**meta, "width": cx1 - cx0, "height": cy1 - cy0}
             tag = _coord_tag(t, z, p, sizes)
-            luts = build_luts(planes, channels, req.luts, req.visible)
+            luts = build_luts(
+                planes,
+                channels,
+                req.luts,
+                req.visible,
+                use_file_lut=req.use_file_lut,
+                display_color_overrides=req.display_color_overrides,
+                bits_significant=bits_sig,
+            )
+            lut_colors = [
+                (luts[i].color if i < len(luts) and luts[i].color else None) or (colors[i] if i < len(colors) else [255, 255, 255])
+                for i in range(len(planes))
+            ]
             shown = _visible_channels(len(planes), luts, req.visible)
             ch_names = [_safe_stem(names[i] if i < len(names) else f"C{i}") for i in range(len(planes))]
             want_composite = req.channels_mode in ("composite", "both")
@@ -481,7 +494,7 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
                 ch_gains = [float(getattr(luts[i], "brightness", 1.0)) if i < len(luts) else 1.0 for i in range(len(planes))]
                 if want_composite:
                     dest = target(_export_filename(stem, tag=tag, role=composite_role, ext="ome.tif"))
-                    _write_ome_tiff(dest, planes, names, colors, voxel, bits_sig, ch_gains)
+                    _write_ome_tiff(dest, planes, names, lut_colors, voxel, bits_sig, ch_gains)
                 if want_split:
                     for i in shown:
                         dest = target(_export_filename(stem, tag=tag, role=ch_names[i], ext="ome.tif"))
@@ -489,7 +502,7 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
                             dest,
                             [planes[i]],
                             [names[i] if i < len(names) else f"C{i}"],
-                            [colors[i] if i < len(colors) else [255, 255, 255]],
+                            [lut_colors[i]],
                             voxel,
                             bits_sig,
                             [ch_gains[i]],
@@ -500,15 +513,14 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
             # Viewable 8-bit images. For OME-TIFF they are companions with the same base name,
             # so ordinary viewers never only get the (dark looking) raw 12/16-bit files.
             if want_composite and shown:
-                rgb = composite_rgb(planes, luts, colors, req.visible)
+                rgb = composite_rgb(planes, luts, lut_colors, req.visible)
                 if bar_ok:
                     rgb = draw_scale_bar(rgb, float(voxel[0]), **bar_opts)
                 dest = target(_export_filename(stem, tag=tag, role=composite_role, ext=ext))
                 _save_display(dest, rgb, display_fmt, req.jpeg_quality, voxel)
             if want_split:
                 for i in shown:
-                    fallback = colors[i] if i < len(colors) else [255, 255, 255]
-                    ch_rgb = _channel_rgb(planes[i], luts[i], fallback)
+                    ch_rgb = _channel_rgb(planes[i], luts[i], lut_colors[i])
                     if bar_ok:
                         ch_rgb = draw_scale_bar(ch_rgb, float(voxel[0]), **bar_opts)
                     dest = target(_export_filename(stem, tag=tag, role=ch_names[i], ext=ext))

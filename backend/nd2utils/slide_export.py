@@ -52,6 +52,7 @@ class SlideExportRequest(BaseModel):
     scale_bar: bool = True
     jpeg_quality: int = Field(default=92, ge=40, le=100)
     pyramid: bool = True
+    use_file_lut: bool = True
 
 
 class ExportPlan(BaseModel):
@@ -312,13 +313,34 @@ def _composite_tiles(slide: Slide, p: ExportPlan, req: SlideExportRequest, compo
                 progress(done / total)
 
 
+def _native_slide_luts(slide: Slide, meta: dict[str, Any], req_luts: list[LutSetting]) -> list[LutSetting]:
+    channels = meta.get("channels") or []
+    bits_sig = meta.get("bits_significant")
+    dtype_max = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
+    fallback_max = float(2 ** int(bits_sig) - 1) if bits_sig else dtype_max
+    out: list[LutSetting] = []
+    for c in range(slide.n_channels):
+        ch = channels[c] if c < len(channels) else {}
+        lo = float(ch["lut_min"]) if ch.get("lut_min") is not None else 0.0
+        smax = ch.get("suggested_max")
+        data_max = float(smax) if smax is not None and float(smax) > 0 else fallback_max
+        fmax = ch.get("lut_max")
+        hi = float(fmax) if fmax is not None and float(fmax) > lo else max(data_max, lo + 1.0)
+        gamma = float(ch.get("lut_gamma") or 1.0)
+        color = list(ch.get("color") or [255, 255, 255])
+        vis = req_luts[c].visible if c < len(req_luts) else bool(ch.get("visible", True))
+        out.append(LutSetting(min=lo, max=hi, gamma=gamma, visible=vis, color=color))
+    return out
+
+
 def write_composite(slide: Slide, p: ExportPlan, req: SlideExportRequest, meta: dict[str, Any], dest: Path, progress) -> None:
     colors = [c.get("color") or [255, 255, 255] for c in meta.get("channels") or []]
-    shown = [c for c in p.channels if not (c < len(req.luts) and not req.luts[c].visible)]
+    luts = _native_slide_luts(slide, meta, req.luts) if req.use_file_lut else req.luts
+    shown = [c for c in p.channels if not (c < len(luts) and not luts[c].visible)]
     if not shown:
         raise SlideExportError("Nothing to export: all channels are hidden.", "empty")
     p = p.model_copy(update={"channels": shown})
-    compose = Compositor(slide, shown, req.luts, colors)
+    compose = Compositor(slide, shown, luts, colors)
     patch = _scale_bar_patch(p.width, p.height, p.um_per_px, meta.get("magnification")) if req.scale_bar else None
     if req.format == "tiff":
         resolution = (1e4 / p.um_per_px, 1e4 / p.um_per_px) if p.um_per_px else None

@@ -194,6 +194,8 @@ class ExportRequest(BaseModel):
     visible: list[bool] | None = None
     crops_by_file: dict[str, CropBoxSpec] | None = None
     channel_edits_by_file: dict[str, list[ChannelEdit]] | None = None
+    use_file_lut: bool = True
+    display_color_overrides: dict[str, list[int]] | None = None
 
 
 class JobInfo(BaseModel):

@@ -3,6 +3,7 @@ import { CornersOut, MagnifyingGlassMinus, MagnifyingGlassPlus } from "@phosphor
 import { t } from "../i18n";
 import { clientSettings } from "../lib/api";
 import { detailMessage } from "../lib/format";
+import { resolveDisplayColor, type DisplayColorSettings } from "../lib/channelColors";
 import { MAX_SCALE, SlideViewer, type ChannelDisplay, type Rect, type RenderMode, type ViewState } from "../lib/slide";
 import { readPref } from "../lib/storage";
 import type { SlideInfo } from "../lib/types";
@@ -25,12 +26,13 @@ export function displayKey(id: string): string {
 }
 
 /** Initial display: server auto-contrast, the file's channel colors, everything visible. */
-export function defaultDisplay(info: SlideInfo): ChannelDisplay[] {
+export function defaultDisplay(info: SlideInfo, displayColors?: DisplayColorSettings): ChannelDisplay[] {
   return info.channels.map((ch, i) => {
     const auto = info.autoscale[i];
+    const baseColor = ch.color ?? [255, 255, 255];
     return {
       visible: true,
-      color: ch.color ?? [255, 255, 255],
+      color: displayColors ? resolveDisplayColor(baseColor, ch.name, displayColors) : baseColor,
       min: auto?.min ?? 0,
       max: auto?.max ?? ch.suggested_max ?? 255,
       gamma: 1,
@@ -39,14 +41,14 @@ export function defaultDisplay(info: SlideInfo): ChannelDisplay[] {
 }
 
 /** The display last used for this slide (shared by the workspace and the slide viewer). */
-export function loadDisplay(info: SlideInfo): ChannelDisplay[] {
+export function loadDisplay(info: SlideInfo, displayColors?: DisplayColorSettings): ChannelDisplay[] {
   try {
     const saved = JSON.parse(readPref(displayKey(info.id)) ?? "null") as ChannelDisplay[] | null;
     if (Array.isArray(saved) && saved.length === info.channels.length) return saved;
   } catch {
     // fall back to the defaults
   }
-  return defaultDisplay(info);
+  return defaultDisplay(info, displayColors);
 }
 
 let gpuProbe: boolean | null = null;

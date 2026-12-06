@@ -7,6 +7,7 @@ import type { SlideInfo } from "../lib/types";
 import { useApp } from "../store";
 
 const SWATCHES = [
+  [0, 0, 255],
   [40, 110, 255],
   [0, 255, 0],
   [255, 0, 0],

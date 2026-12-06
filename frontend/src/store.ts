@@ -1,5 +1,13 @@
 import { create } from "zustand";
 import type { AccessUser, FileDetail, FileSummary, JobInfo, Lang, TextSize, Theme } from "./lib/types";
+import {
+  loadDisplayColors,
+  saveDisplayColors,
+  SCREEN_PRESET_OVERRIDES,
+  type ChannelColorRole,
+  type DisplayColorPreset,
+  type DisplayColorSettings,
+} from "./lib/channelColors";
 import { readPref, writePref } from "./lib/storage";
 import { clearJobs, deleteJob, listJobs, listWorkspaceIfChanged, logout as apiLogout, me, resetWorkspaceEtag, setUnauthorizedHandler } from "./lib/api";
 import { configure as configureCache, signedOut as clearCache } from "./lib/previewCache";
@@ -55,6 +63,11 @@ export interface AppState {
   /** When enabled, channel visibility is preserved when switching between images. */
   channelLocked: boolean;
   lockedChannels: LockedChannelsState;
+  displayColors: DisplayColorSettings;
+  setDisplayColorPreset: (preset: DisplayColorPreset) => void;
+  setDisplayColorOverride: (role: ChannelColorRole, rgb: [number, number, number]) => void;
+  clearDisplayColorOverride: (role: ChannelColorRole) => void;
+  resetDisplayColors: () => void;
   setLang: (lang: Lang) => void;
   setTheme: (theme: Theme) => void;
   setTextSize: (size: TextSize) => void;
@@ -88,6 +101,7 @@ const savedTextSize: TextSize = (() => {
   return raw === "large" || raw === "xlarge" ? raw : "normal";
 })();
 const savedChannelLocked = readPref("nd2utils.channelLocked") === "1";
+const savedDisplayColors = loadDisplayColors();
 const savedLockedChannels: LockedChannelsState = (() => {
   try {
     const raw = readPref("nd2utils.lockedChannels");
@@ -199,6 +213,52 @@ export const useApp = create<AppState>((set, get) => ({
   sessionExpired: false,
   channelLocked: savedChannelLocked,
   lockedChannels: savedLockedChannels,
+  displayColors: savedDisplayColors,
+  setDisplayColorPreset: (preset) => {
+    const cur = get().displayColors;
+    const next: DisplayColorSettings =
+      preset === "native"
+        ? { preset: "native", overrides: {} }
+        : preset === "screen"
+          ? { preset: "screen", overrides: { ...SCREEN_PRESET_OVERRIDES } }
+          : {
+              preset: "custom",
+              overrides:
+                cur.preset === "screen" && Object.keys(cur.overrides).length === 0
+                  ? { ...SCREEN_PRESET_OVERRIDES }
+                  : { ...cur.overrides },
+            };
+    saveDisplayColors(next);
+    set({ displayColors: next });
+  },
+  setDisplayColorOverride: (role, rgb) => {
+    const cur = get().displayColors;
+    const next: DisplayColorSettings = {
+      preset: "custom",
+      overrides: {
+        ...cur.overrides,
+        [role]: [rgb[0] & 255, rgb[1] & 255, rgb[2] & 255],
+      },
+    };
+    saveDisplayColors(next);
+    set({ displayColors: next });
+  },
+  clearDisplayColorOverride: (role) => {
+    const cur = get().displayColors;
+    const nextOverrides = { ...cur.overrides };
+    delete nextOverrides[role];
+    const next: DisplayColorSettings =
+      Object.keys(nextOverrides).length === 0
+        ? { preset: "native", overrides: {} }
+        : { preset: "custom", overrides: nextOverrides };
+    saveDisplayColors(next);
+    set({ displayColors: next });
+  },
+  resetDisplayColors: () => {
+    const next: DisplayColorSettings = { preset: "native", overrides: {} };
+    saveDisplayColors(next);
+    set({ displayColors: next });
+  },
   ...emptyWorkspace,
   setLang: (lang) => {
     writePref("nd2utils.lang", lang);

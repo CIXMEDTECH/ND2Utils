@@ -7,6 +7,14 @@ import { Glass } from "../components/Glass";
 import { Shell } from "../components/Shell";
 import { t, type MsgKey } from "../i18n";
 import { clientSettings, getDupeLensConfig, testDupeLens, type ServerSettings } from "../lib/api";
+import {
+  CHANNEL_COLOR_ROLES,
+  NATIVE_ROLE_COLORS,
+  hexToRgb,
+  rgbToHex,
+  type ChannelColorRole,
+  type DisplayColorPreset,
+} from "../lib/channelColors";
 import { detailMessage, formatBytes, formatDateTime } from "../lib/format";
 import { clearLocal, subscribe, usage } from "../lib/previewCache";
 import type { DupeLensConfig, DupeLensTestResult, Lang } from "../lib/types";
@@ -261,6 +269,108 @@ function DupeLensCard({ lang, isAdmin }: { lang: Lang; isAdmin: boolean }) {
   );
 }
 
+const ROLE_LABEL_KEYS: Record<ChannelColorRole, MsgKey> = {
+  blue: "channelRoleBlue",
+  green: "channelRoleGreen",
+  red: "channelRoleRed",
+  cyan: "channelRoleCyan",
+  magenta: "channelRoleMagenta",
+  yellow: "channelRoleYellow",
+  orange: "channelRoleOrange",
+  gray: "channelRoleGray",
+};
+
+function ChannelColorsCard({ lang }: { lang: Lang }) {
+  const displayColors = useApp((s) => s.displayColors);
+  const setPreset = useApp((s) => s.setDisplayColorPreset);
+  const setOverride = useApp((s) => s.setDisplayColorOverride);
+  const clearOverride = useApp((s) => s.clearDisplayColorOverride);
+  const reset = useApp((s) => s.resetDisplayColors);
+
+  const presets: { key: DisplayColorPreset; label: MsgKey }[] = [
+    { key: "native", label: "displayColorPresetNative" },
+    { key: "screen", label: "displayColorPresetScreen" },
+    { key: "custom", label: "displayColorPresetCustom" },
+  ];
+
+  return (
+    <Card icon={<Palette size={18} weight="duotone" />} title={t(lang, "displayColorsTitle")}>
+      <div className="mt-1 flex flex-wrap items-start justify-between gap-2">
+        <p className="text-sm leading-5 text-[var(--text-dim)]">{t(lang, "displayColorsHint")}</p>
+        {displayColors.preset !== "native" && (
+          <button
+            type="button"
+            onClick={reset}
+            className="inline-flex h-7 shrink-0 items-center rounded-lg border border-[var(--line)] px-2.5 text-xs text-[var(--text-dim)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            {t(lang, "displayColorsReset")}
+          </button>
+        )}
+      </div>
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-[5rem_minmax(0,1fr)] sm:items-center">
+        <span className="text-sm text-[var(--text-dim)]">{t(lang, "displayColorPresetLabel")}</span>
+        <div className="grid grid-cols-3 gap-1 rounded-xl bg-[var(--bg)]/50 p-1">
+          {presets.map(({ key, label }) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={displayColors.preset === key}
+              onClick={() => setPreset(key)}
+              className={segmented(displayColors.preset === key)}
+            >
+              {t(lang, label)}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {CHANNEL_COLOR_ROLES.map((role) => {
+          const overridden = displayColors.preset !== "native" ? displayColors.overrides[role] : undefined;
+          const activeRgb = overridden ?? NATIVE_ROLE_COLORS[role];
+          const hex = rgbToHex(activeRgb);
+          return (
+            <div
+              key={role}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/50 px-3 py-2"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <label className="relative flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-[var(--line-strong)]">
+                  <span className="h-full w-full" style={{ background: hex }} />
+                  <input
+                    type="color"
+                    value={hex}
+                    aria-label={t(lang, ROLE_LABEL_KEYS[role])}
+                    onChange={(event) => {
+                      const nextRgb = hexToRgb(event.target.value);
+                      if (nextRgb) setOverride(role, nextRgb);
+                    }}
+                    className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                  />
+                </label>
+                <span className="truncate text-sm">{t(lang, ROLE_LABEL_KEYS[role])}</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="font-mono text-2xs tabular-nums text-[var(--text-dim)]">{hex}</span>
+                {overridden && (
+                  <button
+                    type="button"
+                    onClick={() => clearOverride(role)}
+                    className="rounded-md px-1.5 py-0.5 text-2xs text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  >
+                    {t(lang, "reset")}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
 function General({ info, error }: { info: ServerSettings | null; error: string | null }) {
   const lang = useApp((s) => s.lang);
   const theme = useApp((s) => s.theme);
@@ -319,6 +429,8 @@ function General({ info, error }: { info: ServerSettings | null; error: string |
           </div>
         </div>
       </Card>
+
+      <ChannelColorsCard lang={lang} />
 
       <DupeLensCard lang={lang} isAdmin={user?.role === "admin"} />
 

@@ -42,11 +42,13 @@ export function ExportPanel({
   scaleBarUm?: number | null;
 }) {
   const lang = useApp((s) => s.lang);
+  const displayColors = useApp((s) => s.displayColors);
   const nav = useNavigate();
   const refreshJobs = useApp((s) => s.refreshJobs);
   const [format, setFormat] = useState<ExportFormat>(originalOnly ? "original" : "ome-tiff");
   const [scope, setScope] = useState<"current" | "all">("current");
   const [channelsMode, setChannelsMode] = useState<"composite" | "split" | "both">("composite");
+  const [useFileLut, setUseFileLut] = useState(true);
   const [scaleBar, setScaleBar] = useState(true);
   const [separateScaleBar, setSeparateScaleBar] = useState(true);
   const [flatStructure, setFlatStructure] = useState(false);
@@ -94,6 +96,9 @@ export function ExportPanel({
               separate_scale_bar: separateScaleBar,
               flat_structure: flatStructure,
               include_metadata: includeMetadata,
+              use_file_lut: useFileLut,
+              display_color_overrides:
+                !useFileLut && Object.keys(displayColors.overrides).length > 0 ? displayColors.overrides : undefined,
               burn_lut: false,
               jpeg_quality: jpegQuality,
               coords: coords ?? { t: 0, z: 0, p: 0 },
@@ -164,6 +169,13 @@ export function ExportPanel({
         <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-3">
           {!isOriginal && (
             <>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+                <input type="checkbox" checked={useFileLut} onChange={(event) => setUseFileLut(event.target.checked)} className="mt-0.5" />
+                <span>
+                  <span className="block">{t(lang, "exportUseFileLut")}</span>
+                  <span className="mt-0.5 block text-xs leading-4 text-[var(--text-dim)]">{t(lang, "exportUseFileLutHint")}</span>
+                </span>
+              </label>
               <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
                 <input type="checkbox" checked={includeMetadata} onChange={(event) => setIncludeMetadata(event.target.checked)} className="mt-0.5" />
                 {t(lang, "includeMeta")}

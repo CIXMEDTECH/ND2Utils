@@ -75,6 +75,7 @@ import {
   updateProject,
 } from "../lib/api";
 import { forget as forgetPreviews, getDisplay, isPending, prefetch as prefetchPreviews } from "../lib/previewCache";
+import { resolveDisplayColor } from "../lib/channelColors";
 import { axisSize, baseName, detailMessage, fileExtension, formatUm, isSlide, joinPath, parentPath } from "../lib/format";
 import { segmentNucleiFromPacked } from "../lib/nucleus";
 import { createPreviewLayers, drawPreview, unpackPlane } from "../lib/plane";
@@ -151,6 +152,7 @@ export function Workspace() {
   const lockedChannels = useApp((s) => s.lockedChannels);
   const resolveVisibleChannels = useApp((s) => s.resolveVisibleChannels);
   const updateLockedChannels = useApp((s) => s.updateLockedChannels);
+  const displayColors = useApp((s) => s.displayColors);
 
   const nav = useNavigate();
   const [mayRebuild, setMayRebuild] = useState(() => peekClientSettings()?.cache_rebuild ?? false);
@@ -546,10 +548,24 @@ export function Workspace() {
   }, [lang, selected, selectedIsSlide, slide?.id]);
 
   const slideDisplay = useMemo(
-    () => (slideReady && slide ? loadDisplay(slide).map((d, i) => ({ ...d, visible: channelVisible[i] ?? true })) : []),
-    [channelVisible, slide, slideReady],
+    () =>
+      slideReady && slide
+        ? loadDisplay(slide, displayColors).map((d, i) => ({ ...d, visible: channelVisible[i] ?? true }))
+        : [],
+    [channelVisible, displayColors, slide, slideReady],
   );
 
+  const displayColorsKey = useMemo(() => JSON.stringify(displayColors), [displayColors]);
+  const displayChannels = useMemo(
+    () =>
+      selected
+        ? selected.channels.map((ch) => ({
+            ...ch,
+            color: resolveDisplayColor(ch.color, ch.name, displayColors),
+          }))
+        : [],
+    [displayColors, selected],
+  );
   const channelsKey = useMemo(() => JSON.stringify(selected?.channels ?? null), [selected?.channels]);
 
   useEffect(() => {
@@ -579,7 +595,7 @@ export function Workspace() {
             gamma: typeof chMeta?.lut_gamma === "number" && chMeta.lut_gamma > 0 ? chMeta.lut_gamma : 1,
             brightness: typeof chMeta?.brightness === "number" ? chMeta.brightness : 1,
             visible: chMeta?.visible ?? true,
-            color: chMeta?.color ?? channel.color,
+            color: resolveDisplayColor(chMeta?.color ?? channel.color, chMeta?.name ?? channel.name, displayColors),
           };
         });
         const layers = createPreviewLayers(packed, luts);
@@ -613,7 +629,7 @@ export function Workspace() {
     // channelsKey, not the channels array: a file-list refresh creates a new array even when
     // nothing changed, and re-decoding the preview on every poll is what made imports janky.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lang, channelsKey, selected?.height, selected?.id, selected?.prepared_at, selected?.prepare, selected?.width]);
+  }, [lang, channelsKey, displayColorsKey, selected?.height, selected?.id, selected?.prepared_at, selected?.prepare, selected?.width]);
 
   // Ordered files for keyboard navigation and neighbour prefetching
   const allOrdered = useMemo(() => orderedFiles(folders, files), [folders, files]);
@@ -1526,7 +1542,7 @@ export function Workspace() {
                   {cropToolbar}
                   {selected.channels.length > 0 && (
                     <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-10rem,34rem)] overflow-visible p-1">
-                      <ChannelToggles channels={selected.channels} visible={channelVisible} onToggle={toggleChannel} />
+                      <ChannelToggles channels={displayChannels} visible={channelVisible} onToggle={toggleChannel} />
                     </Glass>
                   )}
                 </SlideStage>
@@ -1618,7 +1634,7 @@ export function Workspace() {
 
               {selected && selected.channels.length > 0 && (
                 <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-1.5rem,36rem)] overflow-visible p-1">
-                  <ChannelToggles channels={selected.channels} visible={channelVisible} onToggle={toggleChannel} />
+                  <ChannelToggles channels={displayChannels} visible={channelVisible} onToggle={toggleChannel} />
                 </Glass>
               )}
             </ZoomStage>
@@ -1707,7 +1723,7 @@ export function Workspace() {
                       </div>
                       <ChannelToggles
                         variant="list"
-                        channels={selected.channels}
+                        channels={displayChannels}
                         visible={channelVisible}
                         onToggle={toggleChannel}
                       />

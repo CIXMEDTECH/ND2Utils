@@ -349,6 +349,7 @@ export async function startSlideExport(
     scale_bar: boolean;
     scale_bar_um?: number;
     jpeg_quality?: number;
+    use_file_lut?: boolean;
   },
 ): Promise<{ id: string; width: number; height: number }> {
   return json(

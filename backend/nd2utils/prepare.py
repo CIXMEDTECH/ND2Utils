@@ -572,8 +572,8 @@ def _optics_of(file_id: str, rec: dict[str, Any]) -> dict[str, Any]:
 # Version of the metadata readers. Records below it are re-read at startup: 2 = TIFF
 # descriptions with OME-XML the TIFF library missed, vendor JSON (EVOS), palette colours and
 # file-name hints; 3 = CompositeGroupId extraction; 4 = RGB TIFF is_rgb flag; 5 = EVOS
-# composite RGB channel mapping.
-META_REV = 5
+# composite RGB channel mapping; 6 = native blue [0, 0, 255] and accurate LIF/ND2 file LUT limits.
+META_REV = 6
 _TIFF_FIELDS = (
     "channels",
     "voxel_um",
@@ -612,7 +612,7 @@ def _tiff_metadata(file_id: str, rec: dict[str, Any]) -> dict[str, Any] | None:
             item = dict(prev)
             if str(prev.get("name") or "").startswith("Channel ") or not prev.get("name"):
                 item["name"] = new.get("name")
-            if not prev.get("color") or list(prev["color"]) == [255, 255, 255]:
+            if not prev.get("color") or list(prev["color"]) in ([255, 255, 255], [40, 110, 255]):
                 item["color"] = new.get("color")
             for key in ("emission_nm", "excitation_nm"):
                 item[key] = item.get(key) or new.get(key)
@@ -644,13 +644,61 @@ def backfill_metadata() -> int:
         if "calibrated" not in rec:
             update.update(_optics_of(file_id, rec))
         if int(rec.get("meta_rev") or 0) < META_REV:
-            if rec.get("format") in ("tiff", "ome-tiff") and not rec.get("cropped") and not rec.get("merged"):
-                update.update(_tiff_metadata(file_id, rec) or {})
-            else:
-                hinted = naming.enrich({k: rec.get(k) for k in ("name", "magnification", "channels", "is_rgb")})
-                if hinted.get("magnification_source"):
-                    update["magnification"] = hinted["magnification"]
-                    update["magnification_source"] = hinted["magnification_source"]
+            if not rec.get("edited"):
+                if rec.get("format") in ("tiff", "ome-tiff") and not rec.get("cropped") and not rec.get("merged"):
+                    update.update(_tiff_metadata(file_id, rec) or {})
+                elif rec.get("format") == "lif":
+                    chs = [dict(c) for c in (rec.get("channels") or [])]
+                    bits_sig = rec.get("bits_significant")
+                    fallback_max = float(2 ** int(bits_sig) - 1) if bits_sig else 255.0
+                    changed_ch = False
+                    for ch in chs:
+                        if ch.get("color") == [40, 110, 255]:
+                            ch["color"] = [0, 0, 255]
+                            changed_ch = True
+                        if ch.get("lut_min") is None:
+                            ch["lut_min"] = 0.0
+                            changed_ch = True
+                        if ch.get("lut_max") is None:
+                            ch["lut_max"] = float(ch.get("suggested_max") or fallback_max)
+                            changed_ch = True
+                    if changed_ch:
+                        update["channels"] = chs
+                elif rec.get("format") == "nd2" and not rec.get("cropped"):
+                    source = settings.uploads_dir / file_id / "source.nd2"
+                    if source.is_file():
+                        try:
+                            import nd2
+                            from nd2utils.nd2io import _lut_from_custom
+
+                            with nd2.ND2File(source) as nd:
+                                bits_sig = getattr(nd.attributes, "bitsPerComponentSignificant", None)
+                                data_max = float(np.iinfo(nd.dtype).max) if np.issubdtype(nd.dtype, np.integer) else 1.0
+                                if bits_sig:
+                                    data_max = float(2 ** int(bits_sig) - 1)
+                                custom = dict(nd.custom_data or {})
+                                chs = [dict(c) for c in (rec.get("channels") or [])]
+                                lut_guess = _lut_from_custom(custom, len(chs) or 1, data_max)
+                                changed_ch = False
+                                for idx, ch in enumerate(chs):
+                                    vmin, vmax, gamma = lut_guess[idx] if idx < len(lut_guess) else (None, None, 1.0)
+                                    if ch.get("suggested_max") is None or float(ch["suggested_max"]) != data_max:
+                                        ch["suggested_max"] = data_max
+                                        changed_ch = True
+                                    if ch.get("lut_min") != vmin or ch.get("lut_max") != vmax or ch.get("lut_gamma") != gamma:
+                                        ch["lut_min"] = vmin
+                                        ch["lut_max"] = vmax
+                                        ch["lut_gamma"] = gamma
+                                        changed_ch = True
+                                if changed_ch:
+                                    update["channels"] = chs
+                        except Exception:
+                            log.debug("Could not refresh ND2 LUTs for %s", file_id, exc_info=True)
+                else:
+                    hinted = naming.enrich({k: rec.get(k) for k in ("name", "magnification", "channels", "is_rgb")})
+                    if hinted.get("magnification_source"):
+                        update["magnification"] = hinted["magnification"]
+                        update["magnification_source"] = hinted["magnification_source"]
             update["meta_rev"] = META_REV
             if update.get("channels") is not None and update["channels"] != rec.get("channels"):
                 # Thumbnails are coloured from the record: drop them and move the cache

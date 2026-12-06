@@ -38,7 +38,7 @@ PYRAMID_INDEX = "levels.json"
 
 # Fallback channel colors (blue, green, red, yellow, magenta, cyan, orange, white).
 PALETTE = [
-    [40, 110, 255],
+    [0, 0, 255],
     [0, 255, 0],
     [255, 0, 0],
     [255, 255, 0],

@@ -139,7 +139,9 @@ def axis_size(sizes: dict[str, int], canon: str) -> int:
     return int(sizes[key]) if key else 1
 
 
-def _lut_from_custom(custom: dict[str, Any], n_channels: int) -> list[tuple[float | None, float | None, float]]:
+def _lut_from_custom(
+    custom: dict[str, Any], n_channels: int, data_max: float | None = None
+) -> list[tuple[float | None, float | None, float]]:
     out: list[tuple[float | None, float | None, float]] = [(None, None, 1.0)] * n_channels
     lut = custom.get("LUTDataV1_0") if isinstance(custom, dict) else None
     if not isinstance(lut, dict):
@@ -159,10 +161,18 @@ def _lut_from_custom(custom: dict[str, Any], n_channels: int) -> list[tuple[floa
         vmin = 0.0
         gamma = float(c.get("GammaSrc") or c.get("dGammaSrc") or 1.0)
         for k, v in c.items():
-            if isinstance(v, (int, float)) and "Max" in k and "Dst" not in k and "Src" in k:
+            if isinstance(v, (int, float)) and (("Min" in k and "Dst" not in k and "Src" in k) or k.endswith("0000")):
+                vmin = float(v)
+            if isinstance(v, (int, float)) and (("Max" in k and "Dst" not in k and "Src" in k) or k.endswith("0001")):
                 vmax = float(v)
-            if isinstance(v, (int, float)) and k.endswith("0001"):
-                vmax = float(v)
+        max_dst = float(c.get("MaxDst") or 65535.0)
+        if data_max and data_max > 0 and max_dst > data_max:
+            scale = data_max / max_dst
+            vmin = vmin * scale
+            if vmax is not None:
+                vmax = vmax * scale
+        if vmax is not None and vmax <= vmin:
+            vmax = None
         out[i] = (vmin, vmax, gamma)
     return out
 
@@ -403,7 +413,12 @@ def _identify_handle(
         instrument = app.get("GrabberString")
 
     md = nd.metadata
-    lut_guess = _lut_from_custom(custom, axis_size(sizes, "C") or 1)
+    bits_sig = getattr(nd.attributes, "bitsPerComponentSignificant", None)
+    dtype = str(nd.dtype)
+    data_max = float(np.iinfo(nd.dtype).max) if np.issubdtype(nd.dtype, np.integer) else 1.0
+    if bits_sig:
+        data_max = float(2 ** int(bits_sig) - 1)
+    lut_guess = _lut_from_custom(custom, axis_size(sizes, "C") or 1, data_max)
     md_channels = getattr(md, "channels", None) or []
     n_c = axis_size(sizes, "C")
     if nd.is_rgb:
@@ -481,11 +496,6 @@ def _identify_handle(
     if calibrated is None:
         calibrated = voxel[0] != 1.0
 
-    bits_sig = getattr(nd.attributes, "bitsPerComponentSignificant", None)
-    dtype = str(nd.dtype)
-    data_max = float(np.iinfo(nd.dtype).max) if np.issubdtype(nd.dtype, np.integer) else 1.0
-    if bits_sig:
-        data_max = float(2 ** int(bits_sig) - 1)
     for ch in channels:
         if ch.get("suggested_max") is None:
             ch["suggested_max"] = data_max

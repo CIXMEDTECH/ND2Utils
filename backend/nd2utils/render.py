@@ -447,15 +447,115 @@ def measure_planes(
     }
 
 
+_COLOR_NAME_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("dapi", "hoechst", "bfp", "blue", "405", "hoec"), "blue"),
+    (("gfp", "egfp", "fitc", "488", "green", "cy2", "edu"), "green"),
+    (("rfp", "mcherry", "tritc", "594", "568", "red", "cy3", "texas", "pi"), "red"),
+    (("cy5", "647", "farred", "magenta", "cy7"), "magenta"),
+    (("cfp", "cyan", "445"), "cyan"),
+    (("yfp", "venus", "yellow"), "yellow"),
+    (("orange",), "orange"),
+)
+
+
+def classify_channel_role(color: list[int] | None, name: str | None = None) -> str:
+    """Classify a channel RGB color (falling back to name) into a standard role key."""
+    if color and len(color) >= 3:
+        r, g, b = int(color[0]), int(color[1]), int(color[2])
+        mx, mn = max(r, g, b), min(r, g, b)
+        if mx - mn < 30:
+            return "gray"
+        if b >= 150 and b > r * 1.4 and b > g * 1.2 and g < 180:
+            return "blue"
+        if g >= 150 and g > r * 1.4 and g > b * 1.4:
+            return "green"
+        if r >= 180 and 80 <= g <= 190 and b < 80:
+            return "orange"
+        if r >= 150 and r > g * 1.4 and r > b * 1.4:
+            return "red"
+        if r >= 150 and g >= 150 and b < 100:
+            return "yellow"
+        if r >= 150 and b >= 150 and g < 100:
+            return "magenta"
+        if g >= 150 and b >= 150 and r < 100:
+            return "cyan"
+    lowered = str(name or "").lower()
+    for keys, role in _COLOR_NAME_HINTS:
+        if any(k in lowered for k in keys):
+            return role
+    return "gray"
+
+
+def apply_display_color_override(
+    color: list[int],
+    name: str | None,
+    overrides: dict[str, list[int]] | None,
+) -> list[int]:
+    if not overrides:
+        return list(color)
+    role = classify_channel_role(color, name)
+    custom = overrides.get(role)
+    if custom and len(custom) >= 3:
+        return [int(custom[0]) & 255, int(custom[1]) & 255, int(custom[2]) & 255]
+    return list(color)
+
+
+def _native_data_max(plane: np.ndarray, ch: dict, bits_significant: int | None) -> float:
+    smax = ch.get("suggested_max")
+    if smax is not None and float(smax) > 0:
+        return float(smax)
+    if bits_significant and int(bits_significant) > 0:
+        return float(2 ** int(bits_significant) - 1)
+    if np.issubdtype(plane.dtype, np.integer):
+        return float(np.iinfo(plane.dtype).max)
+    mx = float(np.nanmax(plane)) if plane.size else 1.0
+    return mx if mx > 0 else 1.0
+
+
 def build_luts(
     planes: list[np.ndarray],
     channels: list[dict],
     overrides: dict[str, LutSetting] | None = None,
     visible: list[bool] | None = None,
+    *,
+    use_file_lut: bool = False,
+    display_color_overrides: dict[str, list[int]] | None = None,
+    bits_significant: int | None = None,
 ) -> list[LutSetting]:
     luts: list[LutSetting] = []
     for i, plane in enumerate(planes):
         ch = channels[i] if i < len(channels) else {}
+        if use_file_lut:
+            lo = float(ch["lut_min"]) if ch.get("lut_min") is not None else 0.0
+            file_max = ch.get("lut_max")
+            if file_max is not None and float(file_max) > lo:
+                hi = float(file_max)
+            else:
+                hi = max(_native_data_max(plane, ch, bits_significant), lo + 1.0)
+            min_pct = float(ch.get("min_pct") if ch.get("min_pct") is not None else 0.0)
+            max_pct = float(ch.get("max_pct") if ch.get("max_pct") is not None else 100.0)
+            span = max(hi - lo, 1.0)
+            eff_min = lo + (min_pct / 100.0) * span
+            eff_max = max(eff_min + 1e-3, lo + (max_pct / 100.0) * span)
+            gamma = float(ch.get("lut_gamma") or 1.0)
+            brightness = float(ch.get("brightness") if ch.get("brightness") is not None else 1.0)
+            color = list(ch.get("color") or [255, 255, 255])
+            ch_vis = bool(ch.get("visible", True))
+            vis = ch_vis if visible is None or i >= len(visible) else bool(visible[i])
+            luts.append(
+                LutSetting(
+                    min=eff_min,
+                    max=eff_max,
+                    gamma=gamma,
+                    brightness=brightness,
+                    min_pct=min_pct,
+                    max_pct=max_pct,
+                    visible=vis,
+                    color=color,
+                )
+            )
+            continue
+
         lo, hi = autoscale_limits(plane)
         file_max = ch.get("lut_max")
         if file_max:
@@ -475,6 +575,9 @@ def build_luts(
                     eff_max = max(eff_min + 1e-3, lo + (max_p / 100.0) * span)
                     updates["min"] = eff_min
                     updates["max"] = eff_max
+                if display_color_overrides and not lut.color:
+                    base_c = ch.get("color") or [255, 255, 255]
+                    updates["color"] = apply_display_color_override(base_c, ch.get("name"), display_color_overrides)
                 if updates:
                     lut = lut.model_copy(update=updates)
                 luts.append(lut)
@@ -484,7 +587,7 @@ def build_luts(
         span = max(hi - lo, 1.0)
         eff_min = lo + (min_pct / 100.0) * span
         eff_max = max(eff_min + 1e-3, lo + (max_pct / 100.0) * span)
-        color = ch.get("color") or [255, 255, 255]
+        color = apply_display_color_override(ch.get("color") or [255, 255, 255], ch.get("name"), display_color_overrides)
         ch_vis = bool(ch.get("visible", True))
         vis = ch_vis if visible is None or i >= len(visible) else bool(visible[i])
         luts.append(

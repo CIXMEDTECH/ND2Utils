@@ -51,6 +51,7 @@ function stem(name: string): string {
 export function Slide() {
   const { fileId = "" } = useParams();
   const lang = useApp((s) => s.lang);
+  const displayColors = useApp((s) => s.displayColors);
   const files = useApp((s) => s.files);
   const refreshFiles = useApp((s) => s.refreshFiles);
   const select = useApp((s) => s.select);
@@ -92,7 +93,7 @@ export function Slide() {
     void slideInfo(fileId)
       .then((next) => {
         if (cancelled) return;
-        const base = loadDisplay(next);
+        const base = loadDisplay(next, displayColors);
         if (useApp.getState().channelLocked) {
           const lockedVis = resolveVisibleChannels(next.channels);
           setDisplay(base.map((d, i) => ({ ...d, visible: lockedVis[i] ?? d.visible })));
@@ -107,7 +108,7 @@ export function Slide() {
     return () => {
       cancelled = true;
     };
-  }, [fileId, lang, resolveVisibleChannels]);
+  }, [displayColors, fileId, lang, resolveVisibleChannels]);
 
   useEffect(() => {
     if (info && display.length === info.channels.length) writePref(displayKey(info.id), JSON.stringify(display));

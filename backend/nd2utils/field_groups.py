@@ -90,8 +90,8 @@ _CN_CHANNEL_MAP: dict[str, str] = {
 }
 
 _CANONICAL_COLORS: dict[str, list[int]] = {
-    "DAPI": [40, 110, 255],
-    "Hoechst": [40, 110, 255],
+    "DAPI": [0, 0, 255],
+    "Hoechst": [0, 0, 255],
     "GFP": [0, 255, 0],
     "FITC": [0, 255, 0],
     "EdU": [0, 255, 0],

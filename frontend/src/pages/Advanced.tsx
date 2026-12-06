@@ -17,6 +17,7 @@ import { Glass } from "../components/Glass";
 import { Guide } from "../components/Guide";
 import { t } from "../i18n";
 import { autoscale, fetchPlane, measure, projectionUrl } from "../lib/api";
+import { resolveDisplayColor } from "../lib/channelColors";
 import { axisSize, detailMessage, formatUm, isSlide, rgbCss } from "../lib/format";
 import { histogram, histogramPath, renderComposite, unpackPlane } from "../lib/plane";
 import type { LutSetting, MeasureResult, PackedPlane, Tool } from "../lib/types";
@@ -44,6 +45,7 @@ export function Advanced() {
   const resolveVisibleChannels = useApp((s) => s.resolveVisibleChannels);
   const toggleChannelLock = useApp((s) => s.toggleChannelLock);
   const updateLockedChannels = useApp((s) => s.updateLockedChannels);
+  const displayColors = useApp((s) => s.displayColors);
   const nav = useNavigate();
   const id = fileId || selectedId || files[0]?.id || null;
 
@@ -119,7 +121,7 @@ export function Advanced() {
               max: old?.max ?? s?.max ?? ch.suggestedMax,
               gamma: old?.gamma ?? 1,
               visible: old?.visible ?? lockedVis[i] ?? true,
-              color: old?.color ?? ch.color,
+              color: old?.color ?? resolveDisplayColor(ch.color, ch.name, displayColors),
             };
           }),
         );
@@ -132,7 +134,7 @@ export function Advanced() {
     return () => {
       cancel = true;
     };
-  }, [id, lang, resolveVisibleChannels, tIdx, zIdx, pIdx]);
+  }, [displayColors, id, lang, resolveVisibleChannels, tIdx, zIdx, pIdx]);
 
   useEffect(() => {
     return () => {

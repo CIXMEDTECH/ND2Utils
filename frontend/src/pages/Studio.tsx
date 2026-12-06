@@ -46,6 +46,7 @@ import {
   resetFile,
   updateProject,
 } from "../lib/api";
+import { resolveDisplayColor, type DisplayColorSettings } from "../lib/channelColors";
 import { detailMessage, formatUm, isSlide, joinPath } from "../lib/format";
 import {
   DEFAULT_NUCLEUS_PARAMS,
@@ -122,18 +123,24 @@ export interface ChannelAdjustment {
   gamma: number;
 }
 
-function defaultAdjustmentsFromFile(file: FileSummary | undefined): ChannelAdjustment[] {
+function defaultAdjustmentsFromFile(
+  file: FileSummary | undefined,
+  displayColors?: DisplayColorSettings,
+): ChannelAdjustment[] {
   if (!file || !file.channels.length) return [];
-  return file.channels.map((ch, idx) => ({
-    index: idx,
-    name: ch.name || `Channel ${idx + 1}`,
-    color: ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255],
-    visible: ch.visible ?? true,
-    brightness: ch.brightness !== undefined ? Number(ch.brightness) : 1.0,
-    min_pct: ch.min_pct !== undefined ? Number(ch.min_pct) : 0,
-    max_pct: ch.max_pct !== undefined ? Number(ch.max_pct) : 100,
-    gamma: ch.lut_gamma && ch.lut_gamma > 0 ? Number(ch.lut_gamma) : 1.0,
-  }));
+  return file.channels.map((ch, idx) => {
+    const baseColor = ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255];
+    return {
+      index: idx,
+      name: ch.name || `Channel ${idx + 1}`,
+      color: displayColors ? resolveDisplayColor(baseColor, ch.name, displayColors) : baseColor,
+      visible: ch.visible ?? true,
+      brightness: ch.brightness !== undefined ? Number(ch.brightness) : 1.0,
+      min_pct: ch.min_pct !== undefined ? Number(ch.min_pct) : 0,
+      max_pct: ch.max_pct !== undefined ? Number(ch.max_pct) : 100,
+      gamma: ch.lut_gamma && ch.lut_gamma > 0 ? Number(ch.lut_gamma) : 1.0,
+    };
+  });
 }
 
 function adjustmentsToChannelEdits(adjs: ChannelAdjustment[]): ChannelEdit[] {
@@ -749,6 +756,7 @@ function StudioStageInspector({
 
 export function Studio() {
   const lang = useApp((s) => s.lang);
+  const displayColors = useApp((s) => s.displayColors);
   const files = useApp((s) => s.files);
   const folders = useApp((s) => s.folders);
   const refreshFiles = useApp((s) => s.refreshFiles);
@@ -884,8 +892,8 @@ export function Studio() {
     if (!activeProject || !projectFiles.length) return;
     if (initializedProjectRef.current === activeProject.id && unifiedAdjustments.length > 0) return;
     initializedProjectRef.current = activeProject.id;
-    setUnifiedAdjustments(defaultAdjustmentsFromFile(projectFiles[0]));
-  }, [activeProject, projectFiles, unifiedAdjustments.length]);
+    setUnifiedAdjustments(defaultAdjustmentsFromFile(projectFiles[0], displayColors));
+  }, [activeProject, displayColors, projectFiles, unifiedAdjustments.length]);
 
   const activeAspectRatio = useMemo<number | null>(() => {
     if (aspectPreset === "free") return null;
@@ -1158,13 +1166,15 @@ export function Studio() {
   // Resolve adjustments for a given file by merging unifiedAdjustments with sparse per-file overrides
   const getAdjustmentsForFile = useCallback(
     (file: FileSummary): ChannelAdjustment[] => {
-      const base = unifiedAdjustments.length > 0 ? unifiedAdjustments : defaultAdjustmentsFromFile(file);
+      const base =
+        unifiedAdjustments.length > 0 ? unifiedAdjustments : defaultAdjustmentsFromFile(file, displayColors);
       const fileOver = individualOverrides[file.id];
       return file.channels.map((ch, idx) => {
+        const rawColor = ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255];
         const baseCh = base[idx] ?? {
           index: idx,
           name: ch.name || `Channel ${idx + 1}`,
-          color: ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255],
+          color: resolveDisplayColor(rawColor, ch.name, displayColors),
           visible: true,
           brightness: 1.0,
           min_pct: 0,
@@ -1175,19 +1185,23 @@ export function Studio() {
         return over ? { ...baseCh, ...over } : baseCh;
       });
     },
-    [individualOverrides, unifiedAdjustments],
+    [displayColors, individualOverrides, unifiedAdjustments],
   );
 
   const deferredAdjustmentsByFile = useMemo(() => {
     const out: Record<string, ChannelAdjustment[]> = {};
     for (const file of projectFiles) {
-      const base = deferredUnifiedAdjustments.length > 0 ? deferredUnifiedAdjustments : defaultAdjustmentsFromFile(file);
+      const base =
+        deferredUnifiedAdjustments.length > 0
+          ? deferredUnifiedAdjustments
+          : defaultAdjustmentsFromFile(file, displayColors);
       const fileOver = deferredIndividualOverrides[file.id];
       out[file.id] = file.channels.map((ch, idx) => {
+        const rawColor = ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255];
         const baseCh = base[idx] ?? {
           index: idx,
           name: ch.name || `Channel ${idx + 1}`,
-          color: ch.color?.length >= 3 ? [...ch.color] : [255, 255, 255],
+          color: resolveDisplayColor(rawColor, ch.name, displayColors),
           visible: true,
           brightness: 1.0,
           min_pct: 0,
@@ -1199,15 +1213,15 @@ export function Studio() {
       });
     }
     return out;
-  }, [deferredIndividualOverrides, deferredUnifiedAdjustments, projectFiles]);
+  }, [deferredIndividualOverrides, deferredUnifiedAdjustments, displayColors, projectFiles]);
 
   const activeAdjustments = useMemo(() => {
     if (editScope === "individual" && selectedFile) {
       return getAdjustmentsForFile(selectedFile);
     }
     if (unifiedAdjustments.length > 0) return unifiedAdjustments;
-    return defaultAdjustmentsFromFile(selectedFile ?? projectFiles[0]);
-  }, [editScope, getAdjustmentsForFile, projectFiles, selectedFile, unifiedAdjustments]);
+    return defaultAdjustmentsFromFile(selectedFile ?? projectFiles[0], displayColors);
+  }, [displayColors, editScope, getAdjustmentsForFile, projectFiles, selectedFile, unifiedAdjustments]);
 
   const updateChannelAdjustment = useCallback(
     (chIdx: number, patch: Partial<ChannelAdjustment>) => {

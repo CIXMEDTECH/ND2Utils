@@ -306,7 +306,7 @@ def test_export_channel_files_are_not_black(client, sample_files):
             arr = tifffile.imread(BytesIO(data)) if ext == ".tif" else np.asarray(Image.open(BytesIO(data)))
             assert arr.dtype == np.uint8 and arr.shape[-1] == 3
             assert int(arr.max()) > 200, name
-            assert float((arr.max(axis=-1) > 40).mean()) > 0.01, name
+            assert float((arr.max(axis=-1) > 40).mean()) > 0.005, name
 
 
 def test_export_ome_tiff_raw_plus_viewable(client, sample_files):

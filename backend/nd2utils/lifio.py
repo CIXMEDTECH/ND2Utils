@@ -29,12 +29,11 @@ log = logging.getLogger("nd2utils.lif")
 LIF_SUFFIX = ".lif"
 SIDECAR = "lif.json"
 
-# LUT names used by LAS X, mapped to display colors. Blue matches the other readers' DAPI blue,
-# which stays visible on dark screens.
+# LUT names used by LAS X, mapped to native display colors.
 _LUT_COLORS = {
     "red": [255, 0, 0],
     "green": [0, 255, 0],
-    "blue": [40, 110, 255],
+    "blue": [0, 0, 255],
     "cyan": [0, 255, 255],
     "magenta": [255, 0, 255],
     "yellow": [255, 255, 0],
@@ -43,7 +42,7 @@ _LUT_COLORS = {
     "grey": [255, 255, 255],
     "white": [255, 255, 255],
 }
-_PALETTE = [[40, 110, 255], [0, 255, 0], [255, 0, 0], [255, 255, 0], [255, 0, 255], [0, 255, 255]]
+_PALETTE = [[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 255, 0], [255, 0, 255], [0, 255, 255]]
 _SETTING_TAGS = ("ATLConfocalSettingDefinition", "ATLCameraSettingDefinition")
 _UNIT_UM = {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0, "nm": 1e-3}
 
@@ -197,15 +196,17 @@ def _channels(image: liffile.LifImage, rgb: bool) -> tuple[list[dict[str, Any]],
         name = str(names[i]) if i < len(names) else (f"Channel {i + 1}" if count > 1 else "Channel 1")
         if re.fullmatch(r"Ch\d+", name):
             name = f"Channel {i + 1}"
-        lo, hi, gamma = 0.0, None, 1.0
+        lo, hi, gamma = 0.0, data_max, 1.0
         if i < len(scaling):
             black = _float(scaling[i].get("BlackValue")) or 0.0
             white = _float(scaling[i].get("WhiteValue"))
             gamma = _float(scaling[i].get("GammaValue")) or 1.0
             lo = black * data_max
-            # LAS X stores the display range as 0..1 of the data range; "1" is the default.
-            if white is not None and 0 < white < 1:
+            # LAS X stores the display range as 0..1 of the data range; preserve "1" as full range.
+            if white is not None and 0 < white <= 1.0:
                 hi = white * data_max
+            if hi <= lo:
+                hi = data_max
         excitation, emission = waves[i]
         out.append(
             {

@@ -61,6 +61,7 @@ export function SlideExport({
   const [mode, setMode] = useState<RegionMode>(selection ? "selection" : "view");
   const [level, setLevel] = useState(0);
   const [channels, setChannels] = useState<boolean[]>(() => display.map((d) => d.visible));
+  const [useFileLut, setUseFileLut] = useState(true);
   const [scaleBar, setScaleBar] = useState(true);
   const [quality, setQuality] = useState(92);
   const [busy, setBusy] = useState(false);
@@ -121,6 +122,7 @@ export function SlideExport({
         t: plane.t,
         z: plane.z,
         scale_bar: composite && scaleBar,
+        use_file_lut: useFileLut,
         jpeg_quality: quality,
       });
       setJob(await getJob(started.id));
@@ -214,10 +216,19 @@ export function SlideExport({
       )}
 
       {composite && (
-        <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-[var(--bg)] p-3 text-sm">
-          <input type="checkbox" checked={scaleBar} onChange={(event) => setScaleBar(event.target.checked)} />
-          {t(lang, "scaleBar")}
-        </label>
+        <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-3">
+          <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+            <input type="checkbox" checked={useFileLut} onChange={(event) => setUseFileLut(event.target.checked)} className="mt-0.5" />
+            <span>
+              <span className="block">{t(lang, "exportUseFileLut")}</span>
+              <span className="mt-0.5 block text-xs leading-4 text-[var(--text-dim)]">{t(lang, "exportUseFileLutHint")}</span>
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            <input type="checkbox" checked={scaleBar} onChange={(event) => setScaleBar(event.target.checked)} />
+            {t(lang, "scaleBar")}
+          </label>
+        </div>
       )}
       {format === "jpeg" && (
         <label className="grid gap-2 text-xs font-medium text-[var(--text-dim)]">
