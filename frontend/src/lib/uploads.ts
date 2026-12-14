@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { t } from "../i18n";
 import { useApp } from "../store";
-import { organizeByMagnification, uploadFile } from "./api";
+import { ApiError, organizeByMagnification, uploadFile } from "./api";
 import { readPref, writePref } from "./storage";
 import { detailMessage, isSupportedName, joinPath } from "./format";
 
@@ -9,6 +9,7 @@ import { detailMessage, isSupportedName, joinPath } from "./format";
 export interface PendingUpload {
   file: File;
   dir: string;
+  companions?: File[];
 }
 
 interface UploadState {
@@ -19,8 +20,20 @@ interface UploadState {
   upload: (items: PendingUpload[], target: string) => Promise<string | null>;
 }
 
-function isNd2(file: File) {
-  return isSupportedName(file.name);
+/** Match by full relative directory so repeated basenames in different experiments stay separate. */
+export function groupUploads(items: PendingUpload[]): PendingUpload[] {
+  const companions = new Map<string, File[]>();
+  for (const { file, dir } of items) {
+    if (!/\.(dat|ini)$/i.test(file.name) || file.name.startsWith(".")) continue;
+    const group = companions.get(dir) ?? [];
+    group.push(file);
+    companions.set(dir, group);
+  }
+  return items.filter(({ file }) => isSupportedName(file.name)).map((item) => {
+    if (!/\.mrxs$/i.test(item.file.name)) return item;
+    const path = joinPath(item.dir, item.file.name.slice(0, -5));
+    return { ...item, companions: companions.get(path) ?? [] };
+  });
 }
 
 export function fromFileList(list: FileList | File[]): PendingUpload[] {
@@ -90,7 +103,7 @@ export const useUploads = create<UploadState>((set, get) => ({
   upload: async (items, target) => {
     if (get().progress) return null;
     const lang = useApp.getState().lang;
-    const files = items.filter((item) => isNd2(item.file));
+    const files = groupUploads(items);
     if (!files.length) {
       set({ error: t(lang, "notNd2") });
       return null;
@@ -101,8 +114,8 @@ export const useUploads = create<UploadState>((set, get) => ({
     let firstError: string | null = null;
     let aborted = false;
     const CHUNK_THRESHOLD = 32 * 1024 * 1024;
-    const smallItems = files.filter((item) => item.file.size <= CHUNK_THRESHOLD);
-    const largeItems = files.filter((item) => item.file.size > CHUNK_THRESHOLD);
+    const smallItems = files.filter((item) => !item.companions && item.file.size <= CHUNK_THRESHOLD);
+    const largeItems = files.filter((item) => item.companions || item.file.size > CHUNK_THRESHOLD);
     const perFileRatio = new Float64Array(files.length);
     let completed = 0;
     let lastReport = 0;
@@ -124,10 +137,13 @@ export const useUploads = create<UploadState>((set, get) => ({
       if (aborted) return;
       reportProgress(item.file.name, true);
       try {
+        if (item.companions && !item.companions.some((file) => /^slidedat\.ini$/i.test(file.name))) {
+          throw new ApiError(t(lang, "missingMrxs"), 400, "missing_mrxs");
+        }
         const rec = await uploadFile(item.file, joinPath(target, item.dir), (ratio) => {
           perFileRatio[idx] = ratio;
           reportProgress(item.file.name);
-        });
+        }, item.companions);
         perFileRatio[idx] = 1;
         completed += 1;
         lastId = rec.id;

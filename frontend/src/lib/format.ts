@@ -1,9 +1,9 @@
 import { t, type MsgKey } from "../i18n";
 import type { FileSummary, Lang } from "./types";
 
-const SLIDE_SUFFIXES = [".ome.tif", ".ome.tiff", ".tif", ".tiff"];
+const SLIDE_SUFFIXES = [".ome.tif", ".ome.tiff", ".tif", ".tiff", ".mrxs"];
 
-/** OME-TIFF / TIFF file names (opened in the whole-slide viewer). */
+/** Whole-slide file names (opened in the whole-slide viewer). */
 export function isSlideName(name: string): boolean {
   const lower = name.toLowerCase();
   return SLIDE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
@@ -21,7 +21,7 @@ export function isSupportedName(name: string): boolean {
 
 export function isSlide(file: Pick<FileSummary, "format" | "name" | "cropped" | "merged"> | null | undefined): boolean {
   if (!file || file.cropped || file.merged) return false;
-  return file.format ? file.format === "ome-tiff" || file.format === "tiff" : isSlideName(file.name);
+  return file.format ? file.format === "mrxs" || file.format === "ome-tiff" || file.format === "tiff" : isSlideName(file.name);
 }
 
 /** "a.ome.tiff" -> ".ome.tiff", "b.nd2" -> ".nd2" */
@@ -33,7 +33,7 @@ export function fileExtension(name: string): string {
   return dot > 0 ? name.slice(dot) : "";
 }
 
-export const UPLOAD_ACCEPT = ".nd2,.tif,.tiff,.lif";
+export const UPLOAD_ACCEPT = ".nd2,.tif,.tiff,.lif,.mrxs";
 
 export function formatBytes(n: number, lang: Lang = "en"): string {
   if (n < 1024) return `${n} B`;
@@ -81,6 +81,8 @@ export function detailMessage(err: unknown, lang: Lang = "en"): string {
   const code = typeof record?.code === "string" ? record.code : undefined;
   const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
   const keyByCode: Record<string, MsgKey> = {
+    missing_mrxs: "missingMrxs",
+    invalid_mrxs: "invalidMrxs",
     not_nd2: "errorNotNd2",
     not_tiff: "errorNotNd2",
     not_lif: "errorNotNd2",

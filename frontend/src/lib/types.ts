@@ -32,7 +32,7 @@ export interface FileSummary {
   folder: string;
   /** Source format; missing on files imported before OME-TIFF support (= ND2).
    * "lif": one image of an imported Leica LIF project (named by LAS X, no file extension). */
-  format?: "nd2" | "ome-tiff" | "tiff" | "lif" | null;
+  format?: "nd2" | "ome-tiff" | "tiff" | "mrxs" | "lif" | null;
   /** Resolution levels [width, height] of (OME-)TIFF slides, finest first. */
   levels?: number[][] | null;
   size_bytes: number;

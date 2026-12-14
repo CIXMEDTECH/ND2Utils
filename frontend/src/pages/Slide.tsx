@@ -45,7 +45,7 @@ function downloadCanvas(canvas: HTMLCanvasElement, name: string): Promise<void> 
 }
 
 function stem(name: string): string {
-  return name.replace(/(\.ome)?\.tiff?$/i, "");
+  return name.replace(/((\.ome)?\.tiff?|\.mrxs)$/i, "");
 }
 
 export function Slide() {
@@ -346,7 +346,7 @@ function SlideInfoList({ info, view }: { info: SlideInfo; view: ViewState | null
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-sm">
       <dt className="text-[var(--text-dim)]">{t(lang, "format")}</dt>
-      <dd className="font-mono">{file?.format === "tiff" ? "TIFF" : "OME-TIFF"}</dd>
+      <dd className="font-mono">{file?.format?.toUpperCase() || "OME-TIFF"}</dd>
       <dt className="text-[var(--text-dim)]">{t(lang, "dimensions")}</dt>
       <dd className="font-mono tabular-nums">
         {info.width} × {info.height} px

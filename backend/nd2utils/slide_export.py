@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from nd2utils.config import settings
+from nd2utils import mirax
 from nd2utils.export_jobs import _link_or_copy, resolve_original_file
 from nd2utils.models import LutSetting
 from nd2utils.ometiff import TILE, Slide, iter_tiles, open_slide, read_region
@@ -378,7 +379,7 @@ _ILLEGAL = set('<>:"/\\|?*')
 
 def _stem(name: str) -> str:
     base = name
-    for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif"):
+    for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".mrxs"):
         if base.lower().endswith(suffix):
             base = base[: -len(suffix)]
             break
@@ -416,8 +417,13 @@ def run_slide_export(job_id: str, file_id: str, req: SlideExportRequest, owner_i
         folder.mkdir(parents=True, exist_ok=True)
         if req.format == "original":
             src_path, orig_name, _ = resolve_original_file(file_id, meta)
-            dest = folder / orig_name
-            _link_or_copy(src_path, dest)
+            if src_path.suffix == ".mrxs":
+                dest = folder / (orig_name + ".zip")
+                mirax.pack(dest, src_path, orig_name)
+                orig_name = dest.name
+            else:
+                dest = folder / orig_name
+                _link_or_copy(src_path, dest)
             rec.update(
                 {
                     "status": "done",

@@ -1,6 +1,6 @@
 # Lucida 明室
 
-Self-hosted microscopy workbench for Nikon `.nd2`, Leica `.lif`, OME-TIFF and plain TIFF images: import and organise files like a file manager, inspect and measure, edit and compose figures with magnification-aware scale bars, quantify comet assays, and batch-export to OME-TIFF / TIFF / PNG / JPEG.
+Self-hosted microscopy workbench for Nikon `.nd2`, Leica `.lif`, MIRAX `.mrxs`, OME-TIFF and plain TIFF images: import and organise files like a file manager, inspect and measure, edit and compose figures with magnification-aware scale bars, quantify comet assays, and batch-export to OME-TIFF / TIFF / PNG / JPEG.
 
 Formerly ND2Utils — the repository, Docker image (`ghcr.io/cidmex/nd2utils`), environment variables (`ND2UTILS_*`) and data layout keep that name. Lucida is not affiliated with Nikon, Laboratory Imaging or Leica Microsystems.
 
@@ -77,7 +77,11 @@ docker compose up -d
    项目里的每个图像（Series）成为其中的一个文件，LAS X 中的子文件夹结构原样保留。这些图像与 ND2 一样可以预览、进入高级模式（Z/T/拼接位置、投影、测量）和批量导出；
    通道名、LUT 颜色、激发/发射波长、物镜、像素尺寸和扫描参数取自 LIF 元数据。各图像共享同一份上传数据（硬链接），不会重复占用磁盘；
    再次上传同一 .lif 会替换同名图像。暂不支持原始 FLIM 直方图数据。
-7. 性能设置（仅管理员，“设置 → 性能设置”）：保存后立即生效，无需重启。
+7. MIRAX 全片（`.mrxs`）可直接拖入 `sample.mrxs` 和同级的 `sample/`，也可以选择包含两者的上级文件夹。
+   - 导入时会递归查找切片，按所在目录和文件名配对。例如 `1.mrxs` 和 `NO2/1.mrxs` 分别使用 `1/` 和 `NO2/1/`，在工作区各显示为一个文件。
+   - 请保留配套目录内的 `Slidedat.ini`、索引及数据文件（`.dat`）。上传大小限制按整组计算。下载原始文件时，入口和配套目录会一起打包为 ZIP。
+   - 全片查看器通过 OpenSlide 按需读取原生金字塔，显示和导出的是 8 位 RGB 图像。裁剪请另存为新图。
+8. 性能设置（仅管理员，“设置 → 性能设置”）：保存后立即生效，无需重启。
    - 切片渲染方式：**自动**（用户电脑有显卡时在浏览器中用 GPU 合成，否则由服务器合成）、**用户浏览器**、**服务器**（服务器合成好 JPEG 图块再发送，适合用户电脑性能弱；服务器不需要显卡）。
    - 瓦片解码缓存、服务器合成缓存、JPEG 质量、同时打开的文件数、后台准备线程数、同时运行的导出任务数（超出的排队）、PNG/JPEG 导出像素上限。
    - 预览缓存：是否开启浏览器本地缓存、导入后是否自动建立缓存、是否允许普通用户右键重建缓存（管理员始终可以）、每个浏览器的本地缓存上限（默认 2 GB，超出时先删除最久未看的）。关闭本地缓存后，各浏览器中已保存的预览会被清除。
@@ -119,6 +123,7 @@ On first start an admin access code is generated and printed to the server log (
 ### Notes
 
 - Large files are read plane-by-plane. Do not expect the whole T×Z cube in RAM.
+- For MIRAX, drop `sample.mrxs` together with its sibling `sample/` or select their parent folder. Nested folders are scanned recursively. Each marker and its matching metadata, index and data files form one workspace item. OpenSlide supplies 8-bit RGB tiles at native pyramid levels. Original downloads include the marker and its companion folder in a ZIP.
 - OME-TIFF (`.ome.tif` / `.ome.tiff`, plain `.tif` too) opens in the slide viewer: tiled multi-resolution browsing (wheel/pinch zoom, pan, overview map, scale bar), per-channel visibility / color / range / gamma, view snapshots (PNG), and background exports of the current view, a selected region or the whole slide at any pyramid level — raw OME-TIFF (tiled, pyramidal) for the chosen channels or an 8-bit TIFF / PNG / JPEG composite. Existing pyramid levels are used as is; large images without one get generated overview levels during background preparation.
 - Administrators tune performance under Settings → Performance (applied immediately, stored in `data/performance.json`): slide rendering (automatic / user's browser GPU / server-rendered JPEG tiles — the server needs no GPU), tile and composite cache sizes, JPEG quality, open files, preparation threads, concurrent exports (others queue), and the PNG/JPEG export size limit, next to live CPU / memory / cache figures.
 - Every page and API call requires an access code. Each code owns one workspace. Codes have an optional expiry and are either *temporary* (files removed after `TTL_HOURS` and when the code expires) or *permanent* (never cleaned up automatically). Export archives are kept for `TTL_HOURS` for everyone.

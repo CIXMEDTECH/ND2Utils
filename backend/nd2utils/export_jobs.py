@@ -15,7 +15,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 
-from nd2utils import lifio, perf
+from nd2utils import lifio, mirax, perf
 from nd2utils.config import settings
 from nd2utils.jsonutil import jsonable
 from nd2utils.models import ExportRequest
@@ -586,7 +586,7 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
             if not entries:
                 raise ValueError("Nothing to export.")
 
-            if len(entries) == 1:
+            if len(entries) == 1 and entries[0][0].suffix != ".mrxs":
                 src_path, orig_name, _ = entries[0]
                 dest = out_dir / orig_name
                 _link_or_copy(src_path, dest)
@@ -612,7 +612,10 @@ def run_export(job_id: str, req: ExportRequest, owner_id: str) -> None:
                             raise JobCancelled(job_id)
                         rel_path = Path(arch_folder) / orig_name if arch_folder else Path(orig_name)
                         unique_rel = _unique(rel_path, taken_arc)
-                        zf.write(src_path, arcname=unique_rel.as_posix(), compress_type=zipfile.ZIP_STORED)
+                        if src_path.suffix == ".mrxs":
+                            mirax.write_original(zf, src_path, unique_rel)
+                        else:
+                            zf.write(src_path, arcname=unique_rel.as_posix(), compress_type=zipfile.ZIP_STORED)
                         maybe_upsert_progress(
                             f"Packing {orig_name}",
                             0.8 + 0.19 * ((idx + 1) / n_entries),

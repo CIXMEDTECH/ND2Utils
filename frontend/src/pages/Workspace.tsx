@@ -1260,7 +1260,7 @@ export function Workspace() {
             </button>
             <button
               type="button"
-              disabled={croppingBusy}
+              disabled={croppingBusy || selected?.format === "mrxs"}
               onClick={() => void handleCreateCrop("inplace")}
               className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-emerald-400/20 px-2.5 text-xs font-semibold text-emerald-200 transition-all hover:bg-emerald-400/30 disabled:opacity-50"
             >
@@ -1734,7 +1734,7 @@ export function Workspace() {
                         <>
                           <dt className="text-[var(--text-dim)]">{t(lang, "format")}</dt>
                           <dd className="font-mono tabular-nums">
-                            {selected.format === "tiff" ? "TIFF" : "OME-TIFF"}
+                            {selected.format?.toUpperCase() || "OME-TIFF"}
                             {selected.levels?.length ? ` · ${selected.levels.length} ${t(lang, "pyramidLevels")}` : ""}
                           </dd>
                         </>
@@ -1746,7 +1746,7 @@ export function Workspace() {
                       ) : selected.format === "ome-tiff" || selected.format === "tiff" ? (
                         <>
                           <dt className="text-[var(--text-dim)]">{t(lang, "format")}</dt>
-                          <dd className="font-mono tabular-nums">{selected.format === "tiff" ? "TIFF" : "OME-TIFF"}</dd>
+                          <dd className="font-mono tabular-nums">{selected.format?.toUpperCase() || "OME-TIFF"}</dd>
                         </>
                       ) : (
                         <>

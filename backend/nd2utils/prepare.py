@@ -276,7 +276,7 @@ def _build(rec: dict[str, Any], handle: OpenNd2, coords: tuple[int, int, int]) -
 
 
 def is_slide(rec: dict[str, Any]) -> bool:
-    return rec.get("format") in ("ome-tiff", "tiff") and not rec.get("cropped") and not rec.get("merged")
+    return rec.get("format") in ("ome-tiff", "tiff", "mrxs") and not rec.get("cropped") and not rec.get("merged")
 
 
 def ensure_slide(file_id: str, source: Path) -> ometiff.Slide:
@@ -309,6 +309,10 @@ def _build_slide(rec: dict[str, Any], slide: ometiff.Slide, coords: tuple[int, i
     planes = ometiff.overview_planes(slide, t=t, z=z)
     channels = rec.get("channels") or []
     limits = _slide_limits(planes, channels)
+    if slide.mirax:
+        # Preserve the scanner's RGB balance instead of stretching each component independently.
+        for limit in limits:
+            limit.update(min=0, max=255, raw_min=0, raw_max=255)
     mapped, packed = _display_planes(planes, channels, limits)
     return {
         "display": gzip.compress(packed, compresslevel=3),
@@ -451,7 +455,7 @@ def _run(file_id: str) -> None:
         owner = rec.get(store.OWNER_FIELD) or ""
         built = False
         if not is_prepared(file_id):
-            source = settings.uploads_dir / file_id / "source.nd2"
+            source = store.source_path(file_id)
             with _file_lock(file_id):
                 if not is_prepared(file_id):
                     if is_slide(rec):
@@ -592,9 +596,9 @@ _TIFF_FIELDS = (
 
 
 def _tiff_metadata(file_id: str, rec: dict[str, Any]) -> dict[str, Any] | None:
-    from nd2utils import naming
+    from nd2utils import naming, store
 
-    source = settings.uploads_dir / file_id / "source.nd2"
+    source = store.source_path(file_id)
     try:
         fresh = ometiff.identify_path(source, file_id, rec.get("name") or "", int(rec.get("size_bytes") or 0), float(rec.get("created_at") or 0))
     except Exception:
@@ -645,7 +649,7 @@ def backfill_metadata() -> int:
             update.update(_optics_of(file_id, rec))
         if int(rec.get("meta_rev") or 0) < META_REV:
             if not rec.get("edited"):
-                if rec.get("format") in ("tiff", "ome-tiff") and not rec.get("cropped") and not rec.get("merged"):
+                if is_slide(rec):
                     update.update(_tiff_metadata(file_id, rec) or {})
                 elif rec.get("format") == "lif":
                     chs = [dict(c) for c in (rec.get("channels") or [])]

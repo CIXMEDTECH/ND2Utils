@@ -327,13 +327,16 @@ def file_dir(file_id: str) -> Path:
 def source_path(file_id: str) -> Path:
     # The uploaded file, whatever its format (ND2, OME-TIFF or a hard link to a LIF project):
     # the readers sniff the content.
-    return file_dir(file_id) / "source.nd2"
+    directory = file_dir(file_id)
+    marker = directory / "mirax/slide.mrxs"
+    return marker if marker.is_file() else directory / "source.nd2"
 
 
 def remove_file_data(file_id: str) -> None:
     path = settings.uploads_dir / file_id
     close_nd2(path / "source.nd2")
     close_slide(path / "source.nd2")
+    close_slide(path / "mirax/slide.mrxs")
     forget_rendered(file_id)
     shutil.rmtree(path, ignore_errors=True)
     shutil.rmtree(settings.cache_dir / file_id, ignore_errors=True)
@@ -634,6 +637,9 @@ def _clone_file_data(src_id: str, dst_id: str) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     for child in src.iterdir():
         target = dst / child.name
+        if child.name == "mirax" and child.is_dir():
+            shutil.copytree(child, target)
+            continue
         if child.name == "source.nd2":
             # Uploaded files are never modified in place, so a hard link is a safe, instant copy.
             try:

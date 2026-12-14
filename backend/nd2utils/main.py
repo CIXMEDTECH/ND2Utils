@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 import uuid
 from collections import OrderedDict
@@ -23,8 +24,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
-from nd2utils import __version__, analyses, auth, dupelens, lifio, merge_channels, naming, ometiff, perf, prepare, slide_render
+from nd2utils import __version__, analyses, auth, dupelens, lifio, merge_channels, mirax, naming, ometiff, perf, prepare, slide_render
 from nd2utils.config import ensure_dirs, repo_root, settings
 from nd2utils.export_jobs import _write_ome_tiff, new_job_id, resolve_original_file, run_export
 from nd2utils.models import (
@@ -321,7 +323,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _raise_nd2(exc: Nd2Error | SlideError | LifError) -> None:
-    status = 400 if exc.code in {"not_nd2", "not_tiff", "not_lif", "parse_failed", "empty", "unsupported"} else 500
+    status = 400 if exc.code in {"invalid_mrxs", "not_nd2", "not_tiff", "not_lif", "parse_failed", "empty", "unsupported"} else 500
     raise HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)})
 
 
@@ -352,7 +354,7 @@ def _need_nd2(file_id: str, owner_id: str) -> dict[str, Any]:
 def _need_slide(file_id: str, owner_id: str) -> dict[str, Any]:
     rec = _need(file_id, owner_id)
     if not prepare.is_slide(rec):
-        raise HTTPException(status_code=400, detail={"code": "not_slide", "message": "This file is not an OME-TIFF slide."})
+        raise HTTPException(status_code=400, detail={"code": "not_slide", "message": "This file is not a whole-slide image."})
     return rec
 
 
@@ -372,16 +374,16 @@ def _source_name(raw: str | None) -> str:
         name = normalize_filename(raw or "upload.nd2")
     except PathError as exc:
         raise _bad_path(exc) from exc
-    if not (name.lower().endswith(".nd2") or ometiff.is_tiff_name(name) or lifio.is_lif_name(name)):
+    if not (name.lower().endswith((".nd2", ".mrxs")) or ometiff.is_tiff_name(name) or lifio.is_lif_name(name)):
         raise HTTPException(
             status_code=400,
-            detail={"code": "not_nd2", "message": "Please upload a .nd2, OME-TIFF (.ome.tif / .ome.tiff) or Leica .lif file."},
+            detail={"code": "not_nd2", "message": "Please upload a .nd2, OME-TIFF (.ome.tif / .ome.tiff) Leica .lif file or MRXS bundle."},
         )
     return name
 
 
 def _identify(path: Path, file_id: str, name: str, size: int, created: float) -> dict[str, Any]:
-    if ometiff.is_tiff_name(name):
+    if ometiff.is_tiff_name(name) or name.lower().endswith(".mrxs"):
         rec = ometiff.identify_path(path, file_id, name, size, created)
     else:
         rec = identify_path(path, file_id, name, size, created)
@@ -402,7 +404,10 @@ def _ingest_file(
     file_id = uuid.uuid4().hex
     dest = source_path(file_id)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if src.resolve() != dest.resolve():
+    if name.lower().endswith(".mrxs"):
+        shutil.move(src, dest.parent / "mirax")
+        dest = dest.parent / "mirax/slide.mrxs"
+    elif src.resolve() != dest.resolve():
         shutil.move(src, dest)
     size = size_bytes if size_bytes is not None else dest.stat().st_size
     if size > settings.max_upload_bytes:
@@ -520,6 +525,7 @@ def _need_upload(upload_id: str, owner_id: str) -> tuple[Path, dict[str, Any]]:
 
 
 class ChunkInit(BaseModel):
+    members: list[mirax.Member] | None = None
     filename: str
     size: int
     folder: str = ""
@@ -1096,6 +1102,8 @@ def api_undo_move(body: UndoMoveBody, owner_id: Owner) -> dict[str, Any]:
 @app.post("/api/files")
 def api_upload(owner_id: Owner, folder: str = "", file: UploadFile = File(...)) -> dict[str, Any]:
     name = _source_name(file.filename)
+    if name.lower().endswith(".mrxs"):
+        raise HTTPException(400, detail={"code": "missing_mrxs", "message": "Include the matching MRXS folder."})
     target = _folder_arg(folder)
     tmp = settings.staging_dir / f"{uuid.uuid4().hex}.nd2"
     tmp.parent.mkdir(parents=True, exist_ok=True)
@@ -1113,14 +1121,26 @@ def api_chunk_init(body: ChunkInit, owner_id: Owner) -> dict[str, str]:
     folder = _folder_arg(body.folder)
     if body.size > settings.max_upload_bytes:
         raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File exceeds upload limit."})
+    parts = None
+    if name.lower().endswith(".mrxs"):
+        try:
+            parts = mirax.manifest(name, body.members or [], body.size)
+        except ValueError as exc:
+            raise HTTPException(400, detail={"code": "invalid_mrxs", "message": str(exc)}) from exc
     upload_id = uuid.uuid4().hex
     dest = settings.staging_dir / upload_id
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "meta.json").write_text(
-        json.dumps({"filename": name, "folder": folder, "size": body.size, "_owner": owner_id}),
+        json.dumps({"filename": name, "folder": folder, "size": body.size, "parts": parts, "_owner": owner_id}),
         encoding="utf-8",
     )
-    (dest / "source.partial").touch()
+    if parts:
+        bundle = dest / "mirax"
+        (bundle / "slide").mkdir(parents=True)
+        for part in parts:
+            (bundle / part["path"]).touch()
+    else:
+        (dest / "source.partial").touch()
     return {"upload_id": upload_id}
 
 
@@ -1129,10 +1149,18 @@ def api_chunk(
     upload_id: str,
     owner_id: Owner,
     offset: int = 0,
+    member: int = 0,
     file: UploadFile = File(...),
 ) -> dict[str, int]:
-    dest_dir, _ = _need_upload(upload_id, owner_id)
+    dest_dir, meta = _need_upload(upload_id, owner_id)
     dest = dest_dir / "source.partial"
+    if parts := meta.get("parts"):
+        if not 0 <= member < len(parts):
+            raise HTTPException(400, "Invalid MRXS member")
+        part = parts[member]
+        dest = dest_dir / "mirax" / part["path"]
+        if offset != dest.stat().st_size or file.size is None or offset + file.size > part["size"]:
+            raise HTTPException(400, "Invalid MRXS chunk")
     if not dest.is_file():
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Upload session missing."})
     if offset < 0 or offset > settings.max_upload_bytes:
@@ -1152,13 +1180,20 @@ def api_chunk(
 @app.post("/api/uploads/{upload_id}/complete")
 def api_chunk_complete(upload_id: str, owner_id: Owner) -> dict[str, Any]:
     dest_dir, meta = _need_upload(upload_id, owner_id)
-    partial = dest_dir / "source.partial"
+    partial = dest_dir / ("mirax" if meta.get("parts") else "source.partial")
     if not partial.exists():
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Upload session missing."})
     name = _source_name(meta.get("filename"))
     folder = _folder_arg(meta.get("folder"))
     try:
-        rec = _ingest_file(partial, name, owner_id, partial.stat().st_size, folder)
+        size = partial.stat().st_size
+        if parts := meta.get("parts"):
+            try:
+                mirax.validate(partial, parts)
+            except ValueError as exc:
+                raise HTTPException(400, detail={"code": "invalid_mrxs", "message": str(exc)}) from exc
+            size = meta["size"]
+        rec = _ingest_file(partial, name, owner_id, size, folder)
     finally:
         shutil.rmtree(dest_dir, ignore_errors=True)
     return _public(rec)
@@ -1203,6 +1238,16 @@ def api_download_original_file(file_id: str, owner_id: Owner) -> FileResponse:
         disk_path, orig_name, _ = resolve_original_file(file_id, rec)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "missing", "message": "Source file missing."}) from exc
+    if rec.get("format") == "mrxs":
+        with tempfile.NamedTemporaryFile(dir=settings.staging_dir, suffix=".zip", delete=False) as tmp:
+            archive = Path(tmp.name)
+        try:
+            mirax.pack(archive, disk_path, orig_name)
+        except Exception:
+            archive.unlink(missing_ok=True)
+            raise
+        return FileResponse(archive, filename=orig_name + ".zip", media_type="application/zip",
+                            background=BackgroundTask(archive.unlink, missing_ok=True))
     return FileResponse(
         disk_path,
         filename=orig_name,
@@ -1221,7 +1266,14 @@ def api_update_file(file_id: str, body: FilePatch, owner_id: Owner) -> dict[str,
             raise _bad_path(exc) from exc
     else:
         name = _source_name(body.name) if body.name is not None else rec.get("name")
-        if not rec.get("cropped") and not rec.get("merged") and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name)):
+        if rec.get("format") == "mrxs":
+            invalid = not name.lower().endswith(".mrxs") or not name[:-5].strip(". ")
+        else:
+            invalid = name.lower().endswith(".mrxs") or (
+                not rec.get("cropped") and not rec.get("merged")
+                and (ometiff.is_tiff_name(name) != prepare.is_slide(rec) or lifio.is_lif_name(name))
+            )
+        if invalid:
             raise HTTPException(status_code=400, detail={"code": "bad_extension", "message": "Keep the file extension when renaming."})
     folder = _folder_arg(body.folder) if body.folder is not None else rec.get("folder") or ""
     clash = find_file(owner_id, folder, name)
@@ -1236,7 +1288,7 @@ def _unique_filename(owner_id: str, folder: str, desired: str) -> str:
         return desired
     lower = desired.lower()
     ext = ""
-    for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif"):
+    for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif", ".mrxs"):
         if lower.endswith(suffix):
             ext = desired[-len(suffix) :]
             stem = desired[: -len(suffix)]
@@ -1339,12 +1391,16 @@ def _execute_crop_or_edit(
         is_full_box = True
 
     src_dir = file_dir(file_id)
-    src_file = src_dir / "source.nd2"
+    src_file = source_path(file_id)
     orig_name = str(rec.get("name") or "image.nd2")
     fmt = rec.get("format") or "nd2"
     voxel = list(rec.get("voxel_um") or [1.0, 1.0, 1.0])
     channels, ch_changed = _apply_channel_edits_to_list(rec.get("channels") or [], channel_edits)
 
+    if fmt == "mrxs":
+        if mode == "inplace":
+            raise HTTPException(400, "Save MRXS edits as a new image.")
+        fmt = "ome-tiff"
     if mode == "inplace":
         saved = read_edits(src_dir) or {}
         orig_state = saved.get("orig") or {
@@ -1502,7 +1558,7 @@ def _execute_crop_or_edit(
     else:
         lower = orig_name.lower()
         stem = orig_name
-        for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif"):
+        for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif", ".mrxs"):
             if lower.endswith(suffix):
                 stem = orig_name[: -len(suffix)]
                 break
@@ -1527,7 +1583,7 @@ def _execute_crop_or_edit(
                 lower = raw_name.lower()
                 ext = ""
                 stem = raw_name
-                for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif"):
+                for suffix in (".ome.tiff", ".ome.tif", ".tiff", ".tif", ".nd2", ".lif", ".mrxs"):
                     if lower.endswith(suffix):
                         ext = raw_name[-len(suffix) :]
                         stem = raw_name[: -len(suffix)]

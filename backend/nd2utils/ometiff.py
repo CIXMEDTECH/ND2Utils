@@ -22,8 +22,10 @@ from typing import Any, Iterator
 from xml.etree import ElementTree as ET
 
 import numpy as np
+import openslide
 import tifffile
 
+from nd2utils import mirax
 from nd2utils.config import settings
 
 TIFF_SUFFIXES = (".ome.tif", ".ome.tiff", ".tif", ".tiff")
@@ -387,7 +389,7 @@ class Level:
 @dataclass
 class Slide:
     path: Path
-    tif: tifffile.TiffFile
+    tif: tifffile.TiffFile | None
     series_index: int
     lead_axes: str
     lead_shape: tuple[int, ...]
@@ -397,6 +399,7 @@ class Slide:
     real_levels: int
     ome: dict[str, Any]
     sample_map: tuple[int, ...] | None = None
+    mirax: mirax.Reader | None = None
     lock: RLock = field(default_factory=RLock, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
 
@@ -432,7 +435,7 @@ class Slide:
         with self.lock:
             self._closed = True
             try:
-                self.tif.close()
+                (self.mirax or self.tif).close()
             except Exception:
                 pass
 
@@ -474,6 +477,25 @@ def _virtual_levels(cache_key: str | None, n_planes: int) -> list[Level]:
 
 
 def _open(path: Path, cache_key: str | None) -> Slide:
+    if path.suffix.lower() == ".mrxs":
+        try:
+            reader = mirax.Reader(path)
+        except openslide.OpenSlideError as exc:
+            raise SlideError(f"Cannot open MIRAX slide: {exc}", "invalid_mrxs") from exc
+        try:
+            props = reader.handle.properties
+            levels = [Level(w, h) for w, h in reader.handle.level_dimensions]
+            meta = {
+                "um_x": _float(props.get(openslide.PROPERTY_NAME_MPP_X)),
+                "um_y": _float(props.get(openslide.PROPERTY_NAME_MPP_Y)),
+                "magnification": _float(props.get(openslide.PROPERTY_NAME_OBJECTIVE_POWER)),
+                "instrument": props.get("mirax.GENERAL.SLIDE_CREATION_DEVICE") or "MIRAX",
+                "creator": props.get("mirax.GENERAL.SLIDE_VERSION"),
+            }
+            return Slide(path, None, 0, "", (), 3, np.dtype("uint8"), levels, len(levels), meta, mirax=reader)
+        except Exception:
+            reader.close()
+            raise
     try:
         tif = tifffile.TiffFile(path)
     except Exception as exc:
@@ -722,6 +744,15 @@ def read_region(
 ) -> np.ndarray:
     """One channel of a rectangle at `level` (level pixel coordinates). Outside the image is 0."""
     lv = slide.levels[level]
+    if slide.mirax:
+        with slide.lock:
+            if slide._closed:
+                raise SlideError("Slide closed")
+            try:
+                return slide.mirax.region(level, channel, x, y, w, h)
+            except openslide.OpenSlideError as exc:
+                slide.close()
+                raise SlideError(str(exc), "invalid_mrxs") from exc
     if slide.sample_map is not None:
         c_page = 0
         sample = slide.sample_map[int(channel)]
@@ -748,7 +779,7 @@ def read_region(
 
 def needs_pyramid(slide: Slide) -> bool:
     coarsest = slide.levels[-1]
-    return max(coarsest.width, coarsest.height) > TOP_EDGE
+    return not slide.mirax and max(coarsest.width, coarsest.height) > TOP_EDGE
 
 
 def _bin2(block: np.ndarray, dtype: np.dtype) -> np.ndarray:
@@ -881,10 +912,10 @@ def describe_levels(slide: Slide) -> list[dict[str, Any]]:
         {
             "width": lv.width,
             "height": lv.height,
-            "downsample": slide.width / lv.width,
+            "downsample": slide.mirax.handle.level_downsamples[i] if slide.mirax else slide.width / lv.width,
             "virtual": lv.arrays is not None,
         }
-        for lv in slide.levels
+        for i, lv in enumerate(slide.levels)
     ]
 
 
@@ -900,44 +931,54 @@ def _pretty_xml(xml: str, limit: int = 256 * 1024) -> str:
 
 
 def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_at: float) -> dict[str, Any]:
-    validate_magic(path)
+    if path.suffix.lower() != ".mrxs":
+        validate_magic(path)
     slide = _open(path, None)
     try:
         ome = slide.ome
         channels = _channels(slide)
         um_x = ome.get("um_x")
         um_y = ome.get("um_y") or um_x
-        if not um_x:
+        if not um_x and slide.tif:
             um_x = um_y = _tiff_resolution_um(slide)
         calibrated = bool(um_x)
         voxel = [float(um_x or 1.0), float(um_y or um_x or 1.0), float(ome.get("um_z") or 1.0)]
         sizes = {"T": slide.axis_len("T"), "Z": slide.axis_len("Z"), "C": slide.n_channels, "Y": slide.height, "X": slide.width}
         axes = [{"name": key, "size": int(value)} for key, value in sizes.items()]
         levels = describe_levels(slide)
-        series = slide.tif.series[slide.series_index]
-        fmt = "ome-tiff" if slide.tif.is_ome else "tiff"
-        compression = getattr(slide.levels[0].pages[0].keyframe.compression, "name", None) if slide.levels[0].pages and slide.levels[0].pages[0] is not None else None
-        kf = slide.levels[0].pages[0].keyframe if slide.levels[0].pages and slide.levels[0].pages[0] is not None else None
-        file_group = {
-            "name": name,
-            "size_bytes": size_bytes,
-            "format": fmt,
-            "dtype": str(slide.dtype),
-            "series": f"{slide.series_index + 1} / {len(slide.tif.series)}",
-            "axes": series.axes,
-            "shape": list(series.shape),
-            "tiled": bool(kf.is_tiled) if kf is not None else None,
-            "tile": [int(kf.tilewidth), int(kf.tilelength)] if kf is not None and kf.is_tiled else None,
-            "compression": compression,
-            "bigtiff": bool(slide.tif.is_bigtiff),
-        }
-        text_info: dict[str, str] = {}
-        if slide.tif.is_ome and slide.tif.ome_metadata:
-            text_info["OME-XML"] = _pretty_xml(slide.tif.ome_metadata)
+        if slide.mirax:
+            fmt = "mrxs"
+            shape = [slide.height, slide.width, 3]
+            file_group = {"name": name, "size_bytes": size_bytes, "format": fmt, "dtype": "uint8",
+                          "axes": "YXS", "shape": shape, "tiled": True}
+            text_info: dict[str, str] = {}
         else:
-            desc = slide.tif.pages.first.description if slide.tif.pages else ""
-            if desc:
-                text_info["ImageDescription"] = desc[:65536]
+            assert slide.tif is not None
+            series = slide.tif.series[slide.series_index]
+            shape = list(series.shape)
+            fmt = "ome-tiff" if slide.tif.is_ome else "tiff"
+            compression = getattr(slide.levels[0].pages[0].keyframe.compression, "name", None) if slide.levels[0].pages and slide.levels[0].pages[0] is not None else None
+            kf = slide.levels[0].pages[0].keyframe if slide.levels[0].pages and slide.levels[0].pages[0] is not None else None
+            file_group = {
+                "name": name,
+                "size_bytes": size_bytes,
+                "format": fmt,
+                "dtype": str(slide.dtype),
+                "series": f"{slide.series_index + 1} / {len(slide.tif.series)}",
+                "axes": series.axes,
+                "shape": shape,
+                "tiled": bool(kf.is_tiled) if kf is not None else None,
+                "tile": [int(kf.tilewidth), int(kf.tilelength)] if kf is not None and kf.is_tiled else None,
+                "compression": compression,
+                "bigtiff": bool(slide.tif.is_bigtiff),
+            }
+            text_info = {}
+            if slide.tif.is_ome and slide.tif.ome_metadata:
+                text_info["OME-XML"] = _pretty_xml(slide.tif.ome_metadata)
+            else:
+                desc = slide.tif.pages.first.description if slide.tif.pages else ""
+                if desc:
+                    text_info["ImageDescription"] = desc[:65536]
         vendor = ome.get("vendor") or {}
         if vendor:
             text_info["Acquisition"] = "\n".join(
@@ -956,7 +997,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "error": None,
             "version": None,
             "dtype": str(slide.dtype),
-            "shape": list(series.shape),
+            "shape": shape,
             "axes": axes,
             "width": slide.width,
             "height": slide.height,
@@ -970,7 +1011,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "acquired": ome.get("acquired"),
             "composite_group_id": ome.get("composite_group_id"),
             "instrument": ome.get("instrument") or _tiff_make(slide),
-            "software": ome.get("creator") or _tiff_software(slide),
+            "software": ome.get("creator") or (_tiff_software(slide) if slide.tif else None),
             "bits_significant": ome.get("bits") or (int(np.iinfo(slide.dtype).bits) if np.issubdtype(slide.dtype, np.integer) else None),
             "is_rgb": bool(slide.samples in (3, 4) and slide.axis_len("C") == 1),
             "created_at": created_at,

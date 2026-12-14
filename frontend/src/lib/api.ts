@@ -512,13 +512,14 @@ export async function uploadFile(
   file: File,
   folder: string,
   onProgress?: (ratio: number) => void,
+  companions?: File[],
 ): Promise<FileDetail> {
   if (!isSupportedName(file.name)) {
     throw new Error("not_nd2");
   }
   const chunkLimit = 32 * 1024 * 1024;
   const chunkSize = 8 * 1024 * 1024;
-  if (file.size <= chunkLimit) {
+  if (!companions && file.size <= chunkLimit) {
     const fd = new FormData();
     fd.append("file", file, file.name);
     const res = await new Promise<Response>((resolve, reject) => {
@@ -540,25 +541,30 @@ export async function uploadFile(
     });
     return json(res);
   }
+  const parts = [file, ...(companions ?? [])];
+  const size = parts.reduce((sum, part) => sum + part.size, 0);
+  const members = companions && parts.map(({ name, size }) => ({ name, size }));
   const init = await json<{ upload_id: string }>(
     await fetch("/api/uploads/init", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename: file.name, size: file.size, folder }),
+      body: JSON.stringify({ filename: file.name, size, folder, members }),
     }),
   );
-  let offset = 0;
-  while (offset < file.size) {
-    const blob = file.slice(offset, offset + chunkSize);
-    const fd = new FormData();
-    fd.append("file", blob, file.name);
-    const res = await fetch(`/api/uploads/${init.upload_id}/chunk?offset=${offset}`, {
-      method: "PUT",
-      body: fd,
-    });
-    if (!res.ok) throw await parseError(res);
-    offset += blob.size;
-    onProgress?.(offset / file.size);
+  let sent = 0;
+  for (const [member, part] of parts.entries()) {
+    for (let offset = 0; offset < part.size; offset += chunkSize) {
+      const blob = part.slice(offset, offset + chunkSize);
+      const fd = new FormData();
+      fd.append("file", blob, part.name);
+      const res = await fetch(`/api/uploads/${init.upload_id}/chunk?offset=${offset}&member=${member}`, {
+        method: "PUT",
+        body: fd,
+      });
+      if (!res.ok) throw await parseError(res);
+      sent += blob.size;
+      onProgress?.(sent / size);
+    }
   }
   return json(
     await fetch(`/api/uploads/${init.upload_id}/complete`, { method: "POST" }),
