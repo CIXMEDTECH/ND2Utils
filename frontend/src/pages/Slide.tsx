@@ -96,7 +96,8 @@ export function Slide() {
       .then((next) => {
         if (cancelled) return;
         const base = loadDisplay(next, displayColors);
-        if (useApp.getState().channelLocked) {
+        // Native colour slides have no channel toggles: always show all of R/G/B.
+        if (useApp.getState().channelLocked && !next.is_rgb) {
           const lockedVis = resolveVisibleChannels(next.channels);
           setDisplay(base.map((d, i) => ({ ...d, visible: lockedVis[i] ?? d.visible })));
         } else {
@@ -258,9 +259,11 @@ export function Slide() {
                 </button>
               </Glass>
 
-              <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-10rem,34rem)] overflow-visible p-1">
-                <ChannelToggles channels={chips} visible={visible} onToggle={toggle} />
-              </Glass>
+              {!info.is_rgb && (
+                <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-10rem,34rem)] overflow-visible p-1">
+                  <ChannelToggles channels={chips} visible={visible} onToggle={toggle} />
+                </Glass>
+              )}
 
               {selection && (
                 <Glass tone="dark" shape="chip" className="absolute left-3 top-14 z-20 flex max-w-[calc(100%-14rem)] flex-wrap items-center gap-1 p-1">

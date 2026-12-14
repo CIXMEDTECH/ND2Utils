@@ -35,6 +35,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { ChannelToggles } from "../components/ChannelToggles";
+import { WhiteBalancePanel } from "../components/WhiteBalancePanel";
 import { ContextMenu, type MenuItem, type MenuState } from "../components/ContextMenu";
 import { CropOverlay, centerCropBoxAt, defaultCropBox, fitCropToAspect, type CropBox } from "../components/CropOverlay";
 import { folderInputId } from "../components/DropZone";
@@ -547,13 +548,18 @@ export function Workspace() {
     };
   }, [lang, selected, selectedIsSlide, slide?.id]);
 
-  const slideDisplay = useMemo(
-    () =>
-      slideReady && slide
-        ? loadDisplay(slide, displayColors).map((d, i) => ({ ...d, visible: channelVisible[i] ?? true }))
-        : [],
-    [channelVisible, displayColors, slide, slideReady],
-  );
+  // Native colour slides: R/G/B are pixel components, adjusted by white balance instead of toggled.
+  const rgbSlide = Boolean(selectedIsSlide && (slide && slide.id === selected?.id ? slide.is_rgb : selected?.is_rgb));
+  const [balance, setBalance] = useState<{ id: string; gain: number[]; brightness: number } | null>(null);
+  const slideDisplay = useMemo(() => {
+    if (!slideReady || !slide) return [];
+    const wb = balance?.id === slide.id ? balance : null;
+    return loadDisplay(slide, displayColors).map((d, i) => ({
+      ...d,
+      visible: rgbSlide ? true : (channelVisible[i] ?? true),
+      ...(wb ? { gain: wb.gain[i] ?? 1, brightness: wb.brightness } : {}),
+    }));
+  }, [balance, channelVisible, displayColors, rgbSlide, slide, slideReady]);
 
   const displayColorsKey = useMemo(() => JSON.stringify(displayColors), [displayColors]);
   const displayChannels = useMemo(
@@ -1540,7 +1546,7 @@ export function Workspace() {
                     </button>
                   </Glass>
                   {cropToolbar}
-                  {selected.channels.length > 0 && (
+                  {selected.channels.length > 0 && !rgbSlide && (
                     <Glass tone="dark" shape="chip" className="absolute bottom-3 left-3 z-20 max-w-[min(100%-10rem,34rem)] overflow-visible p-1">
                       <ChannelToggles channels={displayChannels} visible={channelVisible} onToggle={toggleChannel} />
                     </Glass>
@@ -1710,7 +1716,21 @@ export function Workspace() {
                       </p>
                     </div>
 
-                    {/* Channels Card with Lock */}
+                    {/* Channels Card with Lock (white balance for native colour slides) */}
+                    {rgbSlide ? (
+                      <div className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3">
+                        <span className="mb-2 block text-xs font-semibold text-[var(--text-dim)]">{t(lang, "whiteBalance")}</span>
+                        {slide && slideDisplay.length > 0 && (
+                          <WhiteBalancePanel
+                            display={slideDisplay}
+                            onChange={(next) =>
+                              setBalance({ id: slide.id, gain: next.map((d) => d.gain ?? 1), brightness: next[0]?.brightness ?? 1 })
+                            }
+                          />
+                        )}
+                        <p className="mt-2 text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "slideRgbHint")}</p>
+                      </div>
+                    ) : (
                     <div className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3">
                       <div className="mb-2 flex items-center justify-between">
                         <span className="text-xs font-semibold text-[var(--text-dim)]">{t(lang, "channels")}</span>
@@ -1728,6 +1748,7 @@ export function Workspace() {
                         onToggle={toggleChannel}
                       />
                     </div>
+                    )}
 
                     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)]/30 p-3 text-sm">
                       {isSlide(selected) ? (
