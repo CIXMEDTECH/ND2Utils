@@ -4,8 +4,10 @@ import { ArrowLeft, Camera, Hand, Selection, X } from "@phosphor-icons/react";
 import { ChannelToggles } from "../components/ChannelToggles";
 import { Glass } from "../components/Glass";
 import { Shell } from "../components/Shell";
+import { SlideAssociated } from "../components/SlideAssociated";
 import { SlideChannels } from "../components/SlideChannels";
 import { SlideExport } from "../components/SlideExport";
+import { WhiteBalancePanel } from "../components/WhiteBalancePanel";
 import {
   SlideLoading,
   SlideStage,
@@ -24,7 +26,7 @@ import { writePref } from "../lib/storage";
 import type { SlideInfo } from "../lib/types";
 import { useApp } from "../store";
 
-type Tab = "info" | "export";
+type Tab = "info" | "export" | "images";
 
 function downloadCanvas(canvas: HTMLCanvasElement, name: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -168,19 +170,26 @@ export function Slide() {
             </span>
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-3 max-lg:max-h-[50dvh]">
-            <p className="mb-1 text-sm font-medium">{t(lang, "channels")}</p>
-            {info && display.length === info.channels.length && (
-              <SlideChannels
-                info={info}
-                display={display}
-                onChange={setDisplay}
-                onAuto={() =>
-                  setDisplay((prev) => {
-                    const auto = defaultDisplay(info);
-                    return prev.map((d, i) => ({ ...d, min: auto[i].min, max: auto[i].max, gamma: 1 }));
-                  })
-                }
-              />
+            <p className="mb-1 text-sm font-medium">{t(lang, info?.is_rgb ? "whiteBalance" : "channels")}</p>
+            {info?.is_rgb && display.length === info.channels.length ? (
+              <>
+                <WhiteBalancePanel display={display} onChange={setDisplay} />
+                <p className="mt-2 text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "slideRgbHint")}</p>
+              </>
+            ) : (
+              info && display.length === info.channels.length && (
+                <SlideChannels
+                  info={info}
+                  display={display}
+                  onChange={setDisplay}
+                  onAuto={() =>
+                    setDisplay((prev) => {
+                      const auto = defaultDisplay(info);
+                      return prev.map((d, i) => ({ ...d, min: auto[i].min, max: auto[i].max, gamma: 1 }));
+                    })
+                  }
+                />
+              )
             )}
             {info && (info.sizes.T > 1 || info.sizes.Z > 1) && (
               <div className="mt-4 grid gap-2 rounded-xl bg-[var(--bg)] p-3 text-xs">
@@ -315,7 +324,7 @@ export function Slide() {
         {/* Info / export */}
         <Glass as="aside" shape="panel" className="flex min-h-0 flex-col border-t lg:border-l lg:border-t-0">
           <div className="flex gap-1 border-b border-[var(--line)] p-2 text-sm" role="tablist">
-            {(["info", "export"] as const).map((key) => (
+            {(["info", "images", "export"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -324,12 +333,13 @@ export function Slide() {
                 onClick={() => setTab(key)}
                 className={`flex-1 rounded-lg px-2 py-2 transition-colors ${tab === key ? "bg-[var(--text)] text-[var(--bg)]" : "text-[var(--text-dim)] hover:text-[var(--text)]"}`}
               >
-                {t(lang, key === "info" ? "slideTabInfo" : "slideTabExport")}
+                {t(lang, key === "info" ? "slideTabInfo" : key === "images" ? "slideTabLabel" : "slideTabExport")}
               </button>
             ))}
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-4">
             {info && tab === "info" && <SlideInfoList info={info} view={view} />}
+            {info && tab === "images" && <SlideAssociated id={info.id} images={info.associated ?? []} />}
             {info && tab === "export" && (
               <SlideExport info={info} display={display} view={view?.rect ?? null} selection={selection} plane={plane} />
             )}

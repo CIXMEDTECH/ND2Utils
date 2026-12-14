@@ -118,7 +118,7 @@ export function SlideExport({
         region: region ? [region.x, region.y, region.w, region.h] : null,
         level,
         channels: chosen,
-        luts: display.map((d, i) => ({ min: d.min, max: d.max, gamma: d.gamma, color: d.color, visible: chosen.includes(i) })),
+        luts: display.map((d, i) => ({ min: d.min, max: d.max, gamma: d.gamma, color: d.color, gain: d.gain, brightness: d.brightness, visible: chosen.includes(i) })),
         t: plane.t,
         z: plane.z,
         scale_bar: composite && scaleBar,

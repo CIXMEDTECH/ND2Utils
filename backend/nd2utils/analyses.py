@@ -35,7 +35,7 @@ from typing import Any
 
 import numpy as np
 
-from nd2utils import coloc, comet, edu, jsoncache, ometiff, prepare, store
+from nd2utils import coloc, comet, edu, ihc, jsoncache, ometiff, prepare, store
 from nd2utils.config import settings
 from nd2utils.nd2io import extract_channels, open_nd2
 
@@ -44,8 +44,8 @@ log = logging.getLogger("nd2utils.analyses")
 KEY_METRICS = ("TailDNAPercent", "TailMoment", "OliveMoment", "TailLength", "CometLength", "HeadDNAPercent")
 MAX_PIXELS = 80_000_000
 
-TYPES = ("comet", "edu", "coloc")
-DEFAULT_NAMES = {"comet": "Comet assay", "edu": "EdU assay", "coloc": "Colocalization"}
+TYPES = ("comet", "edu", "coloc", "ihc")
+DEFAULT_NAMES = {"comet": "Comet assay", "edu": "EdU assay", "coloc": "Colocalization", "ihc": "IHC quantification"}
 
 _ANALYSES_LOCK = RLock()
 _EXECUTOR: ThreadPoolExecutor | None = None
@@ -135,11 +135,13 @@ def params_class(kind: str):
         return edu.EduParams
     if kind == "coloc":
         return coloc.ColocParams
+    if kind == "ihc":
+        return ihc.IhcParams
     return comet.CometParams
 
 
 # Per-image overrides: everything but what must hold for the whole analysis.
-_NO_OVERRIDE = {"comet": set(), "edu": {"count_mode", "edu_scope", "edu_kind", "edu_method", "edu_threshold"}, "coloc": set()}
+_NO_OVERRIDE = {"comet": set(), "edu": {"count_mode", "edu_scope", "edu_kind", "edu_method", "edu_threshold"}, "coloc": set(), "ihc": set()}
 
 
 def override_keys(kind: str) -> set[str]:
@@ -171,13 +173,14 @@ def stats_path(analysis_id: str, file_id: str) -> Path:
 
 
 def _drop_results(analysis_id: str, file_id: str) -> None:
-    for suffix in (".json", ".stats.json", ".png", ".nucleus.png", ".edu.png"):
+    for suffix in (".json", ".stats.json", ".png", ".nucleus.png", ".edu.png", ".cells.npz"):
         path = _dir(analysis_id) / f"{file_id}{suffix}"
         path.unlink(missing_ok=True)
         jsoncache.forget(path)
-    for path in _dir(analysis_id).glob(f"{file_id}.c*.png"):
-        path.unlink(missing_ok=True)
-        jsoncache.forget(path)
+    for pattern in (f"{file_id}.c*.png", f"{file_id}.ihc*.png"):
+        for path in _dir(analysis_id).glob(pattern):
+            path.unlink(missing_ok=True)
+            jsoncache.forget(path)
 
 
 def list_analyses(owner_id: str) -> list[dict[str, Any]]:
@@ -510,6 +513,11 @@ def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
 
         coloc_results.run_one(rec, file_id, file_rec)
         return
+    if kind == "ihc":
+        from nd2utils import ihc_results
+
+        ihc_results.run_one(rec, file_id, file_rec)
+        return
     params = file_params(rec, file_id)
     um = um_per_px(file_rec)
     res = _compute_comet_worker(str(settings.data_dir), file_id, file_rec, params.to_dict(), um or None)
@@ -517,7 +525,7 @@ def _run_one(analysis_id: str, owner_id: str, file_id: str) -> None:
 
 
 def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
-    from nd2utils import coloc_results, edu_results
+    from nd2utils import coloc_results, edu_results, ihc_results
 
     total = max(len(file_ids), 1)
     _patch(analysis_id, {"status": "running", "progress": 0.0})
@@ -567,6 +575,10 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                     job = coloc_results.prepare_job(rec, file_id, file_rec)
                     fut = pool.submit(coloc_results.compute_job, data_dir_str, job)
                     future_map[fut] = (file_id, job)
+                elif kind == "ihc":
+                    job = ihc_results.prepare_job(rec, file_id, file_rec)
+                    fut = pool.submit(ihc_results.compute_job, data_dir_str, job)
+                    future_map[fut] = (file_id, job)
                 else:
                     params = file_params(rec, file_id)
                     um = um_per_px(file_rec)
@@ -584,6 +596,8 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                         edu_results.finish_job(analysis_id, ctx, res)
                     elif kind == "coloc":
                         coloc_results.finish_job(analysis_id, ctx, res)
+                    elif kind == "ihc":
+                        ihc_results.finish_job(analysis_id, ctx, res)
                     else:
                         file_rec, params, um = ctx
                         _finish_comet(analysis_id, file_id, file_rec, params, um, res)
@@ -627,7 +641,9 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
     if file_rec is None:
         raise FileNotFoundError(file_id)
     kind = rec_type(rec)
-    parsed = params_class(kind).from_dict({**file_params(rec, file_id).to_dict(), **(params or {})})
+    params = dict(params or {})
+    region = params.pop("region", None)  # IHC: preview window in µm (x, y, w, h)
+    parsed = params_class(kind).from_dict({**file_params(rec, file_id).to_dict(), **params})
     with _PREVIEW:
         try:
             if kind == "edu":
@@ -638,6 +654,10 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
                 from nd2utils import coloc_results
 
                 res = coloc_results.compute_preview(rec, file_id, file_rec, parsed, cache=True)
+            elif kind == "ihc":
+                from nd2utils import ihc_results
+
+                res = ihc_results.compute_preview(rec, file_id, file_rec, parsed, region=region, cache=True)
             else:
                 res = comet.analyze(load_planes(file_id, file_rec, cache=True), parsed, um_per_px(file_rec) or None)
             res["error"] = None
@@ -691,6 +711,10 @@ def summary(rec: dict[str, Any], include_outliers: bool = False, scope: str = "g
         from nd2utils import coloc_results
 
         return coloc_results.summary(rec, scope=scope)
+    if kind == "ihc":
+        from nd2utils import ihc_results
+
+        return ihc_results.summary(rec)
     return comet_summary(rec, include_outliers)
 
 
@@ -732,6 +756,11 @@ def analysis_image(analysis_id: str, owner_id: str, file_id: str, role: str | No
             from nd2utils import coloc_results
 
             return coloc_results.channel_png(rec, owner_id, file_id, 0 if channel is None else channel)
+        if kind == "ihc":
+            from nd2utils import ihc_results
+
+            # `channel` doubles as the longest side in px for the overview.
+            return ihc_results.image_png(rec, owner_id, file_id, overlay=role == "overlay", max_side=channel or 2048)
     path = image_cache(analysis_id, file_id) if channel is None else _dir(analysis_id) / f"{file_id}.c{int(channel)}.png"
     try:
         return path.read_bytes()
@@ -808,6 +837,11 @@ def export_archive(analysis_id: str, owner_id: str, dest: Path, progress=None) -
         from nd2utils import coloc_results
 
         coloc_results.export_archive(rec, owner_id, dest, progress)
+        return
+    if kind == "ihc":
+        from nd2utils import ihc_results
+
+        ihc_results.export_archive(rec, owner_id, dest, progress)
         return
     groups = rec.get("groups") or {}
     calibrated = False

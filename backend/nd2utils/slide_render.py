@@ -26,13 +26,18 @@ class Layer:
     vmax: float
     gamma: float
     color: tuple[int, int, int]
+    gain: float = 1.0
 
 
 def parse_layers(raw: str, n_channels: int) -> list[Layer]:
-    """`c,min,max,gamma,rrggbb;...` -> layers. Raises ValueError on malformed input."""
+    """`c,min,max,gamma,rrggbb[,gain];...` -> layers. Raises ValueError on malformed input."""
     layers = []
     for part in (p for p in raw.split(";") if p.strip()):
-        c, lo, hi, gamma, color = part.split(",")
+        fields = part.split(",")
+        if len(fields) not in (5, 6):
+            raise ValueError("bad layer")
+        c, lo, hi, gamma, color = fields[:5]
+        gain = float(fields[5]) if len(fields) == 6 else 1.0
         channel = int(c)
         if not 0 <= channel < n_channels:
             raise ValueError("channel out of range")
@@ -43,6 +48,7 @@ def parse_layers(raw: str, n_channels: int) -> list[Layer]:
                 vmin=float(lo),
                 vmax=float(hi),
                 gamma=float(gamma) if float(gamma) > 0 else 1.0,
+                gain=max(0.0, min(gain, 10.0)) if np.isfinite(gain) else 1.0,
                 color=((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255),
             )
         )
@@ -59,7 +65,7 @@ _TABLE_LOCK = Lock()
 
 def _table(layer: Layer, size: int) -> np.ndarray:
     """(size, 3) uint8: native value -> RGB contribution of this channel."""
-    key = (layer.vmin, layer.vmax, layer.gamma, layer.color, size)
+    key = (layer.vmin, layer.vmax, layer.gamma, layer.color, layer.gain, size)
     with _TABLE_LOCK:
         hit = _TABLES.get(key)
         if hit is not None:
@@ -69,7 +75,8 @@ def _table(layer: Layer, size: int) -> np.ndarray:
     y = np.clip((values - layer.vmin) / max(layer.vmax - layer.vmin, 1e-6), 0.0, 1.0)
     if abs(layer.gamma - 1.0) > 1e-6:
         y = np.power(y, 1.0 / layer.gamma)
-    table = (y[:, None] * np.asarray(layer.color, dtype=np.float32)[None, :] + 0.5).astype(np.uint8)
+    table = (y[:, None] * np.asarray(layer.color, dtype=np.float32)[None, :] * layer.gain + 0.5).astype(np.uint8)
+    np.minimum(table, 255, out=table)
     with _TABLE_LOCK:
         _TABLES[key] = table
         while len(_TABLES) > 64:
@@ -87,7 +94,7 @@ def composite(planes: list[np.ndarray], layers: list[Layer]) -> np.ndarray:
             y = np.clip((plane.astype(np.float32) - layer.vmin) / max(layer.vmax - layer.vmin, 1e-6), 0.0, 1.0)
             if abs(layer.gamma - 1.0) > 1e-6:
                 y = np.power(y, 1.0 / layer.gamma)
-            acc += (y[..., None] * np.asarray(layer.color, dtype=np.float32) + 0.5).astype(np.uint16)
+            acc += (y[..., None] * np.asarray(layer.color, dtype=np.float32) * layer.gain + 0.5).astype(np.uint16)
     np.minimum(acc, 255, out=acc)
     return acc.astype(np.uint8)
 

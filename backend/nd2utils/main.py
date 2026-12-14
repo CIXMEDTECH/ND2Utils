@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import io
 import json
 import logging
 import os
@@ -2239,6 +2240,8 @@ def api_slide(file_id: str, owner_id: Owner) -> dict[str, Any]:
         "dtype": str(slide.dtype),
         "levels": ometiff.describe_levels(slide),
         "sizes": {"T": slide.axis_len("T"), "Z": slide.axis_len("Z"), "C": slide.n_channels},
+        "is_rgb": bool(rec.get("is_rgb")),
+        "associated": ometiff.describe_associated(slide),
         "channels": rec.get("channels") or [],
         "autoscale": limits.get("channels") or [],
         "um_per_px": (rec.get("voxel_um") or [None])[0],
@@ -2246,6 +2249,22 @@ def api_slide(file_id: str, owner_id: Owner) -> dict[str, Any]:
         # Tile URLs carry it, so browsers may keep tiles until the cache is rebuilt.
         "version": rec.get("prepared_at") or rec.get("created_at") or 0,
     }
+
+
+@app.get("/api/files/{file_id}/slide/associated/{name}")
+def api_slide_associated(file_id: str, name: str, owner_id: Owner) -> Response:
+    """Label / macro / thumbnail image stored with a MIRAX slide (not part of the pyramid)."""
+    rec = _need_slide(file_id, owner_id)
+    slide = ometiff.open_slide(source_path(file_id), file_id)
+    try:
+        rgb = ometiff.read_associated(slide, name)
+    except SlideError as exc:
+        raise HTTPException(status_code=404, detail={"code": exc.code, "message": str(exc)}) from exc
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(rgb, "RGB").save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/files/{file_id}/slide/tile")
@@ -2407,7 +2426,7 @@ def api_export(body: ExportRequest, owner_id: Owner) -> dict[str, Any]:
 
 class AnalysisCreate(BaseModel):
     name: str = ""
-    type: Literal["comet", "edu", "coloc"] = "comet"
+    type: Literal["comet", "edu", "coloc", "ihc"] = "comet"
     file_ids: list[str] = []
     folders: list[str] = []
     params: dict[str, Any] | None = None
@@ -2555,6 +2574,17 @@ def _analysis_view(rec: dict[str, Any], owner_id: str, full: bool) -> dict[str, 
                 from nd2utils import coloc_results
 
                 item.update(coloc_results.field_summary(rec, fid))
+            elif out["type"] == "ihc":
+                from nd2utils import ihc_results
+
+                view = ihc_results.result_view(rec, fid)
+                if view is None:
+                    item["analyzed"] = False
+                elif view.get("error"):
+                    item.update({"analyzed": True, "error": view["error"]})
+                else:
+                    item.update({"analyzed": True, "analyzed_at": view.get("analyzed_at"), "ihc": view.get("summary"),
+                                 "needs_rerun": bool(view.get("needs_rerun"))})
             else:
                 item.update(analyses.file_summary(analyses.read_result(rec["id"], fid)))
         files.append(item)
@@ -2656,6 +2686,10 @@ def api_analysis_result(analysis_id: str, file_id: str, owner_id: Owner, request
         from nd2utils import edu_results
 
         res = edu_results.full_result(analysis_id, file_id)
+    elif analyses.rec_type(rec) == "ihc":
+        from nd2utils import ihc_results
+
+        res = ihc_results.result_view(rec, file_id)
     else:
         res = analyses.read_result(analysis_id, file_id)
     if res is None:
@@ -2856,7 +2890,7 @@ def api_coloc_auto_rois(analysis_id: str, body: ColocAutoRoisBody, owner_id: Own
 
 @app.get("/api/analyses/{analysis_id}/image/{file_id}")
 def api_analysis_image(
-    analysis_id: str, file_id: str, owner_id: Owner, role: Literal["nucleus", "edu"] | None = None, channel: int | None = None
+    analysis_id: str, file_id: str, owner_id: Owner, role: Literal["nucleus", "edu", "overlay"] | None = None, channel: int | None = None
 ) -> Response:
     _need_analysis_file(analysis_id, file_id, owner_id)
     try:
@@ -2876,6 +2910,177 @@ def api_analysis_summary(
     scope: Literal["global", "roi"] = "global",
 ) -> dict[str, Any]:
     return analyses.summary(_need_analysis(analysis_id, owner_id), include_outliers, scope=scope)
+
+
+# --- IHC: cells in view, tile export ----------------------------------------------------
+
+
+def _need_ihc(analysis_id: str, owner_id: str) -> dict[str, Any]:
+    rec = _need_analysis(analysis_id, owner_id)
+    if analyses.rec_type(rec) != "ihc":
+        raise HTTPException(status_code=400, detail={"code": "wrong_type", "message": "Not an IHC analysis."})
+    return rec
+
+
+@app.get("/api/analyses/{analysis_id}/ihc/cells/{file_id}")
+def api_ihc_cells(
+    analysis_id: str, file_id: str, owner_id: Owner, request: Request,
+    x: float = 0.0, y: float = 0.0, w: float = 1e12, h: float = 1e12, limit: int = 50000,
+) -> Response:
+    """Counted cells inside a viewport (um) for the slide viewer overlay."""
+    rec = _need_ihc(analysis_id, owner_id)
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    from nd2utils import ihc_results
+
+    return _json_gz(request, ihc_results.cells_in_region(rec, file_id, x, y, w, h, max(1, min(int(limit), 200_000))))
+
+
+class IhcTilesPlanBody(BaseModel):
+    file_id: str | None = None  # analyses: which image (files: ignored)
+    tiles: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None  # files without an analysis: IHC tissue / stain settings
+
+
+class IhcTilesExportBody(BaseModel):
+    file_ids: list[str] | None = None  # analyses: subset of its images; None = all
+    tiles: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+
+
+def _tile_params(raw: dict[str, Any] | None):
+    from nd2utils import ihc_tiles
+
+    try:
+        return ihc_tiles.TileParams.parse(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
+def _ihc_tile_plan(file_id: str, file_rec: dict[str, Any], params: Any, tiles: Any) -> dict[str, Any]:
+    from nd2utils import ihc_results, ihc_tiles
+
+    try:
+        src = ihc_results.open_source(file_id, file_rec, params, cache=True)
+        _, mask, _ = ihc_results._tissue(file_id, src, params)
+        return ihc_tiles.plan_view(src, tiles, mask)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
+
+
+def _queue_ihc_tiles(owner_id: str, label: str, specs: list[dict[str, Any]], tiles: Any) -> dict[str, Any]:
+    if not specs:
+        raise HTTPException(status_code=400, detail={"code": "empty", "message": "Select images first."})
+    job_id = new_job_id()
+    upsert_job(
+        {
+            "id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "message": "Queued",
+            "created_at": time.time(),
+            "download_name": None,
+            "error": None,
+            "format": f"ihc tiles · {tiles.format}",
+            "file_ids": [s["file_id"] for s in specs],
+            "label": label,
+            "_owner": owner_id,
+        }
+    )
+    _submit_export(run_ihc_tiles_export, job_id, owner_id, label, specs, tiles)
+    return {"id": job_id, "status": "queued"}
+
+
+@app.post("/api/analyses/{analysis_id}/ihc/tiles/plan")
+def api_ihc_tiles_plan(analysis_id: str, body: IhcTilesPlanBody, owner_id: Owner) -> dict[str, Any]:
+    """Tiles an export would write for one image of the analysis (for the viewer)."""
+    rec = _need_ihc(analysis_id, owner_id)
+    file_id = body.file_id or (rec["file_ids"][0] if rec["file_ids"] else "")
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    return _ihc_tile_plan(file_id, _need(file_id, owner_id), analyses.file_params(rec, file_id), _tile_params(body.tiles))
+
+
+@app.post("/api/analyses/{analysis_id}/ihc/tiles/export")
+def api_ihc_tiles_export(analysis_id: str, body: IhcTilesExportBody, owner_id: Owner) -> dict[str, Any]:
+    """Tiles of the analysis images, with per-tile scores and optional cell overlays."""
+    rec = _need_ihc(analysis_id, owner_id)
+    tiles = _tile_params(body.tiles)
+    wanted = set(body.file_ids) if body.file_ids else None
+    names, groups = rec.get("names") or {}, rec.get("groups") or {}
+    specs = []
+    for fid in rec["file_ids"]:
+        if wanted is not None and fid not in wanted:
+            continue
+        f = get_owned_file(fid, owner_id)
+        if not f:
+            continue
+        specs.append({"file_id": fid, "analysis_id": analysis_id, "name": names.get(fid) or f.get("name") or fid,
+                      "group": groups.get(fid, "/"), "params": analyses.file_params(rec, fid).to_dict()})
+    return _queue_ihc_tiles(owner_id, str(rec.get("name") or "IHC"), specs, tiles)
+
+
+@app.post("/api/files/{file_id}/ihc/tiles/plan")
+def api_file_ihc_tiles_plan(file_id: str, body: IhcTilesPlanBody, owner_id: Owner) -> dict[str, Any]:
+    from nd2utils import ihc
+
+    return _ihc_tile_plan(file_id, _need(file_id, owner_id), ihc.IhcParams.from_dict(body.params), _tile_params(body.tiles))
+
+
+@app.post("/api/files/{file_id}/ihc/tiles/export")
+def api_file_ihc_tiles_export(file_id: str, body: IhcTilesExportBody, owner_id: Owner) -> dict[str, Any]:
+    """Tiles of a single image or slide without an analysis (no per-tile scores)."""
+    from nd2utils import ihc
+
+    f = _need(file_id, owner_id)
+    tiles = _tile_params(body.tiles)
+    spec = {"file_id": file_id, "analysis_id": None, "name": f.get("name") or file_id, "group": "/",
+            "params": ihc.IhcParams.from_dict(body.params).to_dict()}
+    return _queue_ihc_tiles(owner_id, str(f.get("name") or "tiles"), [spec], tiles)
+
+
+def run_ihc_tiles_export(job_id: str, owner_id: str, label: str, specs: list[dict[str, Any]], tiles: Any) -> None:
+    from nd2utils import ihc, ihc_tiles
+
+    rec = get_owned_job(job_id, owner_id)
+    if rec is None:
+        return
+    stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in Path(label).stem).strip("_") or "ihc"
+    name = f"{stem}_ihc-tiles_{time.strftime('%Y%m%d-%H%M%S')}.zip"
+    dest = settings.exports_dir / name
+    rec.update({"status": "running", "progress": 0.01, "message": "Planning tiles"})
+    upsert_job(rec)
+    try:
+        items = []
+        for s in specs:
+            file_rec = get_owned_file(s["file_id"], owner_id)
+            if file_rec:
+                items.append(ihc_tiles.Item(s["file_id"], s["name"], s["group"], file_rec,
+                                            ihc.IhcParams.from_dict(s["params"]), s.get("analysis_id")))
+        if not items:
+            raise ValueError("None of the images exists any more.")
+        last = [0.0]
+
+        def progress(ratio: float, message: str) -> None:
+            now = time.monotonic()
+            if ratio < 1.0 and now - last[0] < 0.3:
+                return
+            last[0] = now
+            rec.update({"progress": 0.02 + 0.96 * ratio, "message": message})
+            upsert_job(rec)
+
+        count = ihc_tiles.export(items, tiles, dest, progress)
+        rec.update({"status": "done", "progress": 1.0, "message": f"{count} tiles exported", "download_name": name, "zip_path": str(dest)})
+        upsert_job(rec)
+    except JobCancelled:
+        dest.unlink(missing_ok=True)
+    except Exception as exc:
+        log.info("IHC tile export %s failed: %s", job_id, exc)
+        dest.unlink(missing_ok=True)
+        rec.update({"status": "error", "error": str(exc), "message": str(exc)})
+        upsert_job(rec)
 
 
 def run_analysis_export(job_id: str, analysis_id: str, owner_id: str) -> None:

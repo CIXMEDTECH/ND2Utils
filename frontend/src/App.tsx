@@ -18,6 +18,8 @@ const EduTool = lazyPage(() => import("./pages/EduAnalysis").then((module) => mo
 const EduDetail = lazyPage(() => import("./pages/EduAnalysis").then((module) => module.EduDetail));
 const ColocTool = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocTool));
 const ColocDetail = lazyPage(() => import("./pages/ColocAnalysis").then((module) => module.ColocDetail));
+const IhcTool = lazyPage(() => import("./pages/IhcAnalysis").then((module) => module.IhcTool));
+const IhcDetail = lazyPage(() => import("./pages/IhcAnalysis").then((module) => module.IhcDetail));
 const DedupeHub = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeHub));
 const DedupeDetail = lazyPage(() => import("./pages/Dedupe").then((module) => module.DedupeDetail));
 const Settings = lazyPage(() => import("./pages/Settings").then((module) => module.Settings));
@@ -69,6 +71,8 @@ export function App() {
         <Route path="/analysis/edu/:analysisId" element={<EduDetail />} />
         <Route path="/analysis/coloc" element={<ColocTool />} />
         <Route path="/analysis/coloc/:analysisId" element={<ColocDetail />} />
+        <Route path="/analysis/ihc" element={<IhcTool />} />
+        <Route path="/analysis/ihc/:analysisId" element={<IhcDetail />} />
         <Route path="/analysis/:analysisId" element={<AnalysisRedirect />} />
         <Route path="/dedupe" element={<DedupeHub />} />
         <Route path="/dedupe/:jobId" element={<DedupeDetail />} />

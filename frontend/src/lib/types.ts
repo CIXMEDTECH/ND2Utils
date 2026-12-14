@@ -295,6 +295,12 @@ export interface SlideLevel {
   virtual: boolean;
 }
 
+export interface AssociatedImage {
+  name: string;
+  width: number;
+  height: number;
+}
+
 export interface SlideInfo {
   id: string;
   width: number;
@@ -305,6 +311,10 @@ export interface SlideInfo {
   sizes: { T: number; Z: number; C: number };
   channels: ChannelInfo[];
   autoscale: { index: number; min: number; max: number; gamma: number }[];
+  /** Native RGB brightfield slide: channels are R/G/B components, not independent stains. */
+  is_rgb?: boolean;
+  /** Label / macro / thumbnail images shipped with the slide (OpenSlide associated images). */
+  associated: AssociatedImage[];
   um_per_px: number | null;
   magnification: number | null;
   /** Cache version (see FileSummary.prepared_at). */

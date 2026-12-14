@@ -489,6 +489,10 @@ def _open(path: Path, cache_key: str | None) -> Slide:
                 "um_x": _float(props.get(openslide.PROPERTY_NAME_MPP_X)),
                 "um_y": _float(props.get(openslide.PROPERTY_NAME_MPP_Y)),
                 "magnification": _float(props.get(openslide.PROPERTY_NAME_OBJECTIVE_POWER)),
+                "associated": [
+                    {"name": name, "width": image.size[0], "height": image.size[1]}
+                    for name, image in reader.handle.associated_images.items()
+                ],
                 "instrument": props.get("mirax.GENERAL.SLIDE_CREATION_DEVICE") or "MIRAX",
                 "creator": props.get("mirax.GENERAL.SLIDE_VERSION"),
             }
@@ -867,7 +871,7 @@ def pyramid_ready(cache_key: str) -> bool:
 def _channels(slide: Slide) -> list[dict[str, Any]]:
     ome_channels = slide.ome.get("channels") or []
     n = slide.n_channels
-    rgb_like = slide.samples in (3, 4) and slide.axis_len("C") == 1 and slide.sample_map is None
+    rgb_like = slide.samples in (3, 4) and (slide.axis_len("C") == 1 or slide.mirax is not None) and slide.sample_map is None
     data_max = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
     bits = slide.ome.get("bits")
     if bits and np.issubdtype(slide.dtype, np.integer) and 0 < bits < np.iinfo(slide.dtype).bits:
@@ -905,6 +909,35 @@ def _channels(slide: Slide) -> list[dict[str, Any]]:
         if unusable and not rgb_like:
             ch["color"] = _default_color(i, ch["name"], n)
     return out
+
+
+def describe_associated(slide: Slide) -> list[dict[str, Any]]:
+    """Label / macro / thumbnail images stored beside a whole slide (OpenSlide associated images)."""
+    if not slide.mirax:
+        return []
+    with slide.lock:
+        if slide._closed:
+            return []
+        return [
+            {"name": name, "width": image.size[0], "height": image.size[1]}
+            for name, image in slide.mirax.handle.associated_images.items()
+        ]
+
+
+def read_associated(slide: Slide, name: str) -> np.ndarray:
+    """One associated image as RGB; outside the slide reader these are not pyramid levels."""
+    if not slide.mirax:
+        raise SlideError("This slide has no associated images.", "no_associated")
+    with slide.lock:
+        if slide._closed:
+            raise SlideError("Slide closed")
+        try:
+            image = slide.mirax.handle.associated_images.get(name)
+            if image is None:
+                raise SlideError(f"Associated image not found: {name}", "no_associated")
+            return np.asarray(image.convert("RGB"))
+        except (KeyError, OSError) as exc:
+            raise SlideError(str(exc), "no_associated") from exc
 
 
 def describe_levels(slide: Slide) -> list[dict[str, Any]]:
@@ -1013,7 +1046,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "instrument": ome.get("instrument") or _tiff_make(slide),
             "software": ome.get("creator") or (_tiff_software(slide) if slide.tif else None),
             "bits_significant": ome.get("bits") or (int(np.iinfo(slide.dtype).bits) if np.issubdtype(slide.dtype, np.integer) else None),
-            "is_rgb": bool(slide.samples in (3, 4) and slide.axis_len("C") == 1),
+            "is_rgb": bool(slide.mirax or (slide.samples in (3, 4) and slide.axis_len("C") == 1)),
             "created_at": created_at,
             "levels": [[lv["width"], lv["height"]] for lv in levels],
             "text_info": text_info,

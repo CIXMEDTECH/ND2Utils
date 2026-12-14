@@ -336,6 +336,11 @@ export async function slideInfo(id: string): Promise<SlideInfo> {
   return json(await fetch(`/api/files/${id}/slide`));
 }
 
+/** URL of a label / macro / thumbnail image that accompanies a whole slide. */
+export function slideAssociatedUrl(id: string, name: string): string {
+  return `/api/files/${id}/slide/associated/${encodeURIComponent(name)}`;
+}
+
 export async function startSlideExport(
   id: string,
   body: {
@@ -588,7 +593,7 @@ export async function projectionUrl(
 
 // --- analyses (comet assay, EdU, colocalization) ----------------------------------------
 
-export type AnalysisType = "comet" | "edu" | "coloc";
+export type AnalysisType = "comet" | "edu" | "coloc" | "ihc";
 export type TailDirection = "right" | "left" | "up" | "down";
 export type HeadMode = "auto" | "profile" | "brightest";
 export type CometThresholdMethod = "huang" | "otsu" | "li" | "triangle" | "manual";
@@ -688,6 +693,202 @@ export const EDU_DEFAULTS: EduParams = {
 
 /** EdU parameters that only reclassify nuclei (no new segmentation). */
 export const EDU_CLASSIFY_KEYS = ["count_mode", "edu_method", "edu_threshold", "edu_scope"] as const;
+
+// --- IHC (brightfield H-DAB) -------------------------------------------------------------------
+
+export type IhcCompartment = "nucleus" | "cytoplasm" | "membrane" | "cell";
+export type IhcDetectChannel = "auto" | "hematoxylin" | "optical_density_sum";
+
+export interface IhcParams {
+  analysis_um_per_px: number;
+  stain_h: number[];
+  stain_dab: number[];
+  background: number[] | null;
+  tissue_od: number;
+  tissue_min_area_um2: number;
+  detect_channel: IhcDetectChannel;
+  detect_threshold: number;
+  background_radius_um: number;
+  smooth_sigma_um: number;
+  min_nucleus_um2: number;
+  max_nucleus_um2: number;
+  split_nuclei: boolean;
+  nucleus_boundary: "half_max" | "threshold";
+  cell_expansion_um: number;
+  membrane_um: number;
+  compartment: IhcCompartment;
+  /** DAB OD thresholds for 1+, 2+, 3+. */
+  thresholds: number[];
+  pixel_dab_threshold: number;
+  tile_px: number;
+  um_per_px_override: number | null;
+}
+
+export const IHC_DEFAULTS: IhcParams = {
+  analysis_um_per_px: 0.5,
+  stain_h: [0.65, 0.704, 0.286],
+  stain_dab: [0.268, 0.57, 0.776],
+  background: null,
+  tissue_od: 0.15,
+  tissue_min_area_um2: 10000,
+  detect_channel: "auto",
+  detect_threshold: 0.1,
+  background_radius_um: 8,
+  smooth_sigma_um: 1,
+  min_nucleus_um2: 10,
+  max_nucleus_um2: 400,
+  split_nuclei: true,
+  nucleus_boundary: "half_max",
+  cell_expansion_um: 5,
+  membrane_um: 1,
+  compartment: "nucleus",
+  thresholds: [0.2, 0.4, 0.6],
+  pixel_dab_threshold: 0.2,
+  tile_px: 2048,
+  um_per_px_override: null,
+};
+
+/** Only re-score stored cells (no new detection): saved right away. */
+export const IHC_SCORING_KEYS = ["thresholds", "pixel_dab_threshold", "compartment", "tile_px"] as const;
+/** DAB OD histogram: bin width and bin count (0 … 3 OD). */
+export const IHC_BIN = 0.005;
+
+export interface IhcScore {
+  n_cells: number;
+  n_negative: number;
+  n_1plus: number;
+  n_2plus: number;
+  n_3plus: number;
+  pct_1plus: number;
+  pct_2plus: number;
+  pct_3plus: number;
+  positive_pct: number;
+  h_score: number;
+  mean_intensity_score: number;
+  allred_proportion: number;
+  allred_intensity: number;
+  allred_score: number;
+  irs_proportion: number;
+  irs: number;
+  cells_per_mm2: number | null;
+  positive_per_mm2: number | null;
+  tissue_area_mm2: number;
+  er_pr_category: "negative" | "low positive" | "positive" | "n/a";
+  pixel_positive_pct?: number;
+  pixel_mean_dab_od?: number;
+  pixel_h_score?: number;
+}
+
+export interface IhcResultView {
+  file_id: string;
+  name?: string;
+  error: string | null;
+  analyzed_at?: number;
+  summary?: IhcScore;
+  hist?: number[];
+  needs_rerun?: boolean;
+  n_detected?: number;
+  image_um_per_px?: number;
+  width_um?: number;
+  height_um?: number;
+  tissue_area_mm2?: number;
+  background?: number[];
+  params?: IhcParams;
+}
+
+export interface IhcPreview {
+  region_um: [number, number, number, number];
+  image_size_um: [number, number];
+  view_um_per_px: number;
+  background: number[];
+  overlay_png: string;
+  image_png: string;
+  summary: IhcScore;
+  hist: number[];
+  /** [x_um, y_um (relative to the region), class 0-3, DAB OD] */
+  cells: [number, number, number, number | null][];
+  error: string | null;
+}
+
+export interface IhcGroupSummary {
+  group: string;
+  n: number;
+  metrics: Record<string, Stat>;
+  values: Record<string, number[]>;
+  pooled: IhcScore;
+}
+
+export interface IhcSummary {
+  type: "ihc";
+  groups: IhcGroupSummary[];
+  images: (IhcScore & { file_id: string; name: string; group: string; needs_rerun: boolean; low_cell_count: boolean })[];
+  total: number;
+  min_cells: number;
+}
+
+export type TileMode = "magnification" | "um_per_px" | "scale";
+export type TileRegion = "tissue" | "all" | "rois";
+export type TileFormat = "png" | "jpg" | "tiff";
+
+export interface TileParams {
+  mode: TileMode;
+  magnification: number;
+  um_per_px: number;
+  scale: number;
+  size_unit: "px" | "um";
+  tile_w: number;
+  tile_h: number;
+  overlap: number;
+  region: TileRegion;
+  /** [x, y, w, h] in µm (px when the image is uncalibrated). */
+  rois: number[][];
+  min_tissue: number;
+  max_tiles: number;
+  scale_bar: boolean;
+  scale_bar_um: number | null;
+  overlay: boolean;
+  format: TileFormat;
+  jpeg_quality: number;
+  allow_upsample: boolean;
+}
+
+export const TILE_DEFAULTS: TileParams = {
+  mode: "magnification",
+  magnification: 20,
+  um_per_px: 0.5,
+  scale: 0.5,
+  size_unit: "px",
+  tile_w: 1024,
+  tile_h: 1024,
+  overlap: 0,
+  region: "tissue",
+  rois: [],
+  min_tissue: 0.5,
+  max_tiles: 500,
+  scale_bar: true,
+  scale_bar_um: null,
+  overlay: false,
+  format: "png",
+  jpeg_quality: 92,
+  allow_upsample: false,
+};
+
+export interface TilePlan {
+  tile_count: number;
+  candidates: number;
+  dropped: number;
+  width: number;
+  height: number;
+  factor: number;
+  um_per_px: number | null;
+  magnification: number | null;
+  capped: boolean;
+  field_um: [number, number] | null;
+  scale_bar_um: number | null;
+  units: "um" | "px";
+  /** [x, y, w, h, tissue fraction] in `units`. */
+  tiles: [number, number, number, number, number][];
+}
 
 export type ColocThresholdMethod = "bisection" | "costes" | "otsu" | "li" | "triangle" | "percentile" | "manual";
 export type ColocProfileScale = "raw" | "8bit" | "normalized";
@@ -1003,13 +1204,16 @@ export interface AnalysisFile {
   line_count?: number;
   roi_count?: number;
   roi_mean_pearson_r?: number | null;
+  // IHC
+  ihc?: IhcScore;
+  needs_rerun?: boolean;
 }
 
 export interface AnalysisInfo {
   id: string;
   type: AnalysisType;
   name: string;
-  params: CometParams | EduParams | ColocParams;
+  params: CometParams | EduParams | ColocParams | IhcParams;
   status: "idle" | "queued" | "running" | "done";
   progress: number;
   created_at: number;
@@ -1155,7 +1359,7 @@ export async function createAnalysis(body: {
   type?: AnalysisType;
   file_ids?: string[];
   folders?: string[];
-  params?: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>;
+  params?: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams> | Partial<IhcParams>;
   run?: boolean;
 }): Promise<AnalysisInfo> {
   return json(await send("/api/analyses", "POST", body));
@@ -1171,7 +1375,7 @@ export async function getAnalysis(id: string): Promise<AnalysisInfo> {
 
 export async function updateAnalysis(
   id: string,
-  body: Partial<{ name: string; params: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams>; groups: Record<string, string>; file_ids: string[] }>,
+  body: Partial<{ name: string; params: Partial<CometParams> | Partial<EduParams> | Partial<ColocParams> | Partial<IhcParams>; groups: Record<string, string>; file_ids: string[] }>,
 ): Promise<AnalysisInfo> {
   return json(await send(`/api/analyses/${id}`, "PATCH", body));
 }
@@ -1379,11 +1583,30 @@ export async function exportAnalysis(id: string): Promise<{ id: string }> {
   return json(await send(`/api/analyses/${id}/export`, "POST"));
 }
 
+export async function ihcSummary(id: string): Promise<IhcSummary> {
+  return json(await fetch(`/api/analyses/${id}/summary`));
+}
+
+/** Tiles of an image in an IHC analysis (`analysisId`) or of any slide/image file. */
+export type TileTarget = { analysisId: string; fileId: string; params?: undefined } | { analysisId?: undefined; fileId: string; params?: Partial<IhcParams> };
+
+export async function planIhcTiles(target: TileTarget, tiles: TileParams, signal?: AbortSignal): Promise<TilePlan> {
+  const url = target.analysisId ? `/api/analyses/${target.analysisId}/ihc/tiles/plan` : `/api/files/${target.fileId}/ihc/tiles/plan`;
+  const body = target.analysisId ? { file_id: target.fileId, tiles } : { tiles, params: target.params ?? null };
+  return json(await fetch(url, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), signal }));
+}
+
+/** Queues a ZIP export job; `fileIds` (analysis only) = subset of its images, default all. */
+export async function exportIhcTiles(target: TileTarget, tiles: TileParams, fileIds?: string[] | null): Promise<{ id: string }> {
+  if (target.analysisId) return json(await send(`/api/analyses/${target.analysisId}/ihc/tiles/export`, "POST", { file_ids: fileIds ?? null, tiles }));
+  return json(await send(`/api/files/${target.fileId}/ihc/tiles/export`, "POST", { tiles, params: target.params ?? null }));
+}
+
 export function analysisImageUrl(
   id: string,
   fileId: string,
   version: number | null | undefined,
-  opts: { role?: "nucleus" | "edu"; channel?: number | null } = {},
+  opts: { role?: "nucleus" | "edu" | "overlay"; channel?: number | null } = {},
 ): string {
   const extra = `${opts.role ? `&role=${opts.role}` : ""}${opts.channel !== undefined && opts.channel !== null ? `&channel=${opts.channel}` : ""}`;
   return `/api/analyses/${id}/image/${fileId}?v=${version ?? 0}${extra}`;

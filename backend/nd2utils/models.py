@@ -33,6 +33,8 @@ class LutSetting(BaseModel):
     max: float
     gamma: float = 1.0
     brightness: float = 1.0
+    # White-balance multiplier on the channel colour (whole-slide composites; 1 = neutral).
+    gain: float = 1.0
     min_pct: float | None = None
     max_pct: float | None = None
     visible: bool = True

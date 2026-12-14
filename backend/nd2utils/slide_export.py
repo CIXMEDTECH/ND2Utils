@@ -140,6 +140,7 @@ class Compositor:
                 top = float(np.iinfo(slide.dtype).max) if np.issubdtype(slide.dtype, np.integer) else 1.0
                 lut = LutSetting(min=0, max=top)
             color = np.asarray(lut.color or (colors[c] if c < len(colors) else [255, 255, 255]), dtype=np.float32)
+            color = color * _display_gain(lut)
             table = None
             if integer:
                 values = np.arange(np.iinfo(slide.dtype).max + 1, dtype=np.float32)
@@ -314,6 +315,12 @@ def _composite_tiles(slide: Slide, p: ExportPlan, req: SlideExportRequest, compo
                 progress(done / total)
 
 
+def _display_gain(lut: LutSetting) -> float:
+    """White balance x brightness, clamped to a sane range (non-finite -> neutral)."""
+    value = float(getattr(lut, "gain", 1.0) or 0.0) * float(getattr(lut, "brightness", 1.0) or 0.0)
+    return max(0.0, min(value, 10.0)) if np.isfinite(value) else 1.0
+
+
 def _native_slide_luts(slide: Slide, meta: dict[str, Any], req_luts: list[LutSetting]) -> list[LutSetting]:
     channels = meta.get("channels") or []
     bits_sig = meta.get("bits_significant")
@@ -329,8 +336,12 @@ def _native_slide_luts(slide: Slide, meta: dict[str, Any], req_luts: list[LutSet
         hi = float(fmax) if fmax is not None and float(fmax) > lo else max(data_max, lo + 1.0)
         gamma = float(ch.get("lut_gamma") or 1.0)
         color = list(ch.get("color") or [255, 255, 255])
-        vis = req_luts[c].visible if c < len(req_luts) else bool(ch.get("visible", True))
-        out.append(LutSetting(min=lo, max=hi, gamma=gamma, visible=vis, color=color))
+        req = req_luts[c] if c < len(req_luts) else None
+        vis = req.visible if req is not None else bool(ch.get("visible", True))
+        # The file's LUT sets the range; white balance / brightness from the viewer still apply.
+        gain = req.gain if req is not None else 1.0
+        brightness = req.brightness if req is not None else 1.0
+        out.append(LutSetting(min=lo, max=hi, gamma=gamma, visible=vis, color=color, gain=gain, brightness=brightness))
     return out
 
 

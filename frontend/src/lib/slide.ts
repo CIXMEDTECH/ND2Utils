@@ -17,6 +17,10 @@ export interface ChannelDisplay {
   min: number;
   max: number;
   gamma: number;
+  /** White-balance gain applied to this channel (1 = neutral). */
+  gain?: number;
+  /** Overall brightness multiplier (1 = neutral). */
+  brightness?: number;
 }
 
 export interface ViewState {
@@ -113,11 +117,12 @@ function buildLut(index: number, display: ChannelDisplay, dtype: string): Channe
   const g = new Uint8Array(size);
   const b = new Uint8Array(size);
   const [cr, cg, cb] = display.color;
+  const gain = (display.gain ?? 1) * (display.brightness ?? 1);
   for (let v = 0; v < size; v++) {
-    const y = mapValue(v, display);
-    r[v] = y * cr + 0.5;
-    g[v] = y * cg + 0.5;
-    b[v] = y * cb + 0.5;
+    const y = mapValue(v, display) * gain;
+    r[v] = Math.min(255, y * cr + 0.5);
+    g[v] = Math.min(255, y * cg + 0.5);
+    b[v] = Math.min(255, y * cb + 0.5);
   }
   return { index, r, g, b, display };
 }
@@ -140,8 +145,9 @@ export function composeInto(out: Uint8ClampedArray, planes: Plane[], luts: Chann
       }
     } else {
       const [cr, cg, cb] = lut.display.color;
+      const gain = (lut.display.gain ?? 1) * (lut.display.brightness ?? 1);
       for (let i = 0, o = 0; i < count; i++, o += 4) {
-        const y = mapValue(data[i], lut.display);
+        const y = mapValue(data[i], lut.display) * gain;
         out[o] += y * cr;
         out[o + 1] += y * cg;
         out[o + 2] += y * cb;
@@ -404,7 +410,8 @@ class GlRenderer {
       gl.uniform1f(uniforms.u_min, d.min);
       gl.uniform1f(uniforms.u_span, Math.max(d.max - d.min, 1e-6));
       gl.uniform1f(uniforms.u_invGamma, 1 / (d.gamma || 1));
-      gl.uniform3f(uniforms.u_color, d.color[0] / 255, d.color[1] / 255, d.color[2] / 255);
+      const gain = (d.color[0] / 255) * (d.gain ?? 1) * (d.brightness ?? 1);
+      gl.uniform3f(uniforms.u_color, gain, (d.color[1] / 255) * (d.gain ?? 1) * (d.brightness ?? 1), (d.color[2] / 255) * (d.gain ?? 1) * (d.brightness ?? 1));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
   }
@@ -720,10 +727,10 @@ export class SlideViewer {
       before.length === this.display.length &&
       before.every((d, i) => {
         const n = this.display[i];
-        return d.visible === n.visible && d.min === n.min && d.max === n.max && d.gamma === n.gamma && d.color.join() === n.color.join();
+        return d.visible === n.visible && d.min === n.min && d.max === n.max && d.gamma === n.gamma && (d.gain ?? 1) === (n.gain ?? 1) && (d.brightness ?? 1) === (n.brightness ?? 1) && d.color.join() === n.color.join();
       });
     this.displayKey = this.display
-      .map((d, i) => (d.visible ? `${i},${short(d.min)},${short(d.max)},${short(d.gamma)},${d.color.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}` : ""))
+      .map((d, i) => (d.visible ? `${i},${short(d.min)},${short(d.max)},${short(d.gamma)},${d.color.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")},${short((d.gain ?? 1) * (d.brightness ?? 1))}` : ""))
       .filter(Boolean)
       .join(";");
     if (!same) {
