@@ -868,6 +868,11 @@ def pyramid_ready(cache_key: str) -> bool:
 # --- describing -----------------------------------------------------------------
 
 
+def is_rgb_slide(slide: Slide) -> bool:
+    """Native colour (brightfield) slide: the channels are R/G/B components, not stains."""
+    return bool(slide.mirax is not None or (slide.samples in (3, 4) and slide.axis_len("C") == 1))
+
+
 def _channels(slide: Slide) -> list[dict[str, Any]]:
     ome_channels = slide.ome.get("channels") or []
     n = slide.n_channels
@@ -1046,7 +1051,7 @@ def identify_path(path: Path, file_id: str, name: str, size_bytes: int, created_
             "instrument": ome.get("instrument") or _tiff_make(slide),
             "software": ome.get("creator") or (_tiff_software(slide) if slide.tif else None),
             "bits_significant": ome.get("bits") or (int(np.iinfo(slide.dtype).bits) if np.issubdtype(slide.dtype, np.integer) else None),
-            "is_rgb": bool(slide.mirax or (slide.samples in (3, 4) and slide.axis_len("C") == 1)),
+            "is_rgb": is_rgb_slide(slide),
             "created_at": created_at,
             "levels": [[lv["width"], lv["height"]] for lv in levels],
             "text_info": text_info,

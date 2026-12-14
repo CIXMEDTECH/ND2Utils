@@ -577,7 +577,8 @@ def _optics_of(file_id: str, rec: dict[str, Any]) -> dict[str, Any]:
 # descriptions with OME-XML the TIFF library missed, vendor JSON (EVOS), palette colours and
 # file-name hints; 3 = CompositeGroupId extraction; 4 = RGB TIFF is_rgb flag; 5 = EVOS
 # composite RGB channel mapping; 6 = native blue [0, 0, 255] and accurate LIF/ND2 file LUT limits.
-META_REV = 6
+# 7: MIRAX slides are recorded as is_rgb (white balance instead of R/G/B channel lists).
+META_REV = 7
 _TIFF_FIELDS = (
     "channels",
     "voxel_um",

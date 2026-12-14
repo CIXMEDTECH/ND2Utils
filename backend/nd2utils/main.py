@@ -2240,7 +2240,8 @@ def api_slide(file_id: str, owner_id: Owner) -> dict[str, Any]:
         "dtype": str(slide.dtype),
         "levels": ometiff.describe_levels(slide),
         "sizes": {"T": slide.axis_len("T"), "Z": slide.axis_len("Z"), "C": slide.n_channels},
-        "is_rgb": bool(rec.get("is_rgb")),
+        # From the open slide: records imported before MIRAX support may still say False.
+        "is_rgb": bool(rec.get("is_rgb")) or ometiff.is_rgb_slide(slide),
         "associated": ometiff.describe_associated(slide),
         "channels": rec.get("channels") or [],
         "autoscale": limits.get("channels") or [],
