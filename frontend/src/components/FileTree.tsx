@@ -133,7 +133,7 @@ const FileRow = memo(function FileRow({
           )}
           {file.prepare === "error" && <WarningCircle size={13} className="shrink-0 text-[var(--danger)]" aria-label={t(lang, "prepareFailed")} />}
           <span className="flex shrink-0 items-center gap-0.5" aria-hidden>
-            {file.channels?.map((channel) => (
+            {!file.is_rgb && file.channels?.map((channel) => (
               <span
                 key={channel.index}
                 className="h-2 w-2 rounded-full shadow-[inset_0_0_0_1px_rgb(0_0_0/0.15)]"

@@ -151,7 +151,7 @@ const FileListRow = memo(function FileListRow({
       <td className="px-3 py-2">
         <span className="flex min-w-0 items-center gap-2">
           <span className="flex shrink-0 gap-0.5" aria-hidden>
-            {file.channels?.map((channel) => (
+            {!file.is_rgb && file.channels?.map((channel) => (
               <span key={channel.index} className="h-2 w-2 rounded-full" style={{ background: rgbCss(channel.color) }} />
             ))}
           </span>

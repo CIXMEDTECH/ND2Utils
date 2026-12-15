@@ -108,6 +108,7 @@ export function SlideStage({
   onView,
   onCursor,
   minimap = true,
+  saturation = 1,
   children,
 }: {
   info: SlideInfo;
@@ -122,6 +123,8 @@ export function SlideStage({
   onView?: (state: ViewState) => void;
   onCursor?: (cursor: SlideCursor | null) => void;
   minimap?: boolean;
+  /** Post-composite saturation of colour-adjusted RGB slides (1 = neutral). */
+  saturation?: number;
   children?: ReactNode;
 }) {
   const lang = useApp((s) => s.lang);
@@ -156,6 +159,10 @@ export function SlideStage({
   useEffect(() => {
     viewer?.setDisplay(display);
   }, [display, viewer]);
+
+  useEffect(() => {
+    viewer?.setSaturation(saturation);
+  }, [saturation, viewer]);
 
   useEffect(() => {
     if (plane) viewer?.setPlane(plane.t, plane.z);
@@ -326,7 +333,7 @@ export function SlideStage({
       onKeyDown={onKeyDown}
     >
       <div ref={hostRef} className="absolute inset-0" />
-      {viewer && minimap && <Minimap viewer={viewer} info={info} display={display} />}
+      {viewer && minimap && <Minimap viewer={viewer} info={info} display={display} saturation={saturation} />}
       {error && (
         <p role="alert" className="absolute bottom-14 left-3 z-20 max-w-[calc(100%-1.5rem)] rounded-lg border border-red-300/15 bg-black/70 px-3 py-2 text-sm leading-5 text-red-100 backdrop-blur-md">
           {error}
@@ -389,7 +396,7 @@ export function SlideZoomControls({ viewer, view, dark = true }: { viewer: Slide
   );
 }
 
-function Minimap({ viewer, info, display }: { viewer: SlideViewer; info: SlideInfo; display: ChannelDisplay[] }) {
+function Minimap({ viewer, info, display, saturation }: { viewer: SlideViewer; info: SlideInfo; display: ChannelDisplay[]; saturation: number }) {
   const lang = useApp((s) => s.lang);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLSpanElement>(null);
@@ -419,7 +426,7 @@ function Minimap({ viewer, info, display }: { viewer: SlideViewer; info: SlideIn
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [viewer, display]);
+  }, [viewer, display, saturation]);
 
   // The viewport box follows the view directly (no React render per frame).
   useEffect(

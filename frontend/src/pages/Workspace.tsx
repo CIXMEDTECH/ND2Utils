@@ -35,7 +35,8 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { ChannelToggles } from "../components/ChannelToggles";
-import { WhiteBalancePanel } from "../components/WhiteBalancePanel";
+import { ColorAdjustPanel } from "../components/ColorAdjustPanel";
+import { adjustToDisplay, loadAdjust, saveAdjust, valueRange, type ColorAdjust } from "../lib/colorAdjust";
 import { ContextMenu, type MenuItem, type MenuState } from "../components/ContextMenu";
 import { CropOverlay, centerCropBoxAt, defaultCropBox, fitCropToAspect, type CropBox } from "../components/CropOverlay";
 import { folderInputId } from "../components/DropZone";
@@ -548,18 +549,27 @@ export function Workspace() {
     };
   }, [lang, selected, selectedIsSlide, slide?.id]);
 
-  // Native colour slides: R/G/B are pixel components, adjusted by white balance instead of toggled.
+  // Native colour slides: R/G/B are pixel components, colour-adjusted (levels etc.) instead of toggled.
   const rgbSlide = Boolean(selectedIsSlide && (slide && slide.id === selected?.id ? slide.is_rgb : selected?.is_rgb));
-  const [balance, setBalance] = useState<{ id: string; gain: number[]; brightness: number } | null>(null);
+  // Colour adjustment (levels / brightness / contrast / saturation), shared with the slide viewer.
+  const [colorAdjust, setColorAdjust] = useState<{ id: string; value: ColorAdjust } | null>(null);
+  const slideAdjust = useMemo(() => {
+    if (!slide || !rgbSlide) return null;
+    return colorAdjust?.id === slide.id ? colorAdjust.value : loadAdjust(slide.id, slide.channels.length);
+  }, [colorAdjust, rgbSlide, slide]);
+  const changeAdjust = (value: ColorAdjust) => {
+    if (!slide) return;
+    setColorAdjust({ id: slide.id, value });
+    saveAdjust(slide.id, value);
+  };
   const slideDisplay = useMemo(() => {
     if (!slideReady || !slide) return [];
-    const wb = balance?.id === slide.id ? balance : null;
-    return loadDisplay(slide, displayColors).map((d, i) => ({
+    const base = loadDisplay(slide, displayColors).map((d, i) => ({
       ...d,
       visible: rgbSlide ? true : (channelVisible[i] ?? true),
-      ...(wb ? { gain: wb.gain[i] ?? 1, brightness: wb.brightness } : {}),
     }));
-  }, [balance, channelVisible, displayColors, rgbSlide, slide, slideReady]);
+    return rgbSlide && slideAdjust ? adjustToDisplay(base, slideAdjust, valueRange(slide)) : base;
+  }, [channelVisible, displayColors, rgbSlide, slide, slideAdjust, slideReady]);
 
   const displayColorsKey = useMemo(() => JSON.stringify(displayColors), [displayColors]);
   const displayChannels = useMemo(
@@ -1513,6 +1523,7 @@ export function Workspace() {
                 <SlideStage
                   info={slide}
                   display={slideDisplay}
+                  saturation={slideAdjust?.saturation ?? 1}
                   scaleBar={scaleBar}
                   tool={cropping ? "select" : "pan"}
                   selection={cropping ? (cropBox as Rect) : null}
@@ -1716,17 +1727,12 @@ export function Workspace() {
                       </p>
                     </div>
 
-                    {/* Channels Card with Lock (white balance for native colour slides) */}
+                    {/* Channels Card with Lock (colour adjustment for native colour slides) */}
                     {rgbSlide ? (
                       <div className="mb-4 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3">
-                        <span className="mb-2 block text-xs font-semibold text-[var(--text-dim)]">{t(lang, "whiteBalance")}</span>
+                        <span className="mb-2 block text-xs font-semibold text-[var(--text-dim)]">{t(lang, "colorAdjust")}</span>
                         {slide && slideDisplay.length > 0 && (
-                          <WhiteBalancePanel
-                            display={slideDisplay}
-                            onChange={(next) =>
-                              setBalance({ id: slide.id, gain: next.map((d) => d.gain ?? 1), brightness: next[0]?.brightness ?? 1 })
-                            }
-                          />
+                          slideAdjust && <ColorAdjustPanel info={slide} viewer={slideViewer} adjust={slideAdjust} onChange={changeAdjust} />
                         )}
                         <p className="mt-2 text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "slideRgbHint")}</p>
                       </div>

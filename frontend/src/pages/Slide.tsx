@@ -7,7 +7,8 @@ import { Shell } from "../components/Shell";
 import { SlideAssociated } from "../components/SlideAssociated";
 import { SlideChannels } from "../components/SlideChannels";
 import { SlideExport } from "../components/SlideExport";
-import { WhiteBalancePanel } from "../components/WhiteBalancePanel";
+import { ColorAdjustPanel } from "../components/ColorAdjustPanel";
+import { adjustToDisplay, defaultAdjust, loadAdjust, saveAdjust, valueRange, type ColorAdjust } from "../lib/colorAdjust";
 import {
   SlideLoading,
   SlideStage,
@@ -96,6 +97,7 @@ export function Slide() {
       .then((next) => {
         if (cancelled) return;
         const base = loadDisplay(next, displayColors);
+        setAdjust(loadAdjust(next.id, next.channels.length));
         // Native colour slides have no channel toggles: always show all of R/G/B.
         if (useApp.getState().channelLocked && !next.is_rgb) {
           const lockedVis = resolveVisibleChannels(next.channels);
@@ -116,6 +118,18 @@ export function Slide() {
   useEffect(() => {
     if (info && display.length === info.channels.length) writePref(displayKey(info.id), JSON.stringify(display));
   }, [display, info]);
+
+  // Native colour slides: levels / brightness / contrast become the channel windows; saturation
+  // is applied after compositing. Fluorescence slides use their channel displays as they are.
+  const [adjust, setAdjust] = useState<ColorAdjust>(() => defaultAdjust());
+  useEffect(() => {
+    if (info?.is_rgb) saveAdjust(info.id, adjust);
+  }, [adjust, info]);
+  const shown = useMemo(
+    () => (info?.is_rgb && display.length === info.channels.length ? adjustToDisplay(display, adjust, valueRange(info)) : display),
+    [adjust, display, info],
+  );
+  const saturation = info?.is_rgb ? adjust.saturation : 1;
 
   const names = useMemo(() => info?.channels.map((c) => c.name) ?? [], [info]);
   const chips = useMemo(
@@ -171,12 +185,9 @@ export function Slide() {
             </span>
           </div>
           <div className="min-h-0 flex-1 overflow-auto p-3 max-lg:max-h-[50dvh]">
-            <p className="mb-1 text-sm font-medium">{t(lang, info?.is_rgb ? "whiteBalance" : "channels")}</p>
+            <p className="mb-1 text-sm font-medium">{t(lang, info?.is_rgb ? "colorAdjust" : "channels")}</p>
             {info?.is_rgb && display.length === info.channels.length ? (
-              <>
-                <WhiteBalancePanel display={display} onChange={setDisplay} />
-                <p className="mt-2 text-2xs leading-4 text-[var(--text-dim)]">{t(lang, "slideRgbHint")}</p>
-              </>
+              <ColorAdjustPanel info={info} viewer={viewer} adjust={adjust} onChange={setAdjust} />
             ) : (
               info && display.length === info.channels.length && (
                 <SlideChannels
@@ -222,8 +233,9 @@ export function Slide() {
           {info && display.length === info.channels.length ? (
             <SlideStage
               info={info}
-              display={display}
+              display={shown}
               plane={plane}
+              saturation={saturation}
               scaleBar={scaleBar}
               tool={tool}
               selection={selection}
@@ -344,7 +356,7 @@ export function Slide() {
             {info && tab === "info" && <SlideInfoList info={info} view={view} />}
             {info && tab === "images" && <SlideAssociated id={info.id} images={info.associated ?? []} />}
             {info && tab === "export" && (
-              <SlideExport info={info} display={display} view={view?.rect ?? null} selection={selection} plane={plane} />
+              <SlideExport info={info} display={shown} saturation={saturation} view={view?.rect ?? null} selection={selection} plane={plane} />
             )}
           </div>
         </Glass>

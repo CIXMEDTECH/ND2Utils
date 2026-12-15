@@ -352,6 +352,8 @@ export async function startSlideExport(
     t: number;
     z: number;
     scale_bar: boolean;
+    /** Post-composite saturation (colour-adjusted RGB slides; 1 = neutral). */
+    saturation?: number;
     scale_bar_um?: number;
     jpeg_quality?: number;
     use_file_lut?: boolean;

@@ -54,6 +54,8 @@ class SlideExportRequest(BaseModel):
     jpeg_quality: int = Field(default=92, ge=40, le=100)
     pyramid: bool = True
     use_file_lut: bool = True
+    # Post-composite saturation of colour-adjusted RGB slides (1 = neutral; CSS saturate()).
+    saturation: float = Field(default=1.0, ge=0.0, le=3.0)
 
 
 class ExportPlan(BaseModel):
@@ -128,10 +130,34 @@ def plan(slide: Slide, req: SlideExportRequest, voxel_um: list[float] | None) ->
 # --- compositing ----------------------------------------------------------------
 
 
+def saturation_matrix(saturation: float) -> np.ndarray | None:
+    """3x3 matrix of CSS `saturate(s)` (Filter Effects spec); None when neutral."""
+    s = float(saturation) if np.isfinite(saturation) else 1.0
+    s = min(max(s, 0.0), 3.0)
+    if abs(s - 1.0) < 1e-3:
+        return None
+    return np.array(
+        [
+            [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+        ],
+        dtype=np.float32,
+    )
+
+
 class Compositor:
     """Maps native channel values to RGB with lookup tables (u8/u16) or arithmetic (others)."""
 
-    def __init__(self, slide: Slide, channels: list[int], luts: list[LutSetting], colors: list[list[int]]):
+    def __init__(
+        self,
+        slide: Slide,
+        channels: list[int],
+        luts: list[LutSetting],
+        colors: list[list[int]],
+        saturation: float = 1.0,
+    ):
+        self.saturation = saturation_matrix(saturation)
         self.items: list[tuple[int, LutSetting, np.ndarray, np.ndarray | None]] = []
         integer = slide.dtype in (np.uint8, np.uint16)
         for c in channels:
@@ -158,6 +184,9 @@ class Compositor:
             else:
                 acc += apply_lut(data, lut.min, lut.max, lut.gamma, (color * 255).tolist())
         np.clip(acc, 0.0, 1.0, out=acc)
+        if self.saturation is not None:
+            acc = acc @ self.saturation.T
+            np.clip(acc, 0.0, 1.0, out=acc)
         return (acc * 255.0 + 0.5).astype(np.uint8)
 
 
@@ -347,12 +376,14 @@ def _native_slide_luts(slide: Slide, meta: dict[str, Any], req_luts: list[LutSet
 
 def write_composite(slide: Slide, p: ExportPlan, req: SlideExportRequest, meta: dict[str, Any], dest: Path, progress) -> None:
     colors = [c.get("color") or [255, 255, 255] for c in meta.get("channels") or []]
-    luts = _native_slide_luts(slide, meta, req.luts) if req.use_file_lut else req.luts
+    # Colour-adjusted RGB slides: the viewer's levels are the display, not the file's LUT.
+    use_file = req.use_file_lut and not (meta.get("is_rgb") and req.luts)
+    luts = _native_slide_luts(slide, meta, req.luts) if use_file else req.luts
     shown = [c for c in p.channels if not (c < len(luts) and not luts[c].visible)]
     if not shown:
         raise SlideExportError("Nothing to export: all channels are hidden.", "empty")
     p = p.model_copy(update={"channels": shown})
-    compose = Compositor(slide, shown, luts, colors)
+    compose = Compositor(slide, shown, luts, colors, saturation=req.saturation if meta.get("is_rgb") else 1.0)
     patch = _scale_bar_patch(p.width, p.height, p.um_per_px, meta.get("magnification")) if req.scale_bar else None
     if req.format == "tiff":
         resolution = (1e4 / p.um_per_px, 1e4 / p.um_per_px) if p.um_per_px else None

@@ -42,6 +42,7 @@ function megapixels(n: number): string {
 }
 
 export function SlideExport({
+  saturation = 1,
   info,
   display,
   view,
@@ -50,6 +51,8 @@ export function SlideExport({
 }: {
   info: SlideInfo;
   display: ChannelDisplay[];
+  /** Post-composite saturation of colour-adjusted RGB slides (1 = neutral). */
+  saturation?: number;
   view: Rect | null;
   selection: Rect | null;
   plane: { t: number; z: number };
@@ -119,10 +122,12 @@ export function SlideExport({
         level,
         channels: chosen,
         luts: display.map((d, i) => ({ min: d.min, max: d.max, gamma: d.gamma, color: d.color, gain: d.gain, brightness: d.brightness, visible: chosen.includes(i) })),
+        saturation,
         t: plane.t,
         z: plane.z,
         scale_bar: composite && scaleBar,
-        use_file_lut: useFileLut,
+        // Colour-adjusted RGB slides always export what the viewer shows.
+        use_file_lut: useFileLut && !info.is_rgb,
         jpeg_quality: quality,
       });
       setJob(await getJob(started.id));
@@ -217,13 +222,15 @@ export function SlideExport({
 
       {composite && (
         <div className="grid gap-2 rounded-xl bg-[var(--bg)] p-3">
-          <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
-            <input type="checkbox" checked={useFileLut} onChange={(event) => setUseFileLut(event.target.checked)} className="mt-0.5" />
-            <span>
-              <span className="block">{t(lang, "exportUseFileLut")}</span>
-              <span className="mt-0.5 block text-xs leading-4 text-[var(--text-dim)]">{t(lang, "exportUseFileLutHint")}</span>
-            </span>
-          </label>
+          {!info.is_rgb && (
+            <label className="flex cursor-pointer items-start gap-2.5 text-sm leading-5">
+              <input type="checkbox" checked={useFileLut} onChange={(event) => setUseFileLut(event.target.checked)} className="mt-0.5" />
+              <span>
+                <span className="block">{t(lang, "exportUseFileLut")}</span>
+                <span className="mt-0.5 block text-xs leading-4 text-[var(--text-dim)]">{t(lang, "exportUseFileLutHint")}</span>
+              </span>
+            </label>
+          )}
           <label className="flex cursor-pointer items-center gap-2.5 text-sm">
             <input type="checkbox" checked={scaleBar} onChange={(event) => setScaleBar(event.target.checked)} />
             {t(lang, "scaleBar")}

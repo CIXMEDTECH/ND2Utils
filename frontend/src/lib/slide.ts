@@ -10,6 +10,7 @@
  * plus a scale in CSS pixels per image pixel.
  */
 import type { SlideInfo } from "./types";
+import { HIST_BINS, addToHistogram, emptyHistogram, saturationFilter, saturationMatrix, type ChannelHistogram } from "./colorAdjust";
 
 export interface ChannelDisplay {
   visible: boolean;
@@ -466,6 +467,8 @@ export class SlideViewer {
   private served = new Map<string, ImageBitmap>();
   private latest = new Map<string, string>();
   private displayKey = "";
+  /** Post-composite saturation (1 = neutral; colour-adjusted RGB slides). */
+  private saturation = 1;
 
   constructor(container: HTMLElement, info: SlideInfo, display: ChannelDisplay[], options: { mode?: RenderMode } = {}) {
     this.mode = options.mode ?? "browser";
@@ -745,6 +748,69 @@ export class SlideViewer {
     this.z = z;
     this.composites.clear();
     this.render();
+  }
+
+  /** Saturation after compositing: a CSS filter on screen, the same matrix in renderRegion. */
+  setSaturation(saturation: number): void {
+    const s = Number.isFinite(saturation) ? Math.max(0, saturation) : 1;
+    if (s === this.saturation) return;
+    this.saturation = s;
+    this.base.style.filter = saturationFilter(s);
+  }
+
+  /**
+   * Histogram of the raw samples of all channels in the visible area (or `region`), for the
+   * Color Adjust panel and auto levels. Reads a coarse level (at most `maxTiles` tiles), counts
+   * only pixels inside the region, subsampled to about `maxSamples` per channel, and downloads
+   * tiles the CPU cache lacks (GPU-evicted or server render mode).
+   */
+  async visibleHistogram(options: { full: number; bins?: number; maxTiles?: number; maxSamples?: number; region?: Rect }): Promise<ChannelHistogram | null> {
+    const rect = this.clipToImage(options.region ?? this.viewRect());
+    const channels = this.display.map((_, i) => i);
+    if (rect.w <= 0 || rect.h <= 0 || !channels.length) return null;
+    const maxTiles = options.maxTiles ?? 16;
+    const coarsest = this.info.levels.length - 1;
+    let level = Math.min(this.levelFor(this.scale), coarsest);
+    while (level < coarsest && this.tilesFor(level, rect).length > maxTiles) level++;
+    const refs = this.tilesFor(level, rect);
+    const lv = this.info.levels[level];
+    const sx = this.info.width / lv.width;
+    const sy = this.info.height / lv.height;
+    const size = this.info.tile_size;
+    const area = (rect.w / sx) * (rect.h / sy);
+    const step = Math.max(1, Math.ceil(Math.sqrt(area / (options.maxSamples ?? 1_000_000))));
+    const hist = emptyHistogram(channels.length, options.full, options.bins ?? HIST_BINS);
+    const { t, z } = this;
+    const queue = [...refs];
+    const worker = async () => {
+      for (let ref = queue.shift(); ref; ref = queue.shift()) {
+        const have = new Map<number, RawTile>();
+        for (const c of channels) {
+          const hit = this.raw.get(this.rawKey(t, z, ref, c));
+          if (hit) have.set(c, hit);
+        }
+        const missing = channels.filter((c) => !have.has(c));
+        if (missing.length) {
+          const fetched = await this.fetchTile(ref, missing, t, z);
+          missing.forEach((c, i) => have.set(c, fetched[i]));
+        }
+        for (const c of channels) {
+          const tile = have.get(c);
+          if (!tile) continue;
+          // Region in tile-local pixels of this level.
+          const x0 = Math.max(0, Math.floor(rect.x / sx - ref.x * size));
+          const y0 = Math.max(0, Math.floor(rect.y / sy - ref.y * size));
+          const x1 = Math.min(tile.w, Math.ceil((rect.x + rect.w) / sx - ref.x * size));
+          const y1 = Math.min(tile.h, Math.ceil((rect.y + rect.h) / sy - ref.y * size));
+          if (x1 <= x0 || y1 <= y0) continue;
+          for (let y = y0; y < y1; y += step) {
+            addToHistogram(hist, c, tile.data.subarray(y * tile.w + x0, y * tile.w + x1), step);
+          }
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_INFLIGHT, refs.length) }, worker));
+    return hist.total.some((n) => n > 0) ? hist : null;
   }
 
   private visibleChannels(): number[] {
@@ -1226,6 +1292,7 @@ export class SlideViewer {
     const refs = this.tilesFor(level, clip);
     const channels = this.visibleChannels();
     const luts = this.luts;
+    const saturation = this.saturation;
     const t = this.t;
     const z = this.z;
     const out = document.createElement("canvas");
@@ -1296,6 +1363,22 @@ export class SlideViewer {
       }
     };
     await Promise.all(Array.from({ length: Math.min(MAX_INFLIGHT, refs.length) }, worker));
+
+    // Same saturation as the on-screen CSS filter (before legend / scale bar are drawn).
+    if (Math.abs(saturation - 1) > 1e-3) {
+      const m = saturationMatrix(saturation);
+      const img = ctx.getImageData(0, 0, outW, outH);
+      const px = img.data;
+      for (let o = 0; o < px.length; o += 4) {
+        const r = px[o];
+        const g = px[o + 1];
+        const b = px[o + 2];
+        px[o] = m[0] * r + m[1] * g + m[2] * b;
+        px[o + 1] = m[3] * r + m[4] * g + m[5] * b;
+        px[o + 2] = m[6] * r + m[7] * g + m[8] * b;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
 
     const k = opts.uiScale ?? Math.max(1, Math.min(outW, outH) / 700);
     if (opts.legend && channels.length) {
