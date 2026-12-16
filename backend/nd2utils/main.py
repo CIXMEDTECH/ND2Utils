@@ -2673,6 +2673,13 @@ def api_run_analysis(analysis_id: str, body: RunBody, owner_id: Owner) -> dict[s
     return {"queued": analyses.run(analysis_id, owner_id, body.file_ids)}
 
 
+@app.post("/api/analyses/{analysis_id}/stop")
+def api_stop_analysis(analysis_id: str, owner_id: Owner) -> dict[str, Any]:
+    """Stop a running analysis; images already finished keep their results."""
+    _need_analysis(analysis_id, owner_id)
+    return {"stopping": analyses.stop(analysis_id, owner_id)}
+
+
 def _need_analysis_file(analysis_id: str, file_id: str, owner_id: str) -> dict[str, Any]:
     rec = _need_analysis(analysis_id, owner_id)
     if file_id not in rec["file_ids"]:
@@ -2937,6 +2944,44 @@ def api_ihc_cells(
     return _json_gz(request, ihc_results.cells_in_region(rec, file_id, x, y, w, h, max(1, min(int(limit), 200_000))))
 
 
+@app.get("/api/analyses/{analysis_id}/ihc/cell-map/{file_id}")
+def api_ihc_cell_map(analysis_id: str, file_id: str, owner_id: Owner, request: Request, compartment: str | None = None) -> Response:
+    """Cells on the overview image with their staining, coloured by class in the browser."""
+    rec = _need_ihc(analysis_id, owner_id)
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    from nd2utils import ihc_results
+
+    try:
+        return _json_gz(request, ihc_results.cell_map(rec, owner_id, file_id, compartment))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "unreadable", "message": str(exc)}) from exc
+
+
+@app.get("/api/analyses/{analysis_id}/ihc/tissue/{file_id}")
+def api_ihc_tissue(
+    analysis_id: str, file_id: str, owner_id: Owner, request: Request,
+    tissue_od: float | None = None, tissue_min_area_um2: float | None = None,
+    exclude_ink: bool | None = None, ink_od: float | None = None,
+) -> Response:
+    """Detected tissue and marker pen on the overview image, also for settings not saved yet."""
+    rec = _need_ihc(analysis_id, owner_id)
+    if file_id not in rec["file_ids"]:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
+    from nd2utils import ihc_results
+
+    changes = {k: v for k, v in (("tissue_od", tissue_od), ("tissue_min_area_um2", tissue_min_area_um2),
+                                   ("exclude_ink", exclude_ink), ("ink_od", ink_od)) if v is not None}
+    try:
+        return _json_gz(request, ihc_results.tissue_view(rec, owner_id, file_id, changes))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "unreadable", "message": str(exc)}) from exc
+
+
 class IhcTilesPlanBody(BaseModel):
     file_id: str | None = None  # analyses: which image (files: ignored)
     tiles: dict[str, Any] | None = None
@@ -2947,6 +2992,7 @@ class IhcTilesExportBody(BaseModel):
     file_ids: list[str] | None = None  # analyses: subset of its images; None = all
     tiles: dict[str, Any] | None = None
     params: dict[str, Any] | None = None
+    colors: dict[str, Any] | None = None  # file id -> colour adjustment of the viewer (`ihc_tiles.ColorMap`)
 
 
 def _tile_params(raw: dict[str, Any] | None):
@@ -2958,13 +3004,24 @@ def _tile_params(raw: dict[str, Any] | None):
         raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
 
 
+def _tile_colors(raw: dict[str, Any] | None, file_id: str) -> dict[str, Any] | None:
+    from nd2utils import ihc_tiles
+
+    spec = (raw or {}).get(file_id)
+    if not spec:
+        return None
+    try:
+        return ihc_tiles.ColorMap.parse(spec).to_dict()
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": f"Invalid colour adjustment: {exc}"}) from exc
+
+
 def _ihc_tile_plan(file_id: str, file_rec: dict[str, Any], params: Any, tiles: Any) -> dict[str, Any]:
     from nd2utils import ihc_results, ihc_tiles
 
     try:
         src = ihc_results.open_source(file_id, file_rec, params, cache=True)
-        _, mask, _ = ihc_results._tissue(file_id, src, params)
-        return ihc_tiles.plan_view(src, tiles, mask)
+        return ihc_tiles.plan_view(src, tiles, ihc_results._tissue(file_id, src, params).mask)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
     except ValueError as exc:
@@ -3019,7 +3076,8 @@ def api_ihc_tiles_export(analysis_id: str, body: IhcTilesExportBody, owner_id: O
         if not f:
             continue
         specs.append({"file_id": fid, "analysis_id": analysis_id, "name": names.get(fid) or f.get("name") or fid,
-                      "group": groups.get(fid, "/"), "params": analyses.file_params(rec, fid).to_dict()})
+                      "group": groups.get(fid, "/"), "params": analyses.file_params(rec, fid).to_dict(),
+                      "color": _tile_colors(body.colors, fid)})
     return _queue_ihc_tiles(owner_id, str(rec.get("name") or "IHC"), specs, tiles)
 
 
@@ -3038,7 +3096,7 @@ def api_file_ihc_tiles_export(file_id: str, body: IhcTilesExportBody, owner_id: 
     f = _need(file_id, owner_id)
     tiles = _tile_params(body.tiles)
     spec = {"file_id": file_id, "analysis_id": None, "name": f.get("name") or file_id, "group": "/",
-            "params": ihc.IhcParams.from_dict(body.params).to_dict()}
+            "params": ihc.IhcParams.from_dict(body.params).to_dict(), "color": _tile_colors(body.colors, file_id)}
     return _queue_ihc_tiles(owner_id, str(f.get("name") or "tiles"), [spec], tiles)
 
 
@@ -3059,7 +3117,8 @@ def run_ihc_tiles_export(job_id: str, owner_id: str, label: str, specs: list[dic
             file_rec = get_owned_file(s["file_id"], owner_id)
             if file_rec:
                 items.append(ihc_tiles.Item(s["file_id"], s["name"], s["group"], file_rec,
-                                            ihc.IhcParams.from_dict(s["params"]), s.get("analysis_id")))
+                                            ihc.IhcParams.from_dict(s["params"]), s.get("analysis_id"),
+                                            ihc_tiles.ColorMap.parse(s["color"]) if s.get("color") else None))
         if not items:
             raise ValueError("None of the images exists any more.")
         last = [0.0]

@@ -26,6 +26,7 @@ from PIL import Image
 
 from nd2utils import ihc, ihc_results, render
 from nd2utils.scalebar import auto_scale_um
+from nd2utils.slide_export import saturation_matrix
 from nd2utils.store import JobCancelled
 
 log = logging.getLogger("nd2utils.ihc_tiles")
@@ -114,6 +115,39 @@ class Plan:
 
 
 @dataclass
+class ColorMap:
+    """Colour adjustment of the viewer, for the exported pictures only: display window (min / max in
+    0-255, gamma) of R, G and B, then saturation. Scores never use it."""
+
+    levels: list[tuple[float, float, float]]
+    saturation: float = 1.0
+
+    @classmethod
+    def parse(cls, d: dict[str, Any]) -> "ColorMap":
+        levels = [tuple(float(v) for v in lv) for lv in d["levels"]]
+        saturation = float(d.get("saturation", 1.0))
+        if len(levels) != 3 or any(len(lv) != 3 for lv in levels):
+            raise ValueError("three channels with min, max and gamma are needed")
+        if not all(math.isfinite(v) for lv in levels for v in lv) or not math.isfinite(saturation) or any(g <= 0 for *_, g in levels):
+            raise ValueError("values out of range")
+        return cls(levels, min(max(saturation, 0.0), 3.0))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"levels": [list(lv) for lv in self.levels], "saturation": self.saturation}
+
+    def apply(self, rgb: np.ndarray) -> np.ndarray:
+        values = np.arange(256, dtype=np.float32)
+        out = np.empty(rgb.shape, np.float32)
+        for c, (lo, hi, gamma) in enumerate(self.levels):
+            table = np.clip((values - lo) / max(hi - lo, 1e-6), 0.0, 1.0) ** (1.0 / gamma)
+            out[..., c] = table[rgb[..., c]]
+        matrix = saturation_matrix(self.saturation)
+        if matrix is not None:
+            out = np.clip(out @ matrix.T, 0.0, 1.0)
+        return (out * 255.0 + 0.5).astype(np.uint8)
+
+
+@dataclass
 class Item:
     file_id: str
     name: str
@@ -121,6 +155,7 @@ class Item:
     file_rec: dict[str, Any]
     params: ihc.IhcParams
     analysis_id: str | None = None
+    color: ColorMap | None = None
 
 
 # --- planning ----------------------------------------------------------------------------
@@ -243,6 +278,7 @@ def render_tile(
     bg: list[float] | None,
     cells: dict[str, np.ndarray] | None = None,
     cls: np.ndarray | None = None,
+    color: ColorMap | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any] | None]:
     """(tile RGB, overlay RGB or None, per-tile class counts or None)."""
     rgb = src.read(t.x0, t.y0, t.w0, t.h0, pl.factor)
@@ -254,6 +290,9 @@ def render_tile(
     left, right = int(np.clip(round(-t.x0 * fx), 0, pl.width)), int(np.clip(round((src.width - t.x0) * fx), 0, pl.width))
     top, bottom = int(np.clip(round(-t.y0 * fy), 0, pl.height)), int(np.clip(round((src.height - t.y0) * fy), 0, pl.height))
     rgb[:, :left], rgb[:, right:], rgb[:top], rgb[bottom:] = glass, glass, glass, glass
+
+    if color is not None:  # before the cells and the scale bar are drawn
+        rgb = color.apply(rgb)
 
     overlay, counts = None, None
     if cells is not None and cls is not None and src.um_per_px > 0:
@@ -355,6 +394,12 @@ the threshold (glass and scanner borders excluded); if the tile cap is reached, 
 with most tissue are kept. Regions: each region is covered completely by a grid centred on
 it; areas beyond the image edge are filled with the glass background colour.
 
+Colour
+------
+If a colour adjustment was set in the viewer and kept for the export, the tiles show it (levels
+and saturation per image: parameters.json, color_adjustment). Such tiles are for figures; do not
+measure staining on them. Scores always come from the original pixels.
+
 Per-tile scores are descriptive. Report scores from the whole-image/region analysis, and
 mind small cell counts in single tiles (IKWG recommends >= 500 cells for Ki-67).
 """
@@ -366,8 +411,8 @@ def export(items: list[Item], p: TileParams, dest: Path, progress: Callable[[flo
     for it in items:
         try:
             src = ihc_results.open_source(it.file_id, it.file_rec, it.params)
-            bg, mask, _ = ihc_results._tissue(it.file_id, src, it.params)
-            planned.append((it, src, bg, plan(src, p, mask)))
+            tissue = ihc_results._tissue(it.file_id, src, it.params)
+            planned.append((it, src, tissue.background, plan(src, p, tissue.mask)))
         except JobCancelled:
             raise
         except Exception as exc:
@@ -400,11 +445,12 @@ def export(items: list[Item], p: TileParams, dest: Path, progress: Callable[[flo
             meta.append({"file": it.name, "file_id": it.file_id, "folder": folder, "tiles": len(pl.tiles), "dropped": pl.dropped,
                          "source_um_per_px": um0 or None, "um_per_px": pl.um_per_px or None, "magnification": pl.magnification,
                          "capped_at_native": pl.capped, "scored": cells is not None,
+                         "color_adjustment": it.color.to_dict() if it.color else None,
                          "ihc_params": asdict(it.params) if hasattr(it.params, "__dataclass_fields__") else None})
             for t in pl.tiles:
                 name = f"{folder}{'' if t.roi is None else f'_roi{t.roi + 1:02d}'}_r{t.row + 1:03d}_c{t.col + 1:03d}"
                 try:
-                    tile, ov, counts = render_tile(src, t, pl, p, bg, cells, cls)
+                    tile, ov, counts = render_tile(src, t, pl, p, bg, cells, cls, it.color)
                     zf.writestr(f"tiles/{folder}/{name}.{ext}", encode(tile, p, pl.um_per_px))
                     if ov is not None:
                         zf.writestr(f"overlays/{folder}/{name}.{ext}", encode(ov, p, pl.um_per_px))

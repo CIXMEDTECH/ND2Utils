@@ -18,11 +18,14 @@ import re
 import threading
 import time
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
+from scipy import ndimage as ndi
 
 from nd2utils import analyses, comet, ihc, ometiff, prepare, store
 from nd2utils.config import settings
@@ -39,7 +42,14 @@ MIN_CELLS = 500  # IKWG (Ki-67) / common practice: score at least 500 tumour cel
 PREVIEW_MAX_UM = 1000.0
 
 _BG_LOCK = threading.Lock()
-_BG: OrderedDict[tuple, tuple[list[float], np.ndarray, float]] = OrderedDict()
+_BG: OrderedDict[tuple, ihc.Tissue] = OrderedDict()
+_DENSITY: OrderedDict[tuple, ihc.Density] = OrderedDict()
+_INK: OrderedDict[tuple, np.ndarray | None] = OrderedDict()
+
+# Slide regions read for previews: tuning re-reads the same overview and region many times.
+_READ_LOCK = threading.Lock()
+_READS: OrderedDict[tuple, np.ndarray] = OrderedDict()
+READ_CACHE_BYTES = 192 * 1024 * 1024
 
 
 # --- sources ---------------------------------------------------------------------------
@@ -57,34 +67,70 @@ def open_source(file_id: str, file_rec: dict[str, Any], params: ihc.IhcParams, c
         slide = ometiff.open_slide(store.source_path(file_id), file_id)
         if slide.n_channels < 3:
             raise ValueError("IHC analysis needs an RGB brightfield image.")
-        return ihc.slide_source(slide, um)
+        src = ihc.slide_source(slide, um)
+        if cache:
+            src.read = _cached_read(file_id, src.read)
+        return src
     planes = analyses.load_planes(file_id, file_rec, cache=cache)
     if len(planes) < 3:
         raise ValueError("IHC analysis needs an RGB brightfield image.")
     return ihc.array_source(planes, um)
 
 
-def _tissue(file_id: str, src: ihc.Source, params: ihc.IhcParams) -> tuple[list[float], np.ndarray, float]:
-    """(background I0, tissue mask, overview µm/px), cached per file and tissue settings."""
+def _cached_read(file_id: str, read: Callable[..., np.ndarray]) -> Callable[..., np.ndarray]:
     try:
         st = store.source_path(file_id).stat()
-        key = (file_id, st.st_mtime_ns, params.tissue_od, params.tissue_min_area_um2, tuple(params.background or ()), src.um_per_px)
+    except OSError:
+        return read
+
+    def cached(*region) -> np.ndarray:
+        key = (file_id, st.st_mtime_ns, st.st_size, *region)
+        with _READ_LOCK:
+            hit = _READS.get(key)
+            if hit is not None:
+                _READS.move_to_end(key)
+                return hit
+        rgb = read(*region)
+        rgb.setflags(write=False)
+        with _READ_LOCK:
+            _READS[key] = rgb
+            while len(_READS) > 1 and sum(a.nbytes for a in _READS.values()) > READ_CACHE_BYTES:
+                _READS.popitem(last=False)
+        return rgb
+
+    return cached
+
+
+def _remember(cache: OrderedDict, key: tuple | None, keep: int, make: Callable[[], Any]) -> Any:
+    if key is None:
+        return make()
+    with _BG_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+    val = make()
+    with _BG_LOCK:
+        cache[key] = val
+        while len(cache) > keep:
+            cache.popitem(last=False)
+    return val
+
+
+def _tissue(file_id: str, src: ihc.Source, params: ihc.IhcParams) -> ihc.Tissue:
+    """Tissue of an image, cached per file and tissue settings. The density map it is cut from is
+    kept for the last image, so trying another threshold does not read the slide again."""
+    try:
+        st = store.source_path(file_id).stat()
+        key = (file_id, st.st_mtime_ns, tuple(params.background or ()), src.um_per_px)
     except OSError:
         key = None
-    if key is not None:
-        with _BG_LOCK:
-            hit = _BG.get(key)
-            if hit is not None:
-                _BG.move_to_end(key)
-                return hit
-    mask, ov_um, bg = ihc.tissue_overview(src, params)
-    val = (bg, mask, ov_um)
-    if key is not None:
-        with _BG_LOCK:
-            _BG[key] = val
-            while len(_BG) > 8:
-                _BG.popitem(last=False)
-    return val
+
+    def find() -> ihc.Tissue:
+        density = _remember(_DENSITY, key, 1, lambda: ihc.tissue_density(src, params))
+        ink = _remember(_INK, key and (*key, params.ink_od), 2, lambda: ihc.find_ink(density, params)) if params.exclude_ink else None
+        return ihc.find_tissue(density, params, ink)
+
+    return _remember(_BG, key and (*key, params.tissue_od, params.tissue_min_area_um2, params.exclude_ink and params.ink_od), 8, find)
 
 
 # --- results ---------------------------------------------------------------------------
@@ -123,28 +169,130 @@ def prepare_job(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any]) -> 
     }
 
 
-def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
+def _use_data_dir(data_dir_str: str) -> None:
     data_dir = Path(data_dir_str)
     if settings.data_dir != data_dir:
         settings.data_dir = data_dir
+
+
+def _store_cells(job: dict[str, Any], src: ihc.Source, res: dict[str, Any]) -> dict[str, Any]:
+    """Write the per-cell table beside the result; returns the JSON part."""
+    cells = res.pop("cells")
+    path = cells_path(job["analysis_id"], job["file_id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "wb") as fh:
+        np.savez_compressed(fh, **cells)
+    tmp.replace(path)
+    res.update({"n_detected": int(len(cells["x_um"])), "image_um_per_px": src.um_per_px,
+                "width_um": src.width * src.um_per_px, "height_um": src.height * src.um_per_px, "error": None})
+    return res
+
+
+def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
+    """A whole image in one go (safe for spawned worker processes)."""
+    _use_data_dir(data_dir_str)
     params = ihc.IhcParams.from_dict(job["params_dict"])
-    file_id = job["file_id"]
     try:
-        src = open_source(file_id, job["file_rec"], params)
-        res = ihc.analyze(src, params)
-        cells = res.pop("cells")
-        path = cells_path(job["analysis_id"], file_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        with open(tmp, "wb") as fh:
-            np.savez_compressed(fh, **cells)
-        tmp.replace(path)
-        res.update({"n_detected": int(len(cells["x_um"])), "image_um_per_px": src.um_per_px,
-                    "width_um": src.width * src.um_per_px, "height_um": src.height * src.um_per_px, "error": None})
-        return res
+        src = open_source(job["file_id"], job["file_rec"], params)
+        return _store_cells(job, src, ihc.analyze(src, params))
     except Exception as exc:
-        log.warning("IHC analysis of %s failed: %s", file_id, exc)
+        log.warning("IHC analysis of %s failed: %s", job["file_id"], exc)
         return {"error": str(exc)}
+
+
+def plan_job(data_dir_str: str, job: dict[str, Any]) -> ihc.Plan | dict[str, Any]:
+    """Worker: find the tissue of a slide and the tiles to analyse. An image of a single tile
+    (e.g. one field saved as TIFF) is finished right here."""
+    _use_data_dir(data_dir_str)
+    params = ihc.IhcParams.from_dict(job["params_dict"])
+    src = open_source(job["file_id"], job["file_rec"], params)
+    plan = ihc.plan_tiles(src, params)
+    if len(plan.tiles) > 1:
+        return plan
+    return _store_cells(job, src, ihc.merge_tiles([ihc.run_tile(src, params, plan, t) for t in plan.tiles], plan, params))
+
+
+def tile_job(data_dir_str: str, job: dict[str, Any], plan: ihc.Plan, tile: ihc.Tile) -> dict[str, Any]:
+    """Worker: one tile. `plan` comes without its tile list."""
+    _use_data_dir(data_dir_str)
+    params = ihc.IhcParams.from_dict(job["params_dict"])
+    return ihc.run_tile(open_source(job["file_id"], job["file_rec"], params), params, plan, tile)
+
+
+def has_slide(file_recs: list[dict[str, Any] | None]) -> bool:
+    return any(f is not None and prepare.is_slide(f) for f in file_recs)
+
+
+def run_batch(rec: dict[str, Any], file_recs: dict[str, dict[str, Any]], submit: Callable[..., Future], workers: Callable[[], int],
+              progress: Callable[[float], None], file_done: Callable[[str], None], stopped: Callable[[], bool]) -> None:
+    """Analyse images with slides split into tiles over the worker processes.
+
+    Only a few jobs are handed to the pool at a time, so stopping takes effect within a tile and
+    analyses of other users get their turn. Slides are planned one after the other, as workers
+    become free. Nothing is stored for an image that was stopped halfway."""
+    data_dir = str(settings.data_dir)
+    jobs = {fid: prepare_job(rec, fid, f) for fid, f in file_recs.items()}
+    todo = deque(jobs)
+    tiles: deque[tuple[str, int]] = deque()
+    plans: dict[str, ihc.Plan] = {}
+    heads: dict[str, ihc.Plan] = {}  # the plan without its tiles, sent along with each tile
+    parts: dict[str, dict[int, dict[str, Any]]] = {}
+    active: dict[Future, tuple[str, int | None]] = {}
+    finished = 0
+
+    def finish(fid: str, res: dict[str, Any]) -> None:
+        nonlocal finished
+        for d in (plans, heads, parts):
+            d.pop(fid, None)
+        finish_job(rec["id"], jobs[fid], res)
+        finished += 1
+        file_done(fid)
+
+    def merge(fid: str) -> dict[str, Any]:
+        params = ihc.IhcParams.from_dict(jobs[fid]["params_dict"])
+        res = ihc.merge_tiles([parts[fid][i] for i in sorted(parts[fid])], plans[fid], params)
+        return _store_cells(jobs[fid], open_source(fid, file_recs[fid], params), res)
+
+    try:
+        while (todo or tiles or active) and not stopped():
+            while len(active) < workers() * 2 and (tiles or todo):
+                if tiles:
+                    fid, i = tiles.popleft()
+                    if fid in plans:  # not failed meanwhile
+                        active[submit(tile_job, data_dir, jobs[fid], heads[fid], plans[fid].tiles[i])] = (fid, i)
+                else:
+                    fid = todo.popleft()
+                    active[submit(plan_job if prepare.is_slide(file_recs[fid]) else compute_job, data_dir, jobs[fid])] = (fid, None)
+            done, _ = wait(active, timeout=0.25, return_when=FIRST_COMPLETED)
+            for fut in done:
+                fid, i = active.pop(fut)
+                if i is not None and fid not in plans:
+                    continue
+                try:
+                    res = fut.result()
+                    if i is not None:
+                        parts[fid][i] = res
+                    elif isinstance(res, ihc.Plan):
+                        plans[fid], parts[fid] = res, {}
+                        heads[fid] = replace(res, tiles=[])
+                        tiles.extend((fid, k) for k in range(len(res.tiles)))
+                    else:
+                        finish(fid, res)
+                        continue
+                    if len(parts[fid]) == len(plans[fid].tiles):
+                        finish(fid, merge(fid))
+                except Exception as exc:
+                    if stopped():
+                        break
+                    log.warning("IHC analysis of %s failed: %s", fid, exc)
+                    finish(fid, {"error": str(exc) or type(exc).__name__})
+            if done:
+                running = sum(len(parts[f]) / len(plans[f].tiles) for f in plans)
+                progress((finished + running) / len(jobs))
+    finally:
+        for fut in active:
+            fut.cancel()
 
 
 def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> None:
@@ -176,7 +324,8 @@ def result_view(rec: dict[str, Any], file_id: str) -> dict[str, Any] | None:
     out = {k: v for k, v in res.items() if k not in ("hist", "pixel_hist")}
     if not res.get("error"):
         out["summary"] = image_score(res, params)
-        out["hist"] = (res.get("hist") or {}).get(params.compartment)
+        # Histograms of every compartment: the browser re-scores while thresholds are dragged.
+        out["hists"], out["pixel_hist"] = res.get("hist"), res.get("pixel_hist")
         out["needs_rerun"] = needs_rerun(res, params)
     return out
 
@@ -184,12 +333,24 @@ def result_view(rec: dict[str, Any], file_id: str) -> dict[str, Any] | None:
 # --- preview ---------------------------------------------------------------------------
 
 
-def _png_data_url(rgb: np.ndarray) -> str:
+def _jpeg_data_url(rgb: np.ndarray) -> str:
+    """For display only (PNG of a noisy brightfield region is ten times larger and slower)."""
     from PIL import Image
 
     buf = io.BytesIO()
-    Image.fromarray(rgb).save(buf, format="PNG", optimize=False)
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=92, subsampling=0)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _b64(a: np.ndarray, dtype: str) -> str:
+    """A typed array for the browser (little-endian, base64)."""
+    return base64.b64encode(np.ascontiguousarray(a, dtype=dtype).tobytes()).decode("ascii")
+
+
+def _outline(labels: np.ndarray, at: np.ndarray) -> dict[str, str]:
+    """Boundary pixels as (gap to the previous pixel, cell number); gaps compress well."""
+    idx = np.flatnonzero(at)
+    return {"gaps": _b64(np.diff(idx, prepend=0), "<u4"), "cells": _b64(labels.ravel()[idx] - 1, "<u4")}
 
 
 def _default_region(src: ihc.Source, mask: np.ndarray, ov_um: float, size_um: float) -> list[float]:
@@ -213,11 +374,11 @@ def _default_region(src: ihc.Source, mask: np.ndarray, ov_um: float, size_um: fl
 def compute_preview(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any], params: ihc.IhcParams,
                     region: list[float] | None = None, cache: bool = True) -> dict[str, Any]:
     """Detect cells in one region (µm: x, y, w, h; default ~500 µm around the tissue centre, or
-    the whole image if it is small) and return overlay + original as PNG data URLs."""
+    the whole image if it is small): the image, cell outlines and per-cell values."""
     src = open_source(file_id, file_rec, params, cache=cache)
     if src.um_per_px <= 0:
         raise ValueError("IHC analysis needs a calibrated image (µm per pixel). Set µm/px in the parameters.")
-    bg, mask, ov_um = _tissue(file_id, src, params)
+    tissue = _tissue(file_id, src, params)
     w_um, h_um = src.width * src.um_per_px, src.height * src.um_per_px
     if region and len(region) == 4:
         x, y, rw, rh = (float(v) for v in region)
@@ -225,22 +386,27 @@ def compute_preview(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any],
         x, y = float(np.clip(x, 0, max(0.0, w_um - rw))), float(np.clip(y, 0, max(0.0, h_um - rh)))
         reg = [x, y, min(rw, w_um), min(rh, h_um)]
     else:
-        reg = _default_region(src, mask, ov_um, 500.0)
-    pr = ihc.preview_region(src, params, *reg, bg=bg)
-    r = pr["result"]
+        reg = _default_region(src, tissue.mask, tissue.um, 500.0)
+    r = ihc.preview_region(src, params, *reg, tissue=tissue)
+    nuclei = ihc.boundaries(r["nuclei"])
     cells = r["cells"]
-    vals = cells[params.compartment]
     return {
         "region_um": reg,
         "image_size_um": [w_um, h_um],
         "view_um_per_px": r["um_per_px"],
-        "background": bg,
-        "overlay_png": _png_data_url(pr["overlay"]),
-        "image_png": _png_data_url(r["rgb"]),
-        "summary": pr["summary"],
-        "hist": r["hist"][params.compartment].tolist(),
-        "cells": [[round(float(cx - reg[0]), 2), round(float(cy - reg[1]), 2), int(c), round(float(v), 4) if np.isfinite(v) else None]
-                  for cx, cy, c, v in zip(cells["x_um"], cells["y_um"], pr["classes"], vals)],
+        "background": tissue.background,
+        "tissue_od": tissue.od,
+        "width": r["rgb"].shape[1],
+        "height": r["rgb"].shape[0],
+        "image": _jpeg_data_url(r["rgb"]),
+        # Outlines and measurements instead of a painted overlay: the browser colours the cells and
+        # scores them, so thresholds and display options need no new request.
+        "nuclei": _outline(r["nuclei"], nuclei),
+        "outlines": _outline(r["labels"], ihc.boundaries(r["labels"]) & ~nuclei),
+        "bins": {c: _b64(ihc.bins(cells[c]), "<u2") for c in ihc.COMPARTMENTS},
+        "hists": {c: r["hist"][c].tolist() for c in ihc.COMPARTMENTS},
+        "pixel_hist": r["pixel_hist"].tolist(),
+        "tissue_area_mm2": r["tissue_px"] * r["um_per_px"] ** 2 / 1e6,
         "error": None,
     }
 
@@ -261,7 +427,9 @@ def summary(rec: dict[str, Any]) -> dict[str, Any]:
         s = image_score(res, params)
         grp = groups_of.get(fid, "/")
         images.append({"file_id": fid, "name": res.get("name"), "group": grp, "needs_rerun": needs_rerun(res, params),
-                       "low_cell_count": s["n_cells"] < MIN_CELLS, **s})
+                       "low_cell_count": s["n_cells"] < MIN_CELLS,
+                       "tissue_od": res.get("tissue_od") or params.tissue_od or None,
+                       "ink_area_mm2": res.get("ink_area_mm2"), **s})
         acc = pooled.setdefault(grp, [0, 0, 0, 0, 0.0])
         for i, k in enumerate(("n_negative", "n_1plus", "n_2plus", "n_3plus")):
             acc[i] += s[k]
@@ -316,7 +484,7 @@ def overlay_rgb(rec: dict[str, Any], owner_id: str, file_id: str, max_side: int 
     ys = (cells["y_um"][order] / ov_um).astype(np.int64)
     colors = ihc.CLASS_RGB[cls[order]]
     h, w = rgb.shape[:2]
-    r = int(np.clip(round(4.0 / ov_um), 0, 6))
+    r = _dot_radius(ov_um)
     for dy in range(-r, r + 1):
         for dx in range(-r, r + 1):
             if dx * dx + dy * dy <= r * r:
@@ -344,6 +512,63 @@ def image_png(rec: dict[str, Any], owner_id: str, file_id: str, overlay: bool = 
     return body
 
 
+def cell_map(rec: dict[str, Any], owner_id: str, file_id: str, compartment: str | None = None, max_side: int = 2048) -> dict[str, Any]:
+    """Cells of the whole image on the pixel grid of `image_png`, strongest staining last.
+
+    Cells that share a pixel are reduced to the strongest one (the one drawn on top), so a slide
+    with a million cells stays a small download and thresholds can be applied in the browser."""
+    file_rec = store.get_owned_file(file_id, owner_id)
+    if file_rec is None:
+        raise FileNotFoundError(file_id)
+    params = analyses.file_params(rec, file_id)
+    src = open_source(file_id, file_rec, params, cache=True)
+    scale = min(1.0, max_side / max(src.width, src.height))
+    w, h = max(1, round(src.width * scale)), max(1, round(src.height * scale))
+    ov_um = src.um_per_px / scale
+    out: dict[str, Any] = {"width": w, "height": h, "radius": 0, "at": "", "bins": ""}
+    cells = load_cells(rec["id"], file_id)
+    if not cells or not ov_um or not len(cells["x_um"]):
+        return out
+    b = ihc.bins(cells[compartment if compartment in ihc.COMPARTMENTS else params.compartment])
+    xs = np.clip((cells["x_um"] / ov_um).astype(np.int64), 0, w - 1)
+    ys = np.clip((cells["y_um"] / ov_um).astype(np.int64), 0, h - 1)
+    at, where = np.unique(ys * w + xs, return_inverse=True)
+    top = np.zeros(len(at), np.int64)
+    np.maximum.at(top, where, b)
+    order = np.argsort(top, kind="stable")
+    return {**out, "radius": _dot_radius(ov_um), "at": _b64(at[order], "<u4"), "bins": _b64(top[order], "<u2")}
+
+
+def tissue_view(rec: dict[str, Any], owner_id: str, file_id: str, changes: dict[str, Any], max_side: int = 2048) -> dict[str, Any]:
+    """Outline of the tissue on the pixel grid of `image_png`, for the analysis parameters with
+    `changes` (settings being tried out)."""
+    file_rec = store.get_owned_file(file_id, owner_id)
+    if file_rec is None:
+        raise FileNotFoundError(file_id)
+    params = ihc.IhcParams.from_dict({**analyses.file_params(rec, file_id).to_dict(), **changes})
+    src = open_source(file_id, file_rec, params, cache=True)
+    tissue = _tissue(file_id, src, params)
+    scale = min(1.0, max_side / max(src.width, src.height))
+    w, h = max(1, round(src.width * scale)), max(1, round(src.height * scale))
+    out: dict[str, Any] = {"width": w, "height": h, "tissue_od": tissue.od, "auto": params.tissue_od <= 0, "found": tissue.found,
+                           "area_mm2": float(tissue.mask.sum()) * tissue.um**2 / 1e6 if tissue.um else None, "gaps": "",
+                           "ink_area_mm2": tissue.ink_area_mm2, "ink": ""}
+    mh, mw = tissue.mask.shape
+    grid = np.ix_(((np.arange(h) + 0.5) * mh / h).astype(int), ((np.arange(w) + 0.5) * mw / w).astype(int))
+    if tissue.ink is not None:  # the whole area, not only its outline
+        out["ink"] = _b64(np.diff(np.flatnonzero(tissue.ink[grid]), prepend=0), "<u4")
+    if tissue.found:
+        line = ihc.boundaries(tissue.mask[grid].astype(np.uint8))
+        # A slide is shown much smaller than this grid: three pixels wide, or the line breaks up.
+        line = ndi.binary_dilation(line, structure=np.ones((3, 3), bool))
+        out["gaps"] = _b64(np.diff(np.flatnonzero(line), prepend=0), "<u4")
+    return out
+
+
+def _dot_radius(ov_um: float) -> int:
+    return int(np.clip(round(4.0 / ov_um), 0, 6))
+
+
 def cells_in_region(rec: dict[str, Any], file_id: str, x: float, y: float, w: float, h: float, limit: int = 50000) -> dict[str, Any]:
     """Cells inside a viewport (µm) for the slide viewer: [[x_um, y_um, class], ...]."""
     cells = load_cells(rec["id"], file_id)
@@ -367,7 +592,12 @@ METHODS = """IHC quantification - methods
 Colour deconvolution: optical density OD = -log10(I / I0) with I0 estimated from the empty glass
 (brightest 1 % of pixels), separated into haematoxylin and DAB with the Ruifrok & Johnston
 H-DAB stain vectors (Ruifrok AC, Johnston DA. Anal Quant Cytol Histol 2001;23:291-9).
-Tissue detection on a low-resolution overview (OD sum threshold, closing, hole filling).
+Tissue detection on a low-resolution overview (OD sum threshold, closing, hole filling). With
+tissue_od = 0 the threshold is set per image: Otsu's method on log(OD sum) between 0.01 and 0.6,
+limited to 0.02 - 0.15. The value used is in summary_images.csv (TissueOD).
+Black marker pen (exclude_ink): areas >= 0.02 mm2 whose neutral OD, 2 x min - max of the R, G and B
+OD, exceeds ink_od, with their blurred edge and a 40 um margin. They are neither tissue nor are
+cells in them counted (area: PenExcluded_mm2). Coloured pens are not recognised.
 Cell detection (as in QuPath positive cell detection; Bankhead P et al. Sci Rep 2017;7:16878):
 nuclei on the haematoxylin OD (or OD sum for nuclear markers), background subtraction by
 morphological opening, Gaussian smoothing, threshold, distance-transform watershed; nucleus
@@ -416,9 +646,9 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
                 "positive_pct", "h_score", "allred_proportion", "allred_intensity", "allred_score", "irs_proportion", "irs",
                 "er_pr_category", "tissue_area_mm2", "cells_per_mm2", "positive_per_mm2", "pixel_positive_pct",
                 "pixel_mean_dab_od", "pixel_h_score"]
-    rows = [["Group", "FileName", *img_cols, "LowCellCount", "NeedsRerun"]]
+    rows = [["Group", "FileName", *img_cols, "LowCellCount", "NeedsRerun", "TissueOD", "PenExcluded_mm2"]]
     for im in summ["images"]:
-        rows.append([im["group"], im["name"], *(_r(im.get(c)) for c in img_cols), im["low_cell_count"], im["needs_rerun"]])
+        rows.append([im["group"], im["name"], *(_r(im.get(c)) for c in img_cols), im["low_cell_count"], im["needs_rerun"], _r(im.get("tissue_od")), _r(im.get("ink_area_mm2"))])
     grows = [["Group", "Images", "Metric", "n", "Mean", "SD", "SEM", "Median", "Min", "Max"]]
     prow = [["Group", "Images", *img_cols[:16], "tissue_area_mm2", "cells_per_mm2", "positive_per_mm2"]]
     for g in summ["groups"]:

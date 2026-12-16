@@ -28,9 +28,9 @@ import time
 import uuid
 import zipfile
 from collections import OrderedDict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from threading import BoundedSemaphore, Lock, RLock
+from threading import BoundedSemaphore, Lock, RLock, Thread
 from typing import Any
 
 import numpy as np
@@ -54,6 +54,7 @@ _POOL_LOCK = Lock()
 _WORKERS = 2
 _GUARD = Lock()
 _RUNNING: dict[str, set[str]] = {}  # analysis id -> files queued or running
+_STOPPED: set[str] = set()  # running analyses the user (or a shutdown) asked to stop
 # Previews run on request threads; scaled to avoid queuing on multi-user servers.
 _PREVIEW = BoundedSemaphore(max(4, min(8, (os.cpu_count() or 4) // 2)))
 
@@ -66,8 +67,18 @@ def _executor() -> ThreadPoolExecutor:
         return _EXECUTOR
 
 
+def _exit_with_parent() -> None:
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        parent.join()
+        os._exit(0)
+
+
 def _init_pool_worker() -> None:
-    """Keep BLAS/OpenMP single-threaded inside each analysis worker process."""
+    """Keep BLAS/OpenMP single-threaded inside each analysis worker process, and end the worker
+    when the server goes away. The pool only dismisses its workers when Python exits normally;
+    uvicorn ends with the signal that stopped it, and a crash does not tell them either."""
+    Thread(target=_exit_with_parent, name="parent-watch", daemon=True).start()
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ[var] = "1"
 
@@ -106,8 +117,40 @@ def _process_pool() -> ProcessPoolExecutor:
         return _PROC_POOL
 
 
+def _submit(fn: Any, *args: Any) -> Future:
+    """Run `fn` in a worker process. A pool that was replaced (worker count changed) or broke
+    (a worker was killed, e.g. out of memory) is renewed once."""
+    global _PROC_POOL
+    pool = _process_pool()
+    try:
+        return pool.submit(fn, *args)
+    except RuntimeError:
+        with _POOL_LOCK:
+            if _PROC_POOL is pool:
+                _PROC_POOL = None
+        return _process_pool().submit(fn, *args)
+
+
+def stopped(analysis_id: str) -> bool:
+    with _GUARD:
+        return analysis_id in _STOPPED
+
+
+def stop(analysis_id: str, owner_id: str) -> bool:
+    """Ask a running analysis to stop. Images already finished keep their results."""
+    if get_owned(analysis_id, owner_id) is None:
+        return False
+    with _GUARD:
+        if not _RUNNING.get(analysis_id):
+            return False
+        _STOPPED.add(analysis_id)
+    return True
+
+
 def shutdown() -> None:
     global _EXECUTOR, _PROC_POOL
+    with _GUARD:
+        _STOPPED.update(_RUNNING)
     with _POOL_LOCK:
         pool, _PROC_POOL = _PROC_POOL, None
         exec_pool, _EXECUTOR = _EXECUTOR, None
@@ -532,21 +575,32 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
     last_patch = time.monotonic()
     done_count = 0
 
-    def record_progress() -> None:
+    def record_progress(fraction: float | None = None) -> None:
         nonlocal last_patch
         now = time.monotonic()
         if now - last_patch >= 0.3 or done_count >= total:
-            _patch(analysis_id, {"progress": round(done_count / total, 4)})
+            _patch(analysis_id, {"progress": round(done_count / total if fraction is None else fraction, 4)})
             last_patch = now
+
+    def release(file_id: str) -> None:
+        with _GUARD:
+            _RUNNING.get(analysis_id, set()).discard(file_id)
+
+    def halted() -> bool:
+        return stopped(analysis_id) or get_owned(analysis_id, owner_id) is None
 
     try:
         rec = get_owned(analysis_id, owner_id)
         if rec is None:
             return
         use_pool = len(file_ids) > 1 and _WORKERS > 1
-        if not use_pool:
+        file_recs = {fid: f for fid in file_ids if (f := store.get_owned_file(fid, owner_id)) is not None}
+        if rec_type(rec) == "ihc" and ihc_results.has_slide(list(file_recs.values())):
+            # Whole slides are split into tiles over the worker processes, even a single one.
+            ihc_results.run_batch(rec, file_recs, _submit, worker_count, record_progress, release, halted)
+        elif not use_pool:
             for file_id in file_ids:
-                if get_owned(analysis_id, owner_id) is None:
+                if halted():
                     break
                 try:
                     _run_one(analysis_id, owner_id, file_id)
@@ -587,7 +641,7 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
             for fut in as_completed(future_map):
                 file_id, ctx = future_map[fut]
                 try:
-                    if get_owned(analysis_id, owner_id) is None:
+                    if halted():
                         for pending in future_map:
                             pending.cancel()
                         break
@@ -616,8 +670,11 @@ def _worker(analysis_id: str, owner_id: str, file_ids: list[str]) -> None:
                 if not left:
                     _RUNNING.pop(analysis_id, None)
             busy = bool(_RUNNING.get(analysis_id))
+            halted_early = analysis_id in _STOPPED
+            if not busy:
+                _STOPPED.discard(analysis_id)
     if not busy and get_owned(analysis_id, owner_id) is not None:
-        _patch(analysis_id, {"status": "done", "progress": 1.0})
+        _patch(analysis_id, {"status": "idle", "progress": 0.0} if halted_early else {"status": "done", "progress": 1.0})
 
 
 def run(analysis_id: str, owner_id: str, file_ids: list[str] | None = None) -> int:

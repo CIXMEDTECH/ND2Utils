@@ -4,7 +4,8 @@ Method follows the commonly used QuPath / ImageJ workflow:
 
 * colour deconvolution (Ruifrok & Johnston 2001, H-DAB vectors) of optical density
   OD = -log10(I / I0), with I0 estimated from the empty glass;
-* tissue detection on a low-resolution overview (OD sum threshold);
+* tissue detection on a low-resolution overview (OD sum threshold, set per slide by default),
+  leaving out black marker pen;
 * nucleus detection on haematoxylin (or haematoxylin + DAB) OD, background subtraction,
   hole filling and distance-transform watershed; cells = nuclei expanded by a fixed distance;
 * per-cell mean DAB OD in the scoring compartment (nucleus, cytoplasm, membrane or cell),
@@ -21,11 +22,11 @@ without re-running detection, and backend and frontend agree.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 from scipy import ndimage as ndi
-from skimage import measure, morphology, segmentation
+from skimage import filters, morphology, segmentation
 
 BIN = 0.005
 N_BINS = 600  # 0 … 3 OD
@@ -43,8 +44,10 @@ class IhcParams:
     stain_h: list[float] = field(default_factory=lambda: STAIN_HDAB[0].tolist())
     stain_dab: list[float] = field(default_factory=lambda: STAIN_HDAB[1].tolist())
     background: list[float] | None = None  # I0 per channel; None = estimate
-    tissue_od: float = 0.15  # OD sum above which a pixel is tissue
+    tissue_od: float = 0.0  # OD sum above which a pixel is tissue; 0 = set per image (`auto_tissue_od`)
     tissue_min_area_um2: float = 10000.0
+    exclude_ink: bool = True  # leave out black marker pen (tissue, area and cells)
+    ink_od: float = 0.3  # neutral OD above which a spot is pen, see `find_ink`
     # "auto" = OD sum when scoring nuclei (brown nuclei of Ki-67/ER/PR carry little
     # haematoxylin), haematoxylin otherwise; or "hematoxylin" / "optical_density_sum".
     detect_channel: str = "auto"
@@ -67,6 +70,9 @@ class IhcParams:
     def from_dict(cls, d: dict[str, Any] | None) -> "IhcParams":
         names = {f.name for f in fields(cls)}
         p = cls(**{k: v for k, v in (d or {}).items() if k in names})
+        # A complete record from before pen could be left out keeps its results.
+        if d and "exclude_ink" not in d and names - set(d) <= {"exclude_ink", "ink_od"}:
+            p.exclude_ink = False
         if p.compartment not in COMPARTMENTS:
             p.compartment = "nucleus"
         t = sorted(float(x) for x in (p.thresholds or [0.2, 0.4, 0.6])[:3])
@@ -89,8 +95,15 @@ def stain_matrix(p: IhcParams) -> np.ndarray:
 
 
 def to_od(rgb: np.ndarray, background: np.ndarray) -> np.ndarray:
-    x = rgb.astype(np.float32)
     bg = np.asarray(background, np.float32)
+    if rgb.dtype == np.uint8:  # 256 possible values per channel: look them up
+        v = np.clip(np.arange(256, dtype=np.float32), 1.0, None)[:, None]
+        lut = np.maximum(-np.log10(v / bg), 0.0)
+        out = np.empty(rgb.shape, np.float32)
+        for c in range(3):
+            np.take(lut[:, c], rgb[..., c], out=out[..., c])
+        return out
+    x = rgb.astype(np.float32)
     return np.maximum(-np.log10(np.clip(x, 1.0, None) / bg), 0.0)
 
 
@@ -102,13 +115,13 @@ def deconvolve(od: np.ndarray, inv: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 
 def estimate_background(rgb: np.ndarray) -> list[float]:
     """I0 = mean of the brightest 1 % of non-black pixels (the empty glass)."""
-    flat = rgb.reshape(-1, 3).astype(np.float64)
-    flat = flat[flat.sum(1) > 0]
-    if flat.size == 0:
+    flat = rgb.reshape(-1, 3)
+    s = flat.sum(1, dtype=np.uint32)
+    lit = s > 0
+    if not lit.any():
         return [255.0] * 3
-    s = flat.sum(1)
-    top = flat[s >= np.quantile(s, 0.99)]
-    return [float(max(v, 1.0)) for v in top.mean(0)]
+    top = flat[s >= np.quantile(s[lit], 0.99)]
+    return [float(max(v, 1.0)) for v in top.mean(0, dtype=np.float64)]
 
 
 # --- image source ------------------------------------------------------------------------
@@ -127,6 +140,10 @@ def _as_rgb(planes: list[np.ndarray]) -> np.ndarray:
         rgb = np.stack(planes[:3], -1)
     else:
         rgb = np.stack([planes[0]] * 3, -1)
+    return _to_uint8(rgb)
+
+
+def _to_uint8(rgb: np.ndarray) -> np.ndarray:
     if rgb.dtype != np.uint8:
         hi = float(np.percentile(rgb, 99.9)) or 1.0
         rgb = (rgb.astype(np.float32) / hi * 255).clip(0, 255).astype(np.uint8)
@@ -165,8 +182,7 @@ def slide_source(slide, um_per_px: float) -> Source:
         xs, ys = max(lx, 0), max(ly, 0)
         xe, ye = min(lx + lw_req, lw), min(ly + lh_req, lh)
         if xe > xs and ye > ys:
-            chans = [ometiff.read_region(slide, li, c, xs, ys, xe - xs, ye - ys) for c in range(min(3, slide.n_channels))]
-            out[ys - ly : ye - ly, xs - lx : xe - lx] = _as_rgb(chans)
+            out[ys - ly : ye - ly, xs - lx : xe - lx] = _to_uint8(ometiff.read_rgb(slide, li, xs, ys, xe - xs, ye - ys))
         tw, th = max(1, round(w0 * scale)), max(1, round(h0 * scale))
         return _resize_to(out, tw, th)
 
@@ -214,16 +230,58 @@ def _close(mask: np.ndarray, r: float) -> np.ndarray:
     """Binary closing with a disk of radius `r` px via distance transforms (fast for large r)."""
     if r < 1 or not mask.any():
         return mask
-    dil = ndi.distance_transform_edt(~mask) <= r
-    return ndi.distance_transform_edt(dil) > r
+    # Nothing further than 2r from the mask can change: work on its bounding box only.
+    pad = 2 * int(np.ceil(r)) + 2
+    box = tuple(slice(max(0, int(i[0]) - pad), int(i[-1]) + 1 + pad) for i in (np.flatnonzero(mask.any(1 - a)) for a in (0, 1)))
+    dil = ndi.distance_transform_edt(~mask[box]) <= r
+    out = np.zeros_like(mask)
+    out[box] = ndi.distance_transform_edt(dil) > r
+    return out
 
 
-def tissue_overview(src: Source, p: IhcParams, max_side: int = 2048, max_um: float = 8.0) -> tuple[np.ndarray, float, list[float]]:
-    """(tissue mask at overview scale, overview µm/px, background I0).
+# Automatic tissue threshold: never stricter than the former fixed value, never down in the noise.
+TISSUE_OD_RANGE = (0.02, 0.15)
 
-    Overview resolution: as fine as the source allows while the longest side stays ≤ `max_side`,
-    but never coarser than `max_um` µm/px. Single fields are therefore checked at full resolution.
-    If nothing qualifies as tissue (e.g. a sparse cytospin field), the whole image is used."""
+
+class Tissue(NamedTuple):
+    mask: np.ndarray  # at overview scale
+    um: float  # overview µm/px (0 = uncalibrated)
+    background: list[float]  # I0
+    od: float  # threshold used
+    found: bool  # False: nothing above the threshold, the whole image is used
+    ink: np.ndarray | None = None  # marker pen that was left out, at overview scale
+
+    @property
+    def ink_area_mm2(self) -> float:
+        return float(self.ink.sum()) * self.um**2 / 1e6 if self.ink is not None else 0.0
+
+
+class Density(NamedTuple):
+    """Smoothed maps at overview scale that tissue and pen are cut from."""
+    od: np.ndarray  # OD sum
+    neutral: np.ndarray  # OD common to R, G and B beyond what stains reach
+    um: float
+    background: list[float]
+
+
+def auto_tissue_od(od: np.ndarray) -> float:
+    """Threshold between glass and tissue on the smoothed OD sum of the overview.
+
+    Otsu on log(OD), because pale tissue and glass differ by a factor, not by a step that stands
+    out next to dark tissue. Left out: the pure white a scanner fills in where it did not scan
+    (often > 90 % of a slide, < 0.01) and marker pen (> 0.6), which would pull the threshold up."""
+    lo, hi = 0.01, 0.6
+    v = od[(od > lo) & (od < hi)]
+    if v.size < 100:
+        return TISSUE_OD_RANGE[1]
+    counts, edges = np.histogram(np.log(v), bins=256, range=(np.log(lo), np.log(hi)))
+    t = float(np.exp(filters.threshold_otsu(hist=(counts, (edges[1:] + edges[:-1]) / 2))))
+    return round(float(np.clip(t, *TISSUE_OD_RANGE)), 3)
+
+
+def tissue_density(src: Source, p: IhcParams, max_side: int = 2048, max_um: float = 8.0) -> Density:
+    """Overview resolution: as fine as the source allows while the longest side stays ≤ `max_side`,
+    but never coarser than `max_um` µm/px. Single fields are therefore checked at full resolution."""
     long_side = max(src.width, src.height)
     if src.um_per_px > 0:
         ov_um = max(src.um_per_px, min(max_um, long_side * src.um_per_px / max_side))
@@ -233,17 +291,65 @@ def tissue_overview(src: Source, p: IhcParams, max_side: int = 2048, max_um: flo
     rgb = src.read(0, 0, src.width, src.height, scale)
     bg = p.background or estimate_background(rgb)
     rgb = _no_data(rgb, bg)
-    od = to_od(rgb, bg).sum(-1)
+    od = to_od(rgb, bg)
+    neutral = np.maximum(2 * od.min(-1) - od.max(-1), 0)
     sigma = max(1.0, 2.0 / ov_um) if ov_um else 1.0
-    mask = ndi.gaussian_filter(od, sigma) > p.tissue_od
+    return Density(ndi.gaussian_filter(od.sum(-1), sigma), ndi.gaussian_filter(neutral, sigma).astype(np.float16), ov_um, list(bg))
+
+
+INK_FRINGE_OD = 0.08  # blurred edge of a pen line …
+INK_REACH_UM = 300.0  # … at most this far from its dark core
+INK_MARGIN_UM = 40.0
+INK_MIN_AREA_UM2 = 20000.0  # smaller spots are pigment or dust
+
+
+def find_ink(density: Density, p: IhcParams) -> np.ndarray | None:
+    """Black marker pen on the overview, or None.
+
+    Haematoxylin hardly absorbs blue and DAB hardly absorbs red, so 2·min - max of the three ODs
+    stays near 0 even for strong staining, while black ink absorbs all three alike."""
+    core = density.neutral > p.ink_od
+    if density.um <= 0 or not core.any():
+        return None
+    reach = int(np.ceil((INK_REACH_UM + INK_MARGIN_UM) / density.um)) + 1
+    box = tuple(slice(max(0, int(i[0]) - reach), int(i[-1]) + 1 + reach) for i in (np.flatnonzero(core.any(1 - a)) for a in (0, 1)))
+    core = core[box]
+    near = ndi.distance_transform_edt(~core) <= INK_REACH_UM / density.um
+    lab, n = ndi.label(core | (near & (density.neutral[box] > INK_FRINGE_OD)))
+    ok = np.zeros(n + 1, bool)
+    ok[lab[core]] = True
+    ok &= np.bincount(lab.ravel(), minlength=n + 1) >= INK_MIN_AREA_UM2 / density.um**2
+    if not ok.any():
+        return None
+    ink = np.zeros(density.od.shape, bool)
+    ink[box] = ndi.distance_transform_edt(~ok[lab]) <= INK_MARGIN_UM / density.um
+    return ink
+
+
+def find_tissue(density: Density, p: IhcParams, ink: np.ndarray | None = None) -> Tissue:
+    """Tissue of an overview without `ink`. If nothing qualifies (e.g. a sparse cytospin field), the
+    whole image is used."""
+    od, ov_um = density.od, density.um
+    threshold = p.tissue_od if p.tissue_od > 0 else auto_tissue_od(od if ink is None else od[~ink])
+    mask = od > threshold
+    if ink is not None:
+        mask &= ~ink  # before holes are filled: a circle drawn around the tissue is not tissue
     if ov_um > 0:
         mask = _close(mask, 10.0 / ov_um)
     mask = ndi.binary_fill_holes(mask)
+    if ink is not None:
+        mask &= ~ink
     if ov_um > 0:
         mask = _remove_small(mask, max(1, int(p.tissue_min_area_um2 / ov_um**2)))
-    if not mask.any():
-        mask = np.ones_like(mask, dtype=bool)
-    return mask, ov_um, list(bg)
+    found = bool(mask.any())
+    if not found:
+        mask = np.ones_like(mask, dtype=bool) if ink is None else ~ink
+    return Tissue(mask, ov_um, list(density.background), float(threshold), found, ink)
+
+
+def tissue_overview(src: Source, p: IhcParams) -> Tissue:
+    density = tissue_density(src, p)
+    return find_tissue(density, p, find_ink(density, p) if p.exclude_ink else None)
 
 
 # --- detection ---------------------------------------------------------------------------
@@ -255,10 +361,47 @@ def detect_mode(p: IhcParams) -> str:
     return "optical_density_sum" if p.compartment == "nucleus" else "hematoxylin"
 
 
+def _h_peaks(f: np.ndarray, h: float, where: np.ndarray) -> np.ndarray:
+    """`morphology.h_maxima(f, h) & where`, computed on the nuclei only.
+
+    A pixel is an h-maximum unless a path of values above f - h leads to something higher, so
+    pixels below min(f[where]) - h can never matter. skimage sorts the whole tile for this;
+    nuclei cover a few percent of it. Dense masks (ink, folds) fall back to skimage."""
+    if not where.any():
+        return where
+    dom = f > f[where].min() - h * 1.001
+    m = int(np.count_nonzero(dom))
+    if m <= 0.25 * f.size:
+        rows, cols = np.nonzero(dom)
+        index = np.full((f.shape[0] + 2, f.shape[1] + 2), m, np.int32)  # m = outside the domain
+        index[rows + 1, cols + 1] = np.arange(m, dtype=np.int32)
+        neighbours = np.stack([index[rows + 1 + dy, cols + 1 + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx], 1)
+        top = f[rows, cols]
+        # Reconstruction by dilation of (f - h) under f; the same rounding margin as skimage.
+        rec = np.append(top - h - 2 * np.finfo(f.dtype).resolution * np.abs(top), -np.inf)
+        active = np.arange(m)
+        for _ in range(200):
+            new = np.minimum(top[active], rec[neighbours[active]].max(1))
+            up = new > rec[active]
+            if not up.any():
+                out = np.zeros(f.shape, bool)
+                out[rows, cols] = top - rec[:-1] >= h
+                return out & where
+            changed = active[up]
+            rec[changed] = new[up]
+            touched = np.zeros(m + 1, bool)
+            touched[neighbours[changed]] = True
+            active = np.flatnonzero(touched[:m])
+    return morphology.h_maxima(f, h).astype(bool) & where
+
+
 def detect_cells(h: np.ndarray, dab: np.ndarray, um: float, p: IhcParams) -> tuple[np.ndarray, np.ndarray]:
     """(nucleus labels, cell labels) at the analysis scale `um` µm/px."""
     mode = detect_mode(p)
     base = h if mode == "hematoxylin" else h + dab
+    if not (base > p.detect_threshold).any():  # glass: smoothing cannot lift anything above it
+        none = np.zeros(base.shape, np.int32)
+        return none, none
     sm = ndi.gaussian_filter(base, max(p.smooth_sigma_um / um, 0.5))
     r = max(1, int(round(p.background_radius_um / um)))
     bgimg = ndi.grey_opening(sm, size=(2 * r + 1, 2 * r + 1))
@@ -273,7 +416,7 @@ def detect_cells(h: np.ndarray, dab: np.ndarray, um: float, p: IhcParams) -> tup
     if p.split_nuclei:
         dist = ndi.distance_transform_edt(mask)
         rad = max(1.5, np.sqrt(p.min_nucleus_um2 / np.pi) / um)
-        peaks = morphology.h_maxima(ndi.gaussian_filter(dist, 1.0), 0.5) & (dist > rad * 0.6)
+        peaks = _h_peaks(ndi.gaussian_filter(dist, 1.0), 0.5, dist > rad * 0.6)
         markers, _ = ndi.label(peaks)
         nuc = segmentation.watershed(-dist, markers, mask=mask)
         rest, _ = ndi.label(mask & (nuc == 0))
@@ -291,7 +434,8 @@ def detect_cells(h: np.ndarray, dab: np.ndarray, um: float, p: IhcParams) -> tup
         # Per-nucleus FWHM boundary: independent of stain intensity and edge blur, so the
         # nuclear mean is not diluted by the soft rim a fixed threshold picks up.
         peak = np.zeros(n + 1, np.float32)
-        peak[1:] = ndi.maximum(sig, nuc, index=np.arange(1, n + 1))
+        at = np.flatnonzero(nuc)
+        np.maximum.at(peak, nuc.ravel()[at], sig.ravel()[at])
         nuc = np.where(sig >= np.maximum(p.detect_threshold, 0.5 * peak[nuc]), nuc, 0)
     return nuc.astype(np.int32), cells.astype(np.int32)
 
@@ -304,10 +448,10 @@ def _membrane(cells: np.ndarray, um: float, p: IhcParams) -> np.ndarray:
     return (cells > 0) & ((mx != cells) | (mn != cells))
 
 
-def _mean(values: np.ndarray, labels: np.ndarray, mask: np.ndarray | None, n: int) -> tuple[np.ndarray, np.ndarray]:
-    lab = labels if mask is None else np.where(mask, labels, 0)
-    cnt = np.bincount(lab.ravel(), minlength=n + 1)
-    s = np.bincount(lab.ravel(), weights=values.ravel(), minlength=n + 1)
+def _mean(values: np.ndarray, labels: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per-label mean and pixel count (labels 1 … n) of two flat arrays."""
+    cnt = np.bincount(labels, minlength=n + 1)
+    s = np.bincount(labels, weights=values, minlength=n + 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(cnt > 0, s / np.maximum(cnt, 1), np.nan)[1:], cnt[1:]
 
@@ -329,20 +473,23 @@ def analyze_tile(rgb: np.ndarray, bg: list[float], inv: np.ndarray, um: float, p
     nuc, cells = detect_cells(h, dab, um, p)
     n = int(nuc.max())
     keep = np.ones(nuc.shape, bool) if keep is None else keep
-    tissue = (od.sum(-1) > p.tissue_od) if tissue is None else tissue
+    tissue = (od.sum(-1) > (p.tissue_od or TISSUE_OD_RANGE[1])) if tissue is None else tissue
 
-    memb = _membrane(cells, um, p)
-    cyto = (cells > 0) & (nuc == 0)
-    m_nuc, a_nuc = _mean(dab, nuc, None, n)
-    m_cyt, _ = _mean(dab, cells, cyto, n)
-    m_mem, _ = _mean(dab, cells, memb, n)
-    m_cel, a_cel = _mean(dab, cells, None, n)
-    m_h, _ = _mean(h, nuc, None, n)
+    # Only pixels inside cells matter for the means (nuclei lie within their cells).
+    at = np.flatnonzero(cells)
+    lab_c, lab_n, d_at = cells.ravel()[at], nuc.ravel()[at], dab.ravel()[at]
+    on_memb, in_nuc = _membrane(cells, um, p).ravel()[at], lab_n > 0
+    m_nuc, a_nuc = _mean(d_at[in_nuc], lab_n[in_nuc], n)
+    m_cyt, _ = _mean(d_at[~in_nuc], lab_c[~in_nuc], n)
+    m_mem, _ = _mean(d_at[on_memb], lab_c[on_memb], n)
+    m_cel, a_cel = _mean(d_at, lab_c, n)
+    m_h, _ = _mean(h.ravel()[at][in_nuc], lab_n[in_nuc], n)
 
     if n:
-        props = measure.regionprops_table(nuc, properties=("label", "centroid"))
-        cy = np.zeros(n); cx = np.zeros(n)
-        cy[props["label"] - 1] = props["centroid-0"]; cx[props["label"] - 1] = props["centroid-1"]
+        rows, cols = np.divmod(at[in_nuc], nuc.shape[1])
+        cy, _ = _mean(rows, lab_n[in_nuc], n)
+        cx, _ = _mean(cols, lab_n[in_nuc], n)
+        cy, cx = np.nan_to_num(cy), np.nan_to_num(cx)
         iy = np.clip(cy.round().astype(int), 0, nuc.shape[0] - 1)
         ix = np.clip(cx.round().astype(int), 0, nuc.shape[1] - 1)
         sel = keep[iy, ix]
@@ -381,15 +528,44 @@ def analyze_tile(rgb: np.ndarray, bg: list[float], inv: np.ndarray, um: float, p
 # --- whole image / slide -----------------------------------------------------------------
 
 
-def analyze(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float] | None = None,
-            progress: Callable[[float], None] | None = None) -> dict[str, Any]:
-    """Tile over the tissue (or `roi_um` = x, y, w, h in µm) and merge."""
+@dataclass
+class Tile:
+    x: int  # core of the tile, analysis px
+    y: int
+    w: int
+    h: int
+    tissue: np.ndarray  # tissue mask of the padded tile, overview px
+    rows: np.ndarray  # row / column of `tissue` for every analysis px of the padded tile
+    cols: np.ndarray
+    ink: np.ndarray | None = None  # marker pen, like `tissue`
+
+
+@dataclass
+class Plan:
+    um: float  # analysis µm/px
+    scale: float  # analysis px per level-0 px
+    pad: int
+    background: list[float]
+    tissue_od: float  # threshold used
+    ink_area_mm2: float
+    tiles: list[Tile]
+
+
+def _overview_index(start: int, n: int, ratio: float, size: int) -> np.ndarray:
+    """Row / column of the tissue mask for `n` analysis px from `start`."""
+    return np.clip(((np.arange(n) + start) * ratio).astype(int), 0, size - 1)
+
+
+def plan_tiles(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float] | None = None,
+               tissue: Tissue | None = None) -> Plan:
+    """Tiles that touch tissue (or `roi_um` = x, y, w, h in µm). Each is independent of the others,
+    so they can be analysed in any order and in several processes."""
     if src.um_per_px <= 0:
         raise ValueError("IHC analysis needs a calibrated image (µm per pixel).")
     um = max(p.analysis_um_per_px, src.um_per_px)
     scale = src.um_per_px / um
-    inv = stain_matrix(p)
-    tissue, ov_um, bg = tissue_overview(src, p)
+    tissue = tissue or tissue_overview(src, p)
+    mask, ov_um = tissue.mask, tissue.um
 
     aw, ah = int(src.width * scale), int(src.height * scale)
     x0a, y0a, x1a, y1a = 0, 0, aw, ah
@@ -399,48 +575,69 @@ def analyze(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float]
         x1a, y1a = min(aw, int((rx + rw) / um)), min(ah, int((ry + rh) / um))
     pad = int(np.ceil((np.sqrt(p.max_nucleus_um2 / np.pi) + p.cell_expansion_um + p.background_radius_um) / um)) + 4
     T = p.tile_px
-    tiles = [(x, y) for y in range(y0a, y1a, T) for x in range(x0a, x1a, T)]
     ratio = um / ov_um if ov_um else 1.0
+    tiles = []
+    for ty in range(y0a, y1a, T):
+        for tx in range(x0a, x1a, T):
+            cw, ch = min(T, x1a - tx), min(T, y1a - ty)
+            oy0, ox0 = int(ty * ratio), int(tx * ratio)
+            oy1, ox1 = int(np.ceil((ty + ch) * ratio)) + 1, int(np.ceil((tx + cw) * ratio)) + 1
+            if not mask[oy0:oy1, ox0:ox1].any():
+                continue
+            yy = _overview_index(ty - pad, ch + 2 * pad, ratio, mask.shape[0])
+            xx = _overview_index(tx - pad, cw + 2 * pad, ratio, mask.shape[1])
+            at = (slice(yy[0], yy[-1] + 1), slice(xx[0], xx[-1] + 1))  # small: cheap to send to a worker
+            pen = tissue.ink[at].copy() if tissue.ink is not None and tissue.ink[at].any() else None
+            tiles.append(Tile(tx, ty, cw, ch, mask[at].copy(), yy - yy[0], xx - xx[0], pen))
+    return Plan(um, scale, pad, list(tissue.background), tissue.od, tissue.ink_area_mm2, tiles)
 
-    cells: dict[str, list[np.ndarray]] = {}
+
+def run_tile(src: Source, p: IhcParams, plan: Plan, tile: Tile) -> dict[str, Any]:
+    """Cells and histograms of one tile. Reads a padded tile so nuclei on the seam are whole, and
+    counts only cells whose centre is in the core."""
+    pad, scale, um = plan.pad, plan.scale, plan.um
+    bx, by = tile.x - pad, tile.y - pad
+    bw, bh = tile.w + 2 * pad, tile.h + 2 * pad
+    rgb = src.read(int(bx / scale), int(by / scale), int(np.ceil(bw / scale)), int(np.ceil(bh / scale)), scale)
+    rgb = _resize_to(rgb, bw, bh)
+    keep = np.zeros((bh, bw), bool)
+    keep[pad : pad + tile.h, pad : pad + tile.w] = True
+    tissue = tile.tissue[np.ix_(tile.rows, tile.cols)]
+    if tile.ink is not None:
+        keep &= ~tile.ink[np.ix_(tile.rows, tile.cols)]
+    return analyze_tile(rgb, plan.background, stain_matrix(p), um, p, keep=keep, tissue=tissue, offset=(bx * um, by * um))
+
+
+def merge_tiles(parts: list[dict[str, Any]], plan: Plan, p: IhcParams) -> dict[str, Any]:
+    """One result from the results of all tiles, in tile order."""
     hist = {c: np.zeros(N_BINS, np.int64) for c in COMPARTMENTS}
     phist = np.zeros(N_BINS, np.int64)
-    tissue_px = 0
-    for i, (tx, ty) in enumerate(tiles):
-        cw, ch = min(T, x1a - tx), min(T, y1a - ty)
-        oy0, ox0 = int(ty * ratio), int(tx * ratio)
-        oy1, ox1 = int(np.ceil((ty + ch) * ratio)) + 1, int(np.ceil((tx + cw) * ratio)) + 1
-        if not tissue[oy0:oy1, ox0:ox1].any():
-            if progress: progress((i + 1) / len(tiles))
-            continue
-        bx, by = tx - pad, ty - pad
-        bw, bh = cw + 2 * pad, ch + 2 * pad
-        rgb = src.read(int(bx / scale), int(by / scale), int(np.ceil(bw / scale)), int(np.ceil(bh / scale)), scale)
-        rgb = _resize_to(rgb, bw, bh)
-        keep = np.zeros((bh, bw), bool)
-        keep[pad : pad + ch, pad : pad + cw] = True
-        yy = np.clip(((np.arange(bh) + by) * ratio).astype(int), 0, tissue.shape[0] - 1)
-        xx = np.clip(((np.arange(bw) + bx) * ratio).astype(int), 0, tissue.shape[1] - 1)
-        tmask = tissue[np.ix_(yy, xx)]
-        r = analyze_tile(rgb, bg, inv, um, p, keep=keep, tissue=tmask, offset=(bx * um, by * um))
-        for k, v in r["cells"].items():
-            cells.setdefault(k, []).append(v)
+    for r in parts:
         for c in COMPARTMENTS:
             hist[c] += r["hist"][c]
         phist += r["pixel_hist"]
-        tissue_px += r["tissue_px"]
-        if progress: progress((i + 1) / len(tiles))
-
-    merged = {k: np.concatenate(cells[k]) if cells.get(k) else np.zeros(0, np.float32) for k in CELL_KEYS}
     return {
-        "cells": merged,
+        "cells": {k: np.concatenate([r["cells"][k] for r in parts]) if parts else np.zeros(0, np.float32) for k in CELL_KEYS},
         "hist": {c: hist[c].tolist() for c in COMPARTMENTS},
         "pixel_hist": phist.tolist(),
-        "tissue_area_mm2": tissue_px * um * um / 1e6,
-        "um_per_px": um,
-        "background": bg,
+        "tissue_area_mm2": sum(r["tissue_px"] for r in parts) * plan.um * plan.um / 1e6,
+        "um_per_px": plan.um,
+        "background": plan.background,
+        "tissue_od": plan.tissue_od,
+        "ink_area_mm2": plan.ink_area_mm2,
         "params": p.to_dict(),
     }
+
+
+def analyze(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float] | None = None,
+            progress: Callable[[float], None] | None = None) -> dict[str, Any]:
+    """Tile over the tissue (or `roi_um` = x, y, w, h in µm) and merge, in this process."""
+    plan = plan_tiles(src, p, roi_um)
+    parts = []
+    for i, tile in enumerate(plan.tiles):
+        parts.append(run_tile(src, p, plan, tile))
+        if progress: progress((i + 1) / len(plan.tiles))
+    return merge_tiles(parts, plan, p)
 
 
 # --- scoring -----------------------------------------------------------------------------
@@ -525,10 +722,14 @@ def summarize(res: dict[str, Any], p: IhcParams) -> dict[str, Any]:
                  res.get("pixel_hist"), p.pixel_dab_threshold)
 
 
+def bins(values: np.ndarray) -> np.ndarray:
+    """Histogram bin of each value; what `classify` compares with the thresholds."""
+    return np.clip((np.nan_to_num(values, nan=0.0) / BIN).astype(np.int64), 0, N_BINS - 1)
+
+
 def classify(values: np.ndarray, thresholds: list[float]) -> np.ndarray:
     """Per-cell class 0-3 using the same bin quantisation as `score`."""
-    idx = np.clip((np.nan_to_num(values, nan=0.0) / BIN).astype(np.int64), 0, N_BINS - 1)
-    return np.searchsorted(np.array([_bin(t) for t in thresholds]), idx, side="right").astype(np.uint8)
+    return np.searchsorted(np.array([_bin(t) for t in thresholds]), bins(values), side="right").astype(np.uint8)
 
 
 # --- preview / overlays ------------------------------------------------------------------
@@ -537,32 +738,25 @@ CLASS_RGB = np.array([[60, 110, 230], [250, 220, 40], [250, 140, 20], [220, 30, 
 
 
 def preview_region(src: Source, p: IhcParams, x_um: float, y_um: float, w_um: float, h_um: float,
-                   bg: list[float] | None = None) -> dict[str, Any]:
-    """Detect cells in a small region and return an RGB overlay + per-cell values."""
+                   tissue: Tissue | None = None) -> dict[str, Any]:
+    """Detect cells in a small region: `analyze_tile` with the label images."""
     if src.um_per_px <= 0:
         raise ValueError("IHC analysis needs a calibrated image (µm per pixel).")
     um = max(p.analysis_um_per_px, src.um_per_px)
     scale = src.um_per_px / um
-    if bg is None:
-        _, _, bg = tissue_overview(src, p)
+    tissue = tissue or tissue_overview(src, p)
     w, h = max(1, int(w_um / um)), max(1, int(h_um / um))
     rgb = _resize_to(src.read(int(x_um / src.um_per_px), int(y_um / src.um_per_px), int(np.ceil(w / scale)), int(np.ceil(h / scale)), scale), w, h)
-    r = analyze_tile(rgb, bg, stain_matrix(p), um, p, offset=(x_um, y_um), with_labels=True)
-    vals = r["cells"][p.compartment]
-    cls = classify(vals, p.thresholds)
-    return {"result": r, "classes": cls, "overlay": overlay(r["rgb"], r["labels"], r["nuclei"], cls),
-            "summary": score(r["hist"][p.compartment], p.thresholds, r["tissue_px"] * um * um / 1e6, r["pixel_hist"], p.pixel_dab_threshold)}
+    ratio = um / tissue.um if tissue.um else 1.0
+    rows = _overview_index(int(y_um / um), h, ratio, tissue.mask.shape[0])
+    cols = _overview_index(int(x_um / um), w, ratio, tissue.mask.shape[1])
+    at = np.ix_(rows, cols)
+    return analyze_tile(rgb, tissue.background, stain_matrix(p), um, p, tissue=tissue.mask[at],
+                        keep=None if tissue.ink is None else ~tissue.ink[at], offset=(x_um, y_um), with_labels=True)
 
 
-def overlay(rgb: np.ndarray, labels: np.ndarray, nuclei: np.ndarray, classes: np.ndarray) -> np.ndarray:
-    out = rgb.copy()
-    lut = np.zeros((len(classes) + 1, 3), np.uint8)
-    lut[1:] = CLASS_RGB[classes]
-    nb = segmentation.find_boundaries(nuclei, mode="inner")
-    cb = segmentation.find_boundaries(labels, mode="inner")
-    out[cb] = (0.5 * out[cb] + 0.5 * lut[labels[cb]]).astype(np.uint8)
-    out[nb] = lut[nuclei[nb]]
-    return out
+def boundaries(labels: np.ndarray) -> np.ndarray:
+    return segmentation.find_boundaries(labels, mode="inner")
 
 
 def save_cells(path, cells: dict[str, np.ndarray]) -> None:

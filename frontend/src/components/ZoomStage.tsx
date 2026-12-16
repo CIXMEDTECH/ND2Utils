@@ -27,6 +27,7 @@ export function ZoomStage({
   mediaLoading,
   toolbarExtra,
   onTap,
+  onView,
 }: {
   src: string | null;
   alt: string;
@@ -39,6 +40,8 @@ export function ZoomStage({
   /** A press without movement (not a pan): the element pressed and the release event. Lets
    * overlays react to clicks while panning still works everywhere. */
   onTap?: (target: Element, event: React.PointerEvent) => void;
+  /** After the image was moved or zoomed. */
+  onView?: () => void;
 }) {
   const lang = useApp((s) => s.lang);
   const [zoom, setZoom] = useState(1);
@@ -195,6 +198,8 @@ export function ZoomStage({
     });
     return () => cancelAnimationFrame(id);
   }, [previewReady, loadedSrc, fit]);
+
+  useEffect(() => onView?.(), [zoom, pan, loadedSrc, onView]);
 
   function endDrag(event?: React.PointerEvent) {
     const start = drag.current;

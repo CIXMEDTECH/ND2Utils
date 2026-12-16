@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Export as ExportIcon, GridFour, SpinnerGap, WarningCircle } from "@phosphor-icons/react";
+import { Export as ExportIcon, GridFour, SpinnerGap, Stop, WarningCircle, X } from "@phosphor-icons/react";
+import { ColorAdjustPanel } from "../components/ColorAdjustPanel";
 import { Glass } from "../components/Glass";
 import { Shell } from "../components/Shell";
 import { ZoomStage } from "../components/ZoomStage";
@@ -11,14 +12,19 @@ import {
   IHC_BIN,
   IHC_DEFAULTS,
   IHC_SCORING_KEYS,
+  IHC_TISSUE_KEYS,
   analysisImageUrl,
   exportAnalysis,
   getAnalysis,
   getAnalysisResult,
+  ihcCellMap,
   ihcSummary,
+  ihcTissue,
   patchAnalysisResult,
   previewAnalysis,
   runAnalysis,
+  savedIhcParams,
+  stopAnalysis,
   updateAnalysis,
   type AnalysisFile,
   type AnalysisInfo,
@@ -27,12 +33,15 @@ import {
   type IhcResultView,
   type IhcScore,
   type IhcSummary,
+  type IhcTissue,
+  type IhcTissueParams,
 } from "../lib/api";
+import { isNeutral, loadAdjust, saveAdjust, type ColorAdjust } from "../lib/colorAdjust";
 import { detailMessage } from "../lib/format";
+import { IMAGE_INFO, ImageHistogram, drawAdjusted, usePixels, type Pixels } from "../lib/imageAdjust";
+import { CLASS_COLORS, INK_COLOR, TISSUE_COLOR, detectionKey, mapLayer, outlineLayer, scoreIhc, tissueLayer, type CellLayer } from "../lib/ihc";
 import { useApp } from "../store";
 
-/** QuPath convention: negative blue, 1+ yellow, 2+ orange, 3+ red. */
-const CLASS_COLORS = ["#3b82f6", "#facc15", "#f97316", "#dc2626"];
 const CLASS_LABELS = ["0", "1+", "2+", "3+"];
 const REGION_SIZES = [250, 500, 1000];
 const LOW_CELLS = 500;
@@ -59,23 +68,38 @@ function DabHistogram({ hist, thresholds, onThresholds }: { hist: number[]; thre
   const bins = hist.slice(0, Math.round(maxOd / IHC_BIN));
   const peak = Math.max(1, ...bins.map((v) => Math.sqrt(v)));
   const x = (od: number) => (od / maxOd) * W;
+  const dragged = useRef<number | null>(null);
+  const odAt = (e: React.PointerEvent<SVGSVGElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return Math.max(0, ((e.clientX - r.left) / r.width) * maxOd);
+  };
+  function move(i: number, od: number) {
+    const lo = i > 0 ? thresholds[i - 1] + 0.01 : 0.01;
+    const hi = i < thresholds.length - 1 ? thresholds[i + 1] - 0.01 : 3;
+    const next = [...thresholds];
+    next[i] = Number(Math.min(hi, Math.max(lo, od)).toFixed(3));
+    if (next[i] !== thresholds[i]) onThresholds(next);
+  }
+  const release = () => {
+    dragged.current = null;
+  };
   return (
     <svg
       viewBox={`0 0 ${W} ${H + 12}`}
-      className="w-full cursor-crosshair select-none"
-      onClick={(e) => {
-        const r = e.currentTarget.getBoundingClientRect();
-        const od = Math.max(0, ((e.clientX - r.left) / r.width) * maxOd);
+      className="w-full cursor-ew-resize touch-none select-none"
+      onPointerDown={(e) => {
+        const od = odAt(e);
         let i = 0;
         thresholds.forEach((v, j) => {
           if (Math.abs(v - od) < Math.abs(thresholds[i] - od)) i = j;
         });
-        const lo = i > 0 ? thresholds[i - 1] + 0.01 : 0.01;
-        const hi = i < thresholds.length - 1 ? thresholds[i + 1] - 0.01 : 3;
-        const next = [...thresholds];
-        next[i] = Number(Math.min(hi, Math.max(lo, od)).toFixed(3));
-        onThresholds(next);
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragged.current = i;
+        move(i, od);
       }}
+      onPointerMove={(e) => dragged.current !== null && move(dragged.current, odAt(e))}
+      onPointerUp={release}
+      onPointerCancel={release}
     >
       {bins.map((v, i) => {
         const h = (Math.sqrt(v) / peak) * H;
@@ -93,6 +117,29 @@ function DabHistogram({ hist, thresholds, onThresholds }: { hist: number[]; thre
       ))}
     </svg>
   );
+}
+
+// --- cells over the image --------------------------------------------------------------------------
+
+/** Cells coloured by class, on the pixel grid of the image below. Redrawn when a threshold moves. */
+function CellCanvas({ layer, scoring }: { layer: CellLayer; scoring: Pick<IhcParams, "compartment" | "thresholds"> }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const { compartment, thresholds } = scoring;
+  const key = thresholds.join();
+  useLayoutEffect(() => {
+    if (ref.current) layer.draw(ref.current, { compartment, thresholds });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layer, compartment, key]);
+  return <canvas ref={ref} width={layer.width} height={layer.height} className="absolute inset-0 h-full w-full" />;
+}
+
+/** The image with the colour adjustment, over the original. */
+function AdjustedImage({ pixels, adjust }: { pixels: Pixels; adjust: ColorAdjust }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => {
+    if (ref.current) drawAdjusted(ref.current, pixels.image, adjust);
+  }, [pixels, adjust]);
+  return <canvas ref={ref} width={pixels.image.width} height={pixels.image.height} className="absolute inset-0 h-full w-full" />;
 }
 
 // --- preview -------------------------------------------------------------------------------------
@@ -124,7 +171,8 @@ function useIhcPreview({
   const [error, setError] = useState<string | null>(null);
   const dirty = Boolean(draft) && !sameParams(draft, saved, IHC_SCORING_KEYS);
   const wanted = enabled && Boolean(fileId) && Boolean(draft) && (dirty || !hasResult || force);
-  const key = `${fileId}:${JSON.stringify(draft)}:${JSON.stringify(region)}`;
+  // Grading thresholds are applied in the browser: only detection parameters need a new preview.
+  const key = `${fileId}:${draft ? detectionKey(draft) : ""}:${JSON.stringify(region)}`;
 
   useEffect(() => {
     setError(null);
@@ -138,10 +186,14 @@ function useIhcPreview({
       const body: Record<string, unknown> = { ...draft };
       if (region) body.region = region;
       void previewAnalysis<IhcPreview>(analysisId, fileId, body, ctrl.signal)
-        .then((result) => !ctrl.signal.aborted && setPreview({ key, result }))
+        .then((result) => {
+          if (ctrl.signal.aborted) return;
+          if (result.error) setError(result.error);
+          else setPreview({ key, result });
+        })
         .catch((err) => !ctrl.signal.aborted && setError(detailMessage(err, lang)))
         .finally(() => !ctrl.signal.aborted && setBusy(false));
-    }, 600);
+    }, 250);
     return () => {
       window.clearTimeout(handle);
       ctrl.abort();
@@ -230,12 +282,20 @@ export function IhcDetail() {
   const [info, setInfo] = useState<AnalysisInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [result, setResult] = useState<IhcResultView | null>(null);
+  const [stored, setStored] = useState<IhcResultView | null>(null);
+  const [cellLayer, setCellLayer] = useState<{ fileId: string; layer: CellLayer } | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [summary, setSummary] = useState<IhcSummary | null>(null);
   const [draft, setDraft] = useState<IhcParams | null>(null);
   const [exporting, setExporting] = useState(false);
   const [tab, setTab] = useState<"overview" | "preview">("overview");
   const [showOverlay, setShowOverlay] = useState(true);
+  const [showTissue, setShowTissue] = useState(true);
+  const [tissue, setTissue] = useState<{ fileId: string; info: IhcTissue } | null>(null);
+  const [findingTissue, setFindingTissue] = useState(false);
+  const [colorOpen, setColorOpen] = useState(false);
+  const [colorEdit, setColorEdit] = useState<{ id: string; value: ColorAdjust } | null>(null);
+  const stageRef = useRef<HTMLElement>(null);
   const [region, setRegion] = useState<number[] | null>(null);
   const [regionSize, setRegionSize] = useState(500);
   const [tilesOpen, setTilesOpen] = useState(false);
@@ -244,7 +304,7 @@ export function IhcDetail() {
   const busy = info?.status === "running" || info?.status === "queued";
   const files = useMemo(() => info?.files ?? [], [info]);
   const selected = files.find((f) => f.file_id === selectedId) ?? null;
-  const saved = useMemo(() => (info ? { ...IHC_DEFAULTS, ...(info.params as IhcParams) } : null), [info]);
+  const saved = useMemo(() => (info ? savedIhcParams(info.params) : null), [info]);
   const neverRun = files.length > 0 && !busy && files.every((f) => !f.analyzed);
 
   const load = useCallback(async () => {
@@ -255,7 +315,7 @@ export function IhcDetail() {
         return;
       }
       setInfo(next);
-      setDraft((d) => d ?? { ...IHC_DEFAULTS, ...(next.params as IhcParams) });
+      setDraft((d) => d ?? savedIhcParams(next.params));
       setSelectedId((id) => (id && next.files?.some((f) => f.file_id === id) ? id : (next.files?.[0]?.file_id ?? null)));
     } catch (err) {
       setError(detailMessage(err, lang));
@@ -278,19 +338,27 @@ export function IhcDetail() {
     setTab("overview");
   }, [selectedId]);
 
-  const resultVersion = `${selected?.analyzed_at ?? 0}:${info?.updated_at ?? 0}`;
   useEffect(() => {
-    setResult(null);
-    if (!selectedId || !selected?.analyzed) return;
+    if (!busy) setStopping(false);
+  }, [busy]);
+
+  // Keyed by the time of the analysis, not by `updated_at`: that changes with every progress step
+  // and every saved threshold, neither of which changes the detected cells.
+  const analyzedAt = selected?.analyzed ? (selected.analyzed_at ?? 0) : null;
+  useEffect(() => {
+    if (!selectedId || analyzedAt === null) {
+      setStored(null);
+      return;
+    }
     let cancelled = false;
     void getAnalysisResult<IhcResultView>(analysisId, selectedId)
-      .then((res) => !cancelled && setResult(res))
+      .then((res) => !cancelled && setStored(res))
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analysisId, selectedId, resultVersion]);
+  }, [analysisId, selectedId, analyzedAt]);
+  const result = stored?.file_id === selectedId ? stored : null;
 
   // Thresholds and compartment only re-score the stored cells: saved right away.
   const scoringKey = draft ? JSON.stringify(pickScoring(draft)) : "";
@@ -305,7 +373,7 @@ export function IhcDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scoringKey]);
 
-  const statsVersion = `${info?.updated_at}:${files.map((f) => `${f.file_id}:${f.analyzed_at ?? 0}:${f.group}:${f.ihc?.h_score}`).join("|")}`;
+  const statsVersion = `${JSON.stringify(info?.params)}:${files.map((f) => `${f.file_id}:${f.analyzed_at ?? 0}:${f.group}:${JSON.stringify(f.override ?? null)}`).join("|")}`;
   useEffect(() => {
     if (!info) return;
     void ihcSummary(analysisId)
@@ -322,23 +390,75 @@ export function IhcDetail() {
     hasResult: Boolean(selected?.analyzed),
     region,
     force: tab === "preview",
-    enabled: !busy,
+    enabled: true, // also while the analysis runs, so the next parameters can be tuned meanwhile
   });
-  // No result yet: the preview is the only thing to show.
+  // No result yet: start with the preview.
   useEffect(() => {
-    if (selected && !selected.analyzed && !busy) setTab("preview");
-  }, [selected, busy]);
+    if (selectedId && analyzedAt === null && !busy) setTab("preview");
+  }, [selectedId, analyzedAt, busy]);
 
   const imageSizeUm: [number, number] | null =
     result?.width_um && result?.height_um ? [result.width_um, result.height_um] : (pv.preview?.image_size_um ?? null);
-  const overviewUrl = selected
-    ? analysisImageUrl(analysisId, selected.file_id, (selected.analyzed_at ?? 0) + Number(info?.updated_at ?? 0), showOverlay && selected.analyzed ? { role: "overlay" } : {})
-    : null;
-  const plainOverviewUrl = selected ? analysisImageUrl(analysisId, selected.file_id, selected.analyzed_at ?? 0) : null;
-  const stageSrc = tab === "overview" ? overviewUrl : pv.preview ? (showOverlay ? pv.preview.overlay_png : pv.preview.image_png) : null;
+  const overviewUrl = selected ? analysisImageUrl(analysisId, selected.file_id, 0) : null;
+  const stageSrc = tab === "overview" ? overviewUrl : (pv.preview?.image ?? null);
   const regionPreview = tab === "preview" || !selected?.analyzed;
-  const score: IhcScore | null | undefined = regionPreview && pv.preview ? pv.preview.summary : (result?.summary ?? selected?.ihc);
-  const hist = (regionPreview && pv.preview ? pv.preview.hist : result?.hist) ?? null;
+  // Parameters set for this image alone also decide how its stored cells are graded.
+  const scoring = useMemo(() => (draft ? (regionPreview ? draft : { ...draft, ...(selected?.override as Partial<IhcParams> | null) }) : null), [draft, regionPreview, selected?.override]);
+  const measured = regionPreview && pv.preview ? pv.preview : result;
+  const score = useMemo(() => (measured && scoring ? scoreIhc(measured, scoring) : null), [measured, scoring]) ?? selected?.ihc;
+  const previewScore = useMemo(() => (pv.preview && draft ? scoreIhc(pv.preview, draft) : null), [pv.preview, draft]);
+  const hist = (scoring && measured?.hists?.[scoring.compartment]) ?? null;
+
+  const compartment = scoring?.compartment ?? "nucleus";
+  useEffect(() => {
+    if (!selectedId || analyzedAt === null || tab !== "overview" || !showOverlay) return;
+    const ctrl = new AbortController();
+    void ihcCellMap(analysisId, selectedId, compartment, ctrl.signal)
+      .then((map) => setCellLayer({ fileId: selectedId, layer: mapLayer(map) }))
+      .catch(() => undefined);
+    return () => ctrl.abort();
+  }, [analysisId, selectedId, analyzedAt, compartment, tab, showOverlay]);
+  const previewLayer = useMemo(() => (pv.preview ? outlineLayer(pv.preview) : null), [pv.preview]);
+  // Tissue outline for the parameters being edited, or those set for this image alone.
+  const tissueParams = useMemo(() => {
+    if (!draft || !saved) return null;
+    const own = (selected?.override ?? {}) as Partial<IhcParams>;
+    return Object.fromEntries(IHC_TISSUE_KEYS.map((k) => [k, draft[k] === saved[k] ? (own[k] ?? draft[k]) : draft[k]])) as unknown as IhcTissueParams;
+  }, [draft, saved, selected?.override]);
+  const tissueKey = JSON.stringify(tissueParams);
+  useEffect(() => {
+    if (!selectedId || !tissueParams || tab !== "overview") return;
+    const ctrl = new AbortController();
+    setFindingTissue(true);
+    const handle = window.setTimeout(() => {
+      void ihcTissue(analysisId, selectedId, tissueParams, ctrl.signal)
+        .then((next) => setTissue({ fileId: selectedId, info: next }))
+        .catch(() => undefined)
+        .finally(() => !ctrl.signal.aborted && setFindingTissue(false));
+    }, 200);
+    return () => {
+      window.clearTimeout(handle);
+      ctrl.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analysisId, selectedId, tissueKey, tab]);
+  const tissueInfo = tissue?.fileId === selectedId ? tissue.info : null;
+  const tissueOutline = useMemo(() => (tissueInfo && (tissueInfo.found || tissueInfo.ink) ? tissueLayer(tissueInfo) : null), [tissueInfo]);
+  const autoTissueOd = tissueInfo?.auto ? tissueInfo.tissue_od : draft?.tissue_od === 0 ? pv.preview?.tissue_od : undefined;
+
+  // Colour adjustment: the one of the slide viewer, remembered per image. Display only.
+  const adjust = useMemo(() => (!selectedId ? null : colorEdit?.id === selectedId ? colorEdit.value : loadAdjust(selectedId)), [colorEdit, selectedId]);
+  const adjusted = Boolean(adjust && !isNeutral(adjust));
+  const pixels = usePixels(adjusted || colorOpen ? stageSrc : null);
+  const histogram = useMemo(() => (pixels ? new ImageHistogram(pixels.image, () => stageRef.current) : null), [pixels]);
+  const onView = useCallback(() => histogram?.notify(), [histogram]);
+  const changeAdjust = (value: ColorAdjust) => {
+    if (!selectedId) return;
+    setColorEdit({ id: selectedId, value });
+    saveAdjust(selectedId, value);
+  };
+
+  const layer = !showOverlay ? null : tab === "preview" ? previewLayer : analyzedAt !== null && cellLayer?.fileId === selectedId ? cellLayer.layer : null;
 
   function onOverviewTap(target: Element, e: React.PointerEvent) {
     if (!imageSizeUm) return;
@@ -363,6 +483,17 @@ export function IhcDetail() {
     await updateAnalysis(analysisId, { params: draft });
     await runAnalysis(analysisId);
     setTab("overview");
+    void load();
+  }
+
+  async function stop() {
+    setStopping(true);
+    try {
+      await stopAnalysis(analysisId);
+    } catch (err) {
+      setStopping(false);
+      setError(detailMessage(err, lang));
+    }
     void load();
   }
 
@@ -412,7 +543,7 @@ export function IhcDetail() {
 
   const toolbar = (
     <div className="flex flex-wrap items-center gap-1">
-      <button type="button" disabled={!selected?.analyzed} onClick={() => setTab("overview")} className={`${toolBtn(tab === "overview")} disabled:opacity-40`}>
+      <button type="button" onClick={() => setTab("overview")} className={toolBtn(tab === "overview")}>
         {L("全片", "Overview")}
       </button>
       <button type="button" onClick={() => setTab("preview")} className={toolBtn(tab === "preview")}>
@@ -421,6 +552,21 @@ export function IhcDetail() {
       <span className="mx-1 h-4 w-px bg-white/20" />
       <button type="button" onClick={() => setShowOverlay((v) => !v)} className={toolBtn(showOverlay)} aria-pressed={showOverlay}>
         {L("细胞分级", "Cell classes")}
+      </button>
+      {tab === "overview" && (
+        <button type="button" onClick={() => setShowTissue((v) => !v)} className={toolBtn(showTissue)} aria-pressed={showTissue} title={L("显示识别到的组织范围", "Show the detected tissue")}>
+          {L("组织范围", "Tissue")}
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => setColorOpen((v) => !v)}
+        className={toolBtn(colorOpen)}
+        aria-expanded={colorOpen}
+        title={L("调整显示颜色，不影响分析结果", "Adjust the displayed colours; results do not change")}
+      >
+        {t(lang, "colorAdjust")}
+        {adjusted && <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400 align-middle" title={L("已调整", "Adjusted")} />}
       </button>
       {showOverlay && (
         <span className="ml-1 inline-flex items-center gap-1.5 text-2xs">
@@ -464,6 +610,16 @@ export function IhcDetail() {
               <div className="mt-2 px-1">
                 <p className="flex items-center gap-1.5 text-xs text-[var(--accent)]">
                   <SpinnerGap size={12} className="animate-spin" /> {t(lang, "analyzing")} {Math.round((info?.progress ?? 0) * 100)}%
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    onClick={() => void stop()}
+                    title={L("停止分析；已完成的图像会保留结果", "Stop; images already finished keep their results")}
+                    className="ml-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--text-dim)] hover:bg-[var(--bg)] hover:text-[var(--danger)] disabled:opacity-50"
+                  >
+                    <Stop size={12} weight="fill" />
+                    {stopping ? L("正在停止…", "Stopping…") : L("停止", "Stop")}
+                  </button>
                 </p>
                 <div className="mt-1 h-1 overflow-hidden rounded-full bg-[var(--line)]">
                   <div className="h-full bg-[var(--accent)] transition-[width]" style={{ width: `${Math.max(3, (info?.progress ?? 0) * 100)}%` }} />
@@ -512,7 +668,7 @@ export function IhcDetail() {
         </Glass>
 
         {/* image */}
-        <main className="relative flex min-h-[460px] flex-col bg-[var(--well)]">
+        <main ref={stageRef} className="relative flex min-h-[460px] flex-col bg-[var(--well)]">
           {error && <p className="m-3 rounded-lg bg-black/60 p-2 text-sm text-[var(--danger)]">{error}</p>}
           {tab === "overview" && result?.error ? (
             <p className="m-auto max-w-md p-6 text-center text-sm text-white/70">
@@ -527,8 +683,47 @@ export function IhcDetail() {
               alt={selected?.name ?? ""}
               mediaLoading={tab === "preview" && pv.busy}
               onTap={tab === "overview" ? onOverviewTap : undefined}
+              onView={onView}
+              mediaOverlay={
+                <>
+                  {adjusted && adjust && pixels && <AdjustedImage pixels={pixels} adjust={adjust} />}
+                  {tab === "overview" && showTissue && tissueOutline && scoring && <CellCanvas layer={tissueOutline} scoring={scoring} />}
+                  {layer && scoring && <CellCanvas layer={layer} scoring={scoring} />}
+                </>
+              }
               toolbarExtra={toolbar}
-            />
+            >
+              {colorOpen && adjust && (
+                <div className="absolute left-3 top-3 max-h-[calc(100%-1.5rem)] w-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--bg-elev)] p-3 text-[var(--text)] shadow-xl">
+                  <p className="mb-2 flex items-center justify-between text-sm font-medium">
+                    {t(lang, "colorAdjust")}
+                    <button type="button" onClick={() => setColorOpen(false)} aria-label={L("关闭", "Close")} className="rounded-md p-1 text-[var(--text-dim)] hover:bg-[var(--bg)] hover:text-[var(--text)]">
+                      <X size={13} />
+                    </button>
+                  </p>
+                  <ColorAdjustPanel info={IMAGE_INFO} viewer={histogram} adjust={adjust} onChange={changeAdjust} />
+                  <p className="mt-1.5 text-2xs leading-4 text-[var(--text-dim)]">
+                    {L("细胞检测和评分始终使用原始颜色。设置与全片查看器共用。", "Cells are always detected and scored on the original colours. Shared with the slide viewer.")}
+                  </p>
+                </div>
+              )}
+            </ZoomStage>
+          )}
+          {tab === "overview" && showTissue && !result?.error && (tissueInfo || findingTissue) && (
+            <p className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1.5 rounded-md bg-black/60 px-2 py-1 text-2xs text-white/80">
+              {findingTissue ? <SpinnerGap size={11} className="animate-spin" /> : <span className="h-2 w-2 rounded-sm border-2" style={{ borderColor: TISSUE_COLOR }} />}
+              {!tissueInfo
+                ? L("正在识别组织…", "Finding the tissue…")
+                : tissueInfo.found
+                  ? `${L("组织", "Tissue")} ${tissueInfo.area_mm2 == null ? "" : `${fmt(tissueInfo.area_mm2, 2)} mm² · `}${L("阈值", "threshold")} ${fmt(tissueInfo.tissue_od, 3)} OD${tissueInfo.auto ? L("（自动）", " (auto)") : ""}`
+                  : L("未识别到组织，将分析整张图像", "No tissue found: the whole image will be analysed")}
+              {tissueInfo && tissueInfo.ink_area_mm2 > 0 && (
+                <>
+                  <span className="ml-1.5 h-2 w-2 rounded-sm" style={{ background: INK_COLOR }} />
+                  {L("已排除记号笔", "Pen left out")} {fmt(tissueInfo.ink_area_mm2, 2)} mm²
+                </>
+              )}
+            </p>
           )}
           {tab === "preview" && pv.preview && (
             <p className="pointer-events-none absolute bottom-2 left-2 rounded-md bg-black/60 px-2 py-1 font-mono text-2xs text-white/80">
@@ -596,6 +791,33 @@ export function IhcDetail() {
                   </p>
                 </div>
 
+                <p className="pt-1 text-sm font-medium">{L("组织识别", "Tissue detection")}</p>
+                <ParamNumber
+                  label={`${L("组织 OD 阈值", "Tissue OD threshold")}${draft.tissue_od === 0 && autoTissueOd ? ` · ${fmt(autoTissueOd, 3)}` : ""}`}
+                  value={draft.tissue_od}
+                  min={0}
+                  max={2}
+                  step={0.01}
+                  unit="OD"
+                  zeroLabel={L("自动", "auto")}
+                  onChange={(v) => set({ tissue_od: v })}
+                  hint={L("留空：按每张图像自动计算。调低可包含更浅的组织，全片图上的绿线会随之更新。", "Empty: set automatically for each image. Lower it to include paler tissue; the green outline on the overview follows.")}
+                />
+                <ParamNumber label={L("最小组织面积", "Min. tissue area")} value={draft.tissue_min_area_um2} min={0} step={1000} unit="µm²" onChange={(v) => set({ tissue_min_area_um2: v })} />
+                <ParamCheck label={L("排除记号笔（黑色）", "Leave out marker pen (black)")} checked={draft.exclude_ink} onChange={(v) => set({ exclude_ink: v })} />
+                {draft.exclude_ink && (
+                  <ParamNumber
+                    label={L("记号笔 OD 阈值", "Pen OD threshold")}
+                    value={draft.ink_od}
+                    min={0.1}
+                    max={2}
+                    step={0.05}
+                    unit="OD"
+                    onChange={(v) => set({ ink_od: v })}
+                    hint={L("全片图上的紫色斜纹是被排除的区域。调低可排除更淡的笔迹；如果误标了深染组织或褶皱，请调高。", "Purple stripes on the overview show what is left out. Lower it for fainter pen; raise it if dark tissue or folds are marked.")}
+                  />
+                )}
+
                 <p className="pt-1 text-sm font-medium">{L("细胞检测", "Cell detection")}</p>
                 <ParamSelect
                   label={L("检测通道", "Detection channel")}
@@ -633,8 +855,6 @@ export function IhcDetail() {
                   hint={L("0.5 µm/px ≈ 20× 物镜，与 QuPath 默认一致。", "0.5 µm/px ≈ 20× objective (QuPath default).")}
                 />
                 <Advanced onReset={() => setDraft((d) => (d ? { ...IHC_DEFAULTS, ...pickScoring(d) } : d))}>
-                  <ParamNumber label={L("组织 OD 阈值", "Tissue OD threshold")} value={draft.tissue_od} min={0.01} max={2} step={0.01} unit="OD" onChange={(v) => set({ tissue_od: v })} />
-                  <ParamNumber label={L("最小组织面积", "Min. tissue area")} value={draft.tissue_min_area_um2} min={0} step={1000} unit="µm²" onChange={(v) => set({ tissue_min_area_um2: v })} />
                   <ParamNumber label={L("背景半径", "Background radius")} value={draft.background_radius_um} min={0} max={100} step={1} unit="µm" onChange={(v) => set({ background_radius_um: v })} />
                   <ParamNumber label={L("平滑 σ", "Smoothing σ")} value={draft.smooth_sigma_um} min={0} max={10} step={0.25} unit="µm" onChange={(v) => set({ smooth_sigma_um: v })} />
                   <ParamSelect
@@ -685,7 +905,7 @@ export function IhcDetail() {
                 </div>
                 <PreviewBar
                   state={pv}
-                  summary={pv.preview ? `${pv.preview.summary.n_cells} · H ${fmt(pv.preview.summary.h_score, 0)} · ${pct(pv.preview.summary.positive_pct)}` : undefined}
+                  summary={previewScore ? `${previewScore.n_cells} · H ${fmt(previewScore.h_score, 0)} · ${pct(previewScore.positive_pct)}` : undefined}
                   busyAnalysis={busy}
                   canApplyImage={Boolean(selected)}
                   applyAllLabel={neverRun ? t(lang, "startAnalysisN") : t(lang, "applyAllAndRun")}
@@ -786,7 +1006,8 @@ export function IhcDetail() {
           onClose={() => setTilesOpen(false)}
           target={{ analysisId, fileId: selected.file_id }}
           fileIds={tilesAll ? null : [selected.file_id]}
-          overviewUrl={plainOverviewUrl}
+          colorIds={tilesAll ? files.map((f) => f.file_id) : [selected.file_id]}
+          overviewUrl={overviewUrl}
           imageSize={selected.width && selected.height ? [selected.width, selected.height] : null}
         />
       )}

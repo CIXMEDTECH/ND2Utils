@@ -4,7 +4,9 @@ import { SpinnerGap } from "@phosphor-icons/react";
 import { Modal } from "../Modal";
 import { useApp } from "../../store";
 import { detailMessage } from "../../lib/format";
-import { TILE_DEFAULTS, exportIhcTiles, planIhcTiles, type TileParams, type TilePlan, type TileTarget } from "../../lib/api";
+import { loadAdjust } from "../../lib/colorAdjust";
+import { colorMap } from "../../lib/imageAdjust";
+import { TILE_DEFAULTS, exportIhcTiles, planIhcTiles, type TileColors, type TileParams, type TilePlan, type TileTarget } from "../../lib/api";
 
 const STORE_KEY = "nd2utils.ihcTiles";
 const MAGS = [4, 10, 20, 40];
@@ -63,6 +65,7 @@ export function TileDialog({
   onClose,
   target,
   fileIds,
+  colorIds,
   overviewUrl,
   imageSize,
 }: {
@@ -71,6 +74,8 @@ export function TileDialog({
   target: TileTarget;
   /** Analysis only: subset of images to export (default all). */
   fileIds?: string[] | null;
+  /** Images whose saved colour adjustment can be drawn into the tiles. */
+  colorIds?: string[];
   overviewUrl?: string | null;
   imageSize?: [number, number] | null;
 }) {
@@ -85,6 +90,17 @@ export function TileDialog({
   const [exporting, setExporting] = useState(false);
   const set = <K extends keyof TileParams>(k: K, v: TileParams[K]) => setTiles((p) => ({ ...p, [k]: v }));
   const targetKey = JSON.stringify(target);
+  // Read when the dialog opens: the adjustment is changed beside the image, not here.
+  const colorKey = open ? (colorIds ?? []).join() : "";
+  const colors = useMemo(() => {
+    const out: TileColors = {};
+    for (const id of colorKey ? colorKey.split(",") : []) {
+      const map = colorMap(loadAdjust(id));
+      if (map) out[id] = map;
+    }
+    return Object.keys(out).length ? out : null;
+  }, [colorKey]);
+  const [withColors, setWithColors] = useState(true);
 
   useEffect(() => {
     if (!open) return;
@@ -113,7 +129,7 @@ export function TileDialog({
     setExporting(true);
     setError(null);
     try {
-      await exportIhcTiles(target, tiles, fileIds);
+      await exportIhcTiles(target, tiles, fileIds, withColors ? colors : null);
       onClose();
       navigate("/jobs");
     } catch (err) {
@@ -197,6 +213,12 @@ export function TileDialog({
             <label className="inline-flex items-center gap-1.5">
               <input type="checkbox" checked={tiles.overlay} onChange={(e) => set("overlay", e.target.checked)} />
               {L("叠加细胞分级", "Cell overlay")}
+            </label>
+          )}
+          {colors && (
+            <label className="inline-flex items-center gap-1.5" title={L("用于配图；测量染色请用原始颜色", "For figures; use the original colours to measure staining")}>
+              <input type="checkbox" checked={withColors} onChange={(e) => setWithColors(e.target.checked)} />
+              {L("应用调色", "Apply colour adjustment")}
             </label>
           )}
           <label className="inline-flex items-center gap-1.5">

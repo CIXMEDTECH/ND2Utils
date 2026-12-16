@@ -14,7 +14,7 @@ import {
   type ColorAdjust,
   type Levels,
 } from "../lib/colorAdjust";
-import type { SlideViewer } from "../lib/slide";
+import type { HistogramSource } from "../lib/imageAdjust";
 import type { SlideInfo } from "../lib/types";
 import { useApp } from "../store";
 
@@ -38,7 +38,7 @@ function useLabel(): Label {
 }
 
 /** Histogram of the visible area, refreshed shortly after the view stops moving. */
-function useVisibleHistogram(viewer: SlideViewer | null, full: number): ChannelHistogram | null {
+function useVisibleHistogram(viewer: HistogramSource | null, full: number): ChannelHistogram | null {
   const [hist, setHist] = useState<ChannelHistogram | null>(null);
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -290,8 +290,8 @@ export function ColorAdjustPanel({
   adjust,
   onChange,
 }: {
-  info: SlideInfo;
-  viewer: SlideViewer | null;
+  info: Pick<SlideInfo, "dtype" | "autoscale">;
+  viewer: HistogramSource | null;
   adjust: ColorAdjust;
   onChange: (next: ColorAdjust) => void;
 }) {

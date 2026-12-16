@@ -80,17 +80,21 @@ class Reader:
         self.last = None
         self.handle.close()
 
-    def region(self, level: int, channel: int, x: int, y: int, w: int, h: int) -> np.ndarray:
-        # The viewer requests channels separately. Decode each RGB tile just once.
-        key = (level, x, y, w, h)
-        if self.last is not None and self.last[0] == key:
-            return self.last[1][:, :, channel]
+    def rgb(self, level: int, x: int, y: int, w: int, h: int) -> np.ndarray:
+        """A region decoded once, all three colours (rows, cols, 3)."""
         scale = self.handle.level_downsamples[level]
         rgba = self.handle.read_region((round(x * scale), round(y * scale)), level, (w, h))
         bg = self.handle.properties.get(openslide.PROPERTY_NAME_BACKGROUND_COLOR, "ffffff")
         image = Image.new("RGB", (w, h), "#" + bg)
         image.paste(rgba, mask=rgba.getchannel("A"))
-        rgb = np.asarray(image)
+        return np.asarray(image)
+
+    def region(self, level: int, channel: int, x: int, y: int, w: int, h: int) -> np.ndarray:
+        # The viewer requests channels separately. Decode each RGB tile just once.
+        key = (level, x, y, w, h)
+        if self.last is not None and self.last[0] == key:
+            return self.last[1][:, :, channel]
+        rgb = self.rgb(level, x, y, w, h)
         if w * h <= 2048**2:
             self.last = (key, rgb)
         return rgb[:, :, channel]

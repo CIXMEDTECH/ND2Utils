@@ -106,7 +106,7 @@ def test_render_tile_counts_cells():
 def test_export_zip(tmp_path, monkeypatch):
     src = _src()
     monkeypatch.setattr(ihc_results, "open_source", lambda *a, **k: src)
-    monkeypatch.setattr(ihc_results, "_tissue", lambda *a, **k: ([240.0, 240.0, 240.0], _mask(src), 2.5))
+    monkeypatch.setattr(ihc_results, "_tissue", lambda *a, **k: ihc.Tissue(_mask(src), 2.5, [240.0, 240.0, 240.0], 0.1, True))
     items = [ihc_tiles.Item("f1", "slide one.svs", "/", {}, ihc.IhcParams())]
     p = ihc_tiles.TileParams.parse({"magnification": 20, "tile_w": 256, "tile_h": 256, "format": "jpg"})
     dest = tmp_path / "t.zip"
@@ -117,3 +117,22 @@ def test_export_zip(tmp_path, monkeypatch):
         jpgs = [x for x in names if x.endswith(".jpg")]
         assert len(jpgs) == n > 0
         assert len(zf.read("tiles.csv").decode("utf-8-sig").strip().splitlines()) == n + 1
+
+
+def test_color_adjustment_changes_the_picture_only():
+    src = _src()
+    p = ihc_tiles.TileParams.parse({"magnification": 20, "tile_w": 256, "tile_h": 256, "region": "all", "scale_bar": False})
+    pl = ihc_tiles.plan(src, p)
+    cells = {"x_um": np.array([pl.tiles[0].x0 * 0.25 + 5]), "y_um": np.array([pl.tiles[0].y0 * 0.25 + 5])}
+    args = (src, pl.tiles[0], pl, p, [240, 240, 240], cells, np.array([2]))
+    plain, _, counts = ihc_tiles.render_tile(*args)
+    neutral = ihc_tiles.ColorMap.parse({"levels": [[0, 255, 1]] * 3})
+    assert np.array_equal(ihc_tiles.render_tile(*args, neutral)[0], plain)
+    stretched = ihc_tiles.ColorMap.parse({"levels": [[51, 204, 2]] * 3, "saturation": 0})
+    rgb, _, same = ihc_tiles.render_tile(*args, stretched)
+    assert same == counts
+    v = np.clip((plain.astype(float) - 51) / 153, 0, 1) ** 0.5 @ (0.213, 0.715, 0.072)
+    assert np.abs(rgb - v[..., None] * 255).max() <= 1
+    for bad in ({"levels": [[0, 255, 1]]}, {"levels": [[0, 255, 0]] * 3}, {"levels": [[0, float("nan"), 1]] * 3}):
+        with pytest.raises(ValueError):
+            ihc_tiles.ColorMap.parse(bad)

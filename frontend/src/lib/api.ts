@@ -706,8 +706,12 @@ export interface IhcParams {
   stain_h: number[];
   stain_dab: number[];
   background: number[] | null;
+  /** OD sum above which a pixel is tissue; 0 = set automatically for each image. */
   tissue_od: number;
   tissue_min_area_um2: number;
+  /** Leave out black marker pen; `ink_od` = neutral OD above which a spot is pen. */
+  exclude_ink: boolean;
+  ink_od: number;
   detect_channel: IhcDetectChannel;
   detect_threshold: number;
   background_radius_um: number;
@@ -731,8 +735,10 @@ export const IHC_DEFAULTS: IhcParams = {
   stain_h: [0.65, 0.704, 0.286],
   stain_dab: [0.268, 0.57, 0.776],
   background: null,
-  tissue_od: 0.15,
+  tissue_od: 0,
   tissue_min_area_um2: 10000,
+  exclude_ink: true,
+  ink_od: 0.3,
   detect_channel: "auto",
   detect_threshold: 0.1,
   background_radius_um: 8,
@@ -749,6 +755,11 @@ export const IHC_DEFAULTS: IhcParams = {
   tile_px: 2048,
   um_per_px_override: null,
 };
+
+/** Parameters of a saved analysis. Those from before pen could be left out count everything. */
+export function savedIhcParams(params: unknown): IhcParams {
+  return { ...IHC_DEFAULTS, exclude_ink: false, ...(params as Partial<IhcParams>) };
+}
 
 /** Only re-score stored cells (no new detection): saved right away. */
 export const IHC_SCORING_KEYS = ["thresholds", "pixel_dab_threshold", "compartment", "tile_px"] as const;
@@ -787,7 +798,9 @@ export interface IhcResultView {
   error: string | null;
   analyzed_at?: number;
   summary?: IhcScore;
-  hist?: number[];
+  /** DAB OD histogram of the cells, per scoring compartment. */
+  hists?: Record<IhcCompartment, number[]>;
+  pixel_hist?: number[];
   needs_rerun?: boolean;
   n_detected?: number;
   image_um_per_px?: number;
@@ -795,6 +808,8 @@ export interface IhcResultView {
   height_um?: number;
   tissue_area_mm2?: number;
   background?: number[];
+  /** Tissue threshold used (missing in results from before it could be automatic). */
+  tissue_od?: number;
   params?: IhcParams;
 }
 
@@ -803,14 +818,55 @@ export interface IhcPreview {
   image_size_um: [number, number];
   view_um_per_px: number;
   background: number[];
-  overlay_png: string;
-  image_png: string;
-  summary: IhcScore;
-  hist: number[];
-  /** [x_um, y_um (relative to the region), class 0-3, DAB OD] */
-  cells: [number, number, number, number | null][];
+  /** Tissue threshold used. */
+  tissue_od: number;
+  width: number;
+  height: number;
+  image: string;
+  nuclei: IhcOutline;
+  outlines: IhcOutline;
+  /** Histogram bin of every cell per compartment (base64 uint16). */
+  bins: Record<IhcCompartment, string>;
+  hists: Record<IhcCompartment, number[]>;
+  pixel_hist: number[];
+  tissue_area_mm2: number;
   error: string | null;
 }
+
+/** Boundary pixels in reading order: gap to the previous pixel and cell number (base64 uint32). */
+export interface IhcOutline {
+  gaps: string;
+  cells: string;
+}
+
+/** Cells on the overview image: pixel index (base64 uint32) and histogram bin (base64 uint16),
+ * strongest staining last. */
+export interface IhcCellMap {
+  width: number;
+  height: number;
+  radius: number;
+  at: string;
+  bins: string;
+}
+
+/** Tissue found on the overview image; `gaps` = its outline as in IhcOutline. */
+export interface IhcTissue {
+  width: number;
+  height: number;
+  /** Threshold used, and whether it was set automatically. */
+  tissue_od: number;
+  auto: boolean;
+  /** False: nothing above the threshold, so the whole image is analysed. */
+  found: boolean;
+  area_mm2: number | null;
+  gaps: string;
+  /** Marker pen that was left out: its area and all of its pixels. */
+  ink_area_mm2: number;
+  ink: string;
+}
+
+export const IHC_TISSUE_KEYS = ["tissue_od", "tissue_min_area_um2", "exclude_ink", "ink_od"] as const;
+export type IhcTissueParams = Pick<IhcParams, (typeof IHC_TISSUE_KEYS)[number]>;
 
 export interface IhcGroupSummary {
   group: string;
@@ -1390,6 +1446,11 @@ export async function runAnalysis(id: string, fileIds?: string[]): Promise<{ que
   return json(await send(`/api/analyses/${id}/run`, "POST", { file_ids: fileIds ?? null }));
 }
 
+/** Stop a running analysis; images already finished keep their results. */
+export async function stopAnalysis(id: string): Promise<{ stopping: boolean }> {
+  return json(await send(`/api/analyses/${id}/stop`, "POST", {}));
+}
+
 export async function getAnalysisResult<T = CometResult>(id: string, fileId: string): Promise<T | null> {
   const res = await fetch(`/api/analyses/${id}/results/${fileId}`);
   if (res.status === 202) return null;
@@ -1585,6 +1646,15 @@ export async function exportAnalysis(id: string): Promise<{ id: string }> {
   return json(await send(`/api/analyses/${id}/export`, "POST"));
 }
 
+export async function ihcCellMap(id: string, fileId: string, compartment: IhcCompartment, signal?: AbortSignal): Promise<IhcCellMap> {
+  return json(await fetch(`/api/analyses/${id}/ihc/cell-map/${fileId}?compartment=${compartment}`, { signal }));
+}
+
+export async function ihcTissue(id: string, fileId: string, p: IhcTissueParams, signal?: AbortSignal): Promise<IhcTissue> {
+  const query = new URLSearchParams(IHC_TISSUE_KEYS.map((k) => [k, String(p[k])]));
+  return json(await fetch(`/api/analyses/${id}/ihc/tissue/${fileId}?${query}`, { signal }));
+}
+
 export async function ihcSummary(id: string): Promise<IhcSummary> {
   return json(await fetch(`/api/analyses/${id}/summary`));
 }
@@ -1598,10 +1668,13 @@ export async function planIhcTiles(target: TileTarget, tiles: TileParams, signal
   return json(await fetch(url, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), signal }));
 }
 
+/** Colour adjustment to draw into the exported tiles, per file id. */
+export type TileColors = Record<string, { levels: [number, number, number][]; saturation: number }>;
+
 /** Queues a ZIP export job; `fileIds` (analysis only) = subset of its images, default all. */
-export async function exportIhcTiles(target: TileTarget, tiles: TileParams, fileIds?: string[] | null): Promise<{ id: string }> {
-  if (target.analysisId) return json(await send(`/api/analyses/${target.analysisId}/ihc/tiles/export`, "POST", { file_ids: fileIds ?? null, tiles }));
-  return json(await send(`/api/files/${target.fileId}/ihc/tiles/export`, "POST", { tiles, params: target.params ?? null }));
+export async function exportIhcTiles(target: TileTarget, tiles: TileParams, fileIds?: string[] | null, colors: TileColors | null = null): Promise<{ id: string }> {
+  if (target.analysisId) return json(await send(`/api/analyses/${target.analysisId}/ihc/tiles/export`, "POST", { file_ids: fileIds ?? null, tiles, colors }));
+  return json(await send(`/api/files/${target.fileId}/ihc/tiles/export`, "POST", { tiles, params: target.params ?? null, colors }));
 }
 
 export function analysisImageUrl(

@@ -778,6 +778,21 @@ def read_region(
     return out
 
 
+def read_rgb(slide: Slide, level: int, x: int, y: int, w: int, h: int) -> np.ndarray:
+    """The first three channels of a rectangle as (rows, cols, 3). MIRAX regions are decoded once
+    instead of once per channel, which matters for regions too large for the reader's cache."""
+    if slide.mirax:
+        with slide.lock:
+            if slide._closed:
+                raise SlideError("Slide closed")
+            try:
+                return slide.mirax.rgb(level, x, y, w, h)
+            except openslide.OpenSlideError as exc:
+                slide.close()
+                raise SlideError(str(exc), "invalid_mrxs") from exc
+    return np.stack([read_region(slide, level, c, x, y, w, h) for c in range(3)], -1)
+
+
 # --- pyramid --------------------------------------------------------------------
 
 
