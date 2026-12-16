@@ -26,8 +26,9 @@ from typing import Any, Callable
 
 import numpy as np
 from scipy import ndimage as ndi
+from skimage.measure import find_contours
 
-from nd2utils import analyses, comet, ihc, ometiff, prepare, store
+from nd2utils import analyses, comet, ihc, ihc_regions, jsoncache, ometiff, prepare, store
 from nd2utils.config import settings
 
 log = logging.getLogger("nd2utils.ihc_results")
@@ -39,7 +40,8 @@ KEY_METRICS = (
 )
 CLASS_NAMES = ("Negative", "1+", "2+", "3+")
 MIN_CELLS = 500  # IKWG (Ki-67) / common practice: score at least 500 tumour cells
-PREVIEW_MAX_UM = 1000.0
+PREVIEW_MAX_UM = 2000.0
+PREVIEW_MAX_UM2 = 1.5e6  # about 1.2 s at 0.5 µm/px
 
 _BG_LOCK = threading.Lock()
 _BG: OrderedDict[tuple, ihc.Tissue] = OrderedDict()
@@ -165,6 +167,7 @@ def prepare_job(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any]) -> 
         "file_id": file_id,
         "file_rec": file_rec,
         "params_dict": analyses.file_params(rec, file_id).to_dict(),
+        "regions": read_regions(rec["id"], file_id),
         "name": file_rec.get("name"),
     }
 
@@ -195,7 +198,7 @@ def compute_job(data_dir_str: str, job: dict[str, Any]) -> dict[str, Any]:
     params = ihc.IhcParams.from_dict(job["params_dict"])
     try:
         src = open_source(job["file_id"], job["file_rec"], params)
-        return _store_cells(job, src, ihc.analyze(src, params))
+        return _store_cells(job, src, ihc.analyze(src, params, regions=job.get("regions")))
     except Exception as exc:
         log.warning("IHC analysis of %s failed: %s", job["file_id"], exc)
         return {"error": str(exc)}
@@ -207,7 +210,7 @@ def plan_job(data_dir_str: str, job: dict[str, Any]) -> ihc.Plan | dict[str, Any
     _use_data_dir(data_dir_str)
     params = ihc.IhcParams.from_dict(job["params_dict"])
     src = open_source(job["file_id"], job["file_rec"], params)
-    plan = ihc.plan_tiles(src, params)
+    plan = ihc.plan_tiles(src, params, regions=job.get("regions"))
     if len(plan.tiles) > 1:
         return plan
     return _store_cells(job, src, ihc.merge_tiles([ihc.run_tile(src, params, plan, t) for t in plan.tiles], plan, params))
@@ -304,8 +307,13 @@ def finish_job(analysis_id: str, job: dict[str, Any], res: dict[str, Any]) -> No
         "folder": file_rec.get("folder") or "",
         "params": job["params_dict"],
         "analyzed_at": time.time(),
+        "region_key": ihc_regions.key(job.get("regions") or []),
     })
-    analyses._write_result(analysis_id, file_id, res)  # noqa: SLF001
+    with _REGION_LOCK:
+        analyses._write_result(analysis_id, file_id, res)  # noqa: SLF001
+        regions = read_regions(analysis_id, file_id)
+        if regions:
+            _write_regions(analysis_id, file_id, regions, file_rec)
     for stale in analyses._dir(analysis_id).glob(f"{file_id}.ihc*.png"):  # noqa: SLF001
         stale.unlink(missing_ok=True)
 
@@ -315,13 +323,95 @@ def run_one(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any]) -> None
     finish_job(rec["id"], job, compute_job(str(settings.data_dir), job))
 
 
+# --- regions ---------------------------------------------------------------------------
+
+_REGION_LOCK = threading.RLock()
+
+
+def regions_path(analysis_id: str, file_id: str) -> Path:
+    return analyses._dir(analysis_id) / f"{file_id}.regions.json"  # noqa: SLF001
+
+
+def read_regions(analysis_id: str, file_id: str) -> list[ihc_regions.Region]:
+    return jsoncache.read(regions_path(analysis_id, file_id), dict).get("regions") or []
+
+
+def _write_regions(analysis_id: str, file_id: str, regions: list[ihc_regions.Region], file_rec: dict[str, Any]) -> None:
+    """Store the regions together with the histograms of the cells inside them."""
+    data: dict[str, Any] = {"regions": regions}
+    res = analyses.read_result(analysis_id, file_id)
+    cells = load_cells(analysis_id, file_id) if res and not res.get("error") else None
+    if res and cells:
+        keep = ihc_regions.inside(regions, cells["x_um"], cells["y_um"])
+        measured = res.get("region") if res.get("region_key") == ihc_regions.key(regions) else None
+        if measured:
+            area = measured["tissue_area_mm2"]
+        else:
+            params = ihc.IhcParams.from_dict(res.get("params"))
+            tissue = _tissue(file_id, open_source(file_id, file_rec, params, cache=True), params)
+            area = float((tissue.mask & ihc_regions.raster(regions, tissue.mask.shape, tissue.um)).sum()) * tissue.um**2 / 1e6
+        data["scored"] = {
+            "analyzed_at": res.get("analyzed_at"),
+            "hist": {c: ihc._hist(cells[c][keep]).tolist() for c in ihc.COMPARTMENTS},  # noqa: SLF001
+            "tissue_area_mm2": area,
+            # Pixels are not stored: their metrics need a run with these regions.
+            "pixel_hist": measured["pixel_hist"] if measured else None,
+        }
+    path = regions_path(analysis_id, file_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    jsoncache.write(path, data)
+
+
+def set_regions(rec: dict[str, Any], owner_id: str, file_id: str, raw: Any) -> list[ihc_regions.Region]:
+    """Replace the regions of an image and re-score it."""
+    file_rec = store.get_owned_file(file_id, owner_id)
+    if file_rec is None:
+        raise FileNotFoundError(file_id)
+    regions = ihc_regions.parse(raw)
+    with _REGION_LOCK:
+        if regions:
+            _write_regions(rec["id"], file_id, regions, file_rec)
+        else:
+            path = regions_path(rec["id"], file_id)
+            path.unlink(missing_ok=True)
+            jsoncache.forget(path)
+    return regions
+
+
+def read_scored(analysis_id: str, file_id: str) -> dict[str, Any] | None:
+    """Stored result, with the histograms and area of the regions drawn by hand, if any."""
+    res = analyses.read_result(analysis_id, file_id)
+    if res is None or res.get("error"):
+        return res
+    scored = jsoncache.read(regions_path(analysis_id, file_id), dict).get("scored")
+    if scored and scored.get("analyzed_at") == res.get("analyzed_at"):
+        res.update({k: scored[k] for k in ("hist", "tissue_area_mm2", "pixel_hist")})
+    return res
+
+
+def counted_cells(analysis_id: str, file_id: str) -> dict[str, np.ndarray] | None:
+    """Stored cells inside the regions drawn by hand (all cells without regions)."""
+    cells = load_cells(analysis_id, file_id)
+    regions = read_regions(analysis_id, file_id)
+    if not cells or not regions:
+        return cells
+    keep = ihc_regions.inside(regions, cells["x_um"], cells["y_um"])
+    return {k: v[keep] for k, v in cells.items()}
+
+
+def region_tissue(analysis_id: str | None, file_id: str, tissue: ihc.Tissue) -> np.ndarray:
+    """Tissue mask limited to the regions drawn by hand."""
+    region = ihc_regions.raster(read_regions(analysis_id, file_id), tissue.mask.shape, tissue.um) if analysis_id else None
+    return tissue.mask if region is None else tissue.mask & region
+
+
 def result_view(rec: dict[str, Any], file_id: str) -> dict[str, Any] | None:
     """Stored result for the UI, scored with the current parameters."""
-    res = analyses.read_result(rec["id"], file_id)
+    res = read_scored(rec["id"], file_id)
     if res is None:
         return None
     params = analyses.file_params(rec, file_id)
-    out = {k: v for k, v in res.items() if k not in ("hist", "pixel_hist")}
+    out = {k: v for k, v in res.items() if k not in ("hist", "pixel_hist", "region", "region_key")}
     if not res.get("error"):
         out["summary"] = image_score(res, params)
         # Histograms of every compartment: the browser re-scores while thresholds are dragged.
@@ -357,12 +447,15 @@ def _default_region(src: ihc.Source, mask: np.ndarray, ov_um: float, size_um: fl
     w_um, h_um = src.width * src.um_per_px, src.height * src.um_per_px
     if w_um <= size_um and h_um <= size_um:
         return [0.0, 0.0, w_um, h_um]
-    ys, xs = np.nonzero(mask)
-    if len(xs):
-        # Tissue pixel closest to the tissue centroid (always inside tissue, also for rings).
-        cx, cy = xs.mean(), ys.mean()
+    k = max(1, int(size_um / ov_um / 16))  # a sixteenth of the region is precise enough
+    coarse = mask[::k, ::k].astype(np.float32)
+    if coarse.any():
+        # Where tissue fills the region best, closest to the tissue centroid.
+        share = ndi.uniform_filter(coarse, max(1, round(size_um / ov_um / k)), mode="constant")
+        cy, cx = (v.mean() for v in np.nonzero(coarse))
+        ys, xs = np.nonzero(share >= 0.95 * share.max())
         i = int(np.argmin((xs - cx) ** 2 + (ys - cy) ** 2))
-        cx_um, cy_um = (xs[i] + 0.5) * ov_um, (ys[i] + 0.5) * ov_um
+        cx_um, cy_um = (xs[i] + 0.5) * k * ov_um, (ys[i] + 0.5) * k * ov_um
     else:
         cx_um, cy_um = w_um / 2, h_um / 2
     rw, rh = min(size_um, w_um), min(size_um, h_um)
@@ -372,38 +465,43 @@ def _default_region(src: ihc.Source, mask: np.ndarray, ov_um: float, size_um: fl
 
 
 def compute_preview(rec: dict[str, Any], file_id: str, file_rec: dict[str, Any], params: ihc.IhcParams,
-                    region: list[float] | None = None, cache: bool = True) -> dict[str, Any]:
+                    region: list[float] | None = None, cache: bool = True, image: bool = True) -> dict[str, Any]:
     """Detect cells in one region (µm: x, y, w, h; default ~500 µm around the tissue centre, or
-    the whole image if it is small): the image, cell outlines and per-cell values."""
+    the whole image if it is small): the image (unless the viewer has it), cell outlines and
+    per-cell values."""
     src = open_source(file_id, file_rec, params, cache=cache)
     if src.um_per_px <= 0:
         raise ValueError("IHC analysis needs a calibrated image (µm per pixel). Set µm/px in the parameters.")
     tissue = _tissue(file_id, src, params)
+    regions = read_regions(rec["id"], file_id)
     w_um, h_um = src.width * src.um_per_px, src.height * src.um_per_px
     if region and len(region) == 4:
         x, y, rw, rh = (float(v) for v in region)
         rw, rh = max(10.0, min(rw, PREVIEW_MAX_UM)), max(10.0, min(rh, PREVIEW_MAX_UM))
         x, y = float(np.clip(x, 0, max(0.0, w_um - rw))), float(np.clip(y, 0, max(0.0, h_um - rh)))
         reg = [x, y, min(rw, w_um), min(rh, h_um)]
+        if reg[2] * reg[3] > PREVIEW_MAX_UM2:
+            raise ValueError("The region is too large for a preview.")
     else:
-        reg = _default_region(src, tissue.mask, tissue.um, 500.0)
-    r = ihc.preview_region(src, params, *reg, tissue=tissue)
+        reg = _default_region(src, region_tissue(rec["id"], file_id, tissue), tissue.um, 500.0)
+    r = ihc.preview_region(src, params, *reg, tissue=tissue, regions=regions)
     nuclei = ihc.boundaries(r["nuclei"])
     cells = r["cells"]
     return {
-        "region_um": reg,
+        "region_um": r["region_um"],
         "image_size_um": [w_um, h_um],
         "view_um_per_px": r["um_per_px"],
         "background": tissue.background,
         "tissue_od": tissue.od,
         "width": r["rgb"].shape[1],
         "height": r["rgb"].shape[0],
-        "image": _jpeg_data_url(r["rgb"]),
+        "image": _jpeg_data_url(r["rgb"]) if image else "",
         # Outlines and measurements instead of a painted overlay: the browser colours the cells and
         # scores them, so thresholds and display options need no new request.
         "nuclei": _outline(r["nuclei"], nuclei),
         "outlines": _outline(r["labels"], ihc.boundaries(r["labels"]) & ~nuclei),
         "bins": {c: _b64(ihc.bins(cells[c]), "<u2") for c in ihc.COMPARTMENTS},
+        "cells": {k: _b64(cells[k], "<f4") for k in ihc.CELL_KEYS},
         "hists": {c: r["hist"][c].tolist() for c in ihc.COMPARTMENTS},
         "pixel_hist": r["pixel_hist"].tolist(),
         "tissue_area_mm2": r["tissue_px"] * r["um_per_px"] ** 2 / 1e6,
@@ -420,7 +518,7 @@ def summary(rec: dict[str, Any]) -> dict[str, Any]:
     images: list[dict[str, Any]] = []
     pooled: dict[str, list[float]] = {}
     for fid in rec["file_ids"]:
-        res = analyses.read_result(rec["id"], fid)
+        res = read_scored(rec["id"], fid)
         if not res or res.get("error"):
             continue
         params = analyses.file_params(rec, fid)
@@ -474,7 +572,7 @@ def overlay_rgb(rec: dict[str, Any], owner_id: str, file_id: str, max_side: int 
     """Whole-image overview with every counted cell as a dot coloured by class."""
     rgb, ov_um = _overview(rec, owner_id, file_id, max_side)
     rgb = rgb.copy()
-    cells = load_cells(rec["id"], file_id)
+    cells = counted_cells(rec["id"], file_id)
     if not cells or not ov_um or not len(cells["x_um"]):
         return rgb
     params = analyses.file_params(rec, file_id)
@@ -512,57 +610,63 @@ def image_png(rec: dict[str, Any], owner_id: str, file_id: str, overlay: bool = 
     return body
 
 
-def cell_map(rec: dict[str, Any], owner_id: str, file_id: str, compartment: str | None = None, max_side: int = 2048) -> dict[str, Any]:
-    """Cells of the whole image on the pixel grid of `image_png`, strongest staining last.
-
-    Cells that share a pixel are reduced to the strongest one (the one drawn on top), so a slide
-    with a million cells stays a small download and thresholds can be applied in the browser."""
+def cell_map(rec: dict[str, Any], owner_id: str, file_id: str, compartment: str | None = None) -> dict[str, Any]:
+    """Every counted cell: position (0 … 65535 across the image's longest side) and histogram bin.
+    Six bytes a cell, so thresholds and zooming need no further request."""
     file_rec = store.get_owned_file(file_id, owner_id)
     if file_rec is None:
         raise FileNotFoundError(file_id)
     params = analyses.file_params(rec, file_id)
     src = open_source(file_id, file_rec, params, cache=True)
-    scale = min(1.0, max_side / max(src.width, src.height))
-    w, h = max(1, round(src.width * scale)), max(1, round(src.height * scale))
-    ov_um = src.um_per_px / scale
-    out: dict[str, Any] = {"width": w, "height": h, "radius": 0, "at": "", "bins": ""}
-    cells = load_cells(rec["id"], file_id)
-    if not cells or not ov_um or not len(cells["x_um"]):
-        return out
+    step = max(src.width, src.height) * src.um_per_px / 65535
+    cells = counted_cells(rec["id"], file_id)
+    if not cells or not step:
+        return {"n": 0, "step_um": step, "x": "", "y": "", "bins": ""}
+    pos = {k: _b64(np.clip(np.round(cells[f"{k}_um"] / step), 0, 65535), "<u2") for k in ("x", "y")}
     b = ihc.bins(cells[compartment if compartment in ihc.COMPARTMENTS else params.compartment])
-    xs = np.clip((cells["x_um"] / ov_um).astype(np.int64), 0, w - 1)
-    ys = np.clip((cells["y_um"] / ov_um).astype(np.int64), 0, h - 1)
-    at, where = np.unique(ys * w + xs, return_inverse=True)
-    top = np.zeros(len(at), np.int64)
-    np.maximum.at(top, where, b)
-    order = np.argsort(top, kind="stable")
-    return {**out, "radius": _dot_radius(ov_um), "at": _b64(at[order], "<u4"), "bins": _b64(top[order], "<u2")}
+    return {"n": len(b), "step_um": step, **pos, "bins": _b64(b, "<u2")}
 
 
-def tissue_view(rec: dict[str, Any], owner_id: str, file_id: str, changes: dict[str, Any], max_side: int = 2048) -> dict[str, Any]:
-    """Outline of the tissue on the pixel grid of `image_png`, for the analysis parameters with
-    `changes` (settings being tried out)."""
+def _rings(mask: np.ndarray, um: float) -> dict[str, Any]:
+    """Outlines of a mask as closed polygons: number of points of each, and x, y of all points in
+    units of `step_um`. Outer outlines and holes alike (fill with the even-odd rule)."""
+    out: dict[str, Any] = {"sizes": [], "points": "", "step_um": um / 4}
+    if not mask.any() or um <= 0:
+        return out
+    rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+    y0, x0 = int(rows[0]), int(cols[0])
+    box = np.pad(mask[y0 : rows[-1] + 1, x0 : cols[-1] + 1], 1).astype(np.float32)
+    rings = []
+    for c in find_contours(box, 0.5):
+        c = c[:-1]  # the last point repeats the first
+        if len(c) >= 16:  # midpoints of pairs: half the points, and no stairs
+            c = (c[: len(c) // 2 * 2 : 2] + c[1 : len(c) // 2 * 2 : 2]) / 2
+        rings.append(c[:, ::-1] + (x0 - 0.5, y0 - 0.5))  # x, y with pixel (0, 0) covering 0 … 1
+    out["sizes"] = [len(c) for c in rings]
+    out["points"] = _b64(np.clip(np.round(np.concatenate(rings) * 4), 0, 65535), "<u2")
+    return out
+
+
+def tissue_view(rec: dict[str, Any], owner_id: str, file_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+    """Outlines of the tissue and of marker pen, for the analysis parameters with `changes`
+    (settings being tried out)."""
     file_rec = store.get_owned_file(file_id, owner_id)
     if file_rec is None:
         raise FileNotFoundError(file_id)
     params = ihc.IhcParams.from_dict({**analyses.file_params(rec, file_id).to_dict(), **changes})
     src = open_source(file_id, file_rec, params, cache=True)
     tissue = _tissue(file_id, src, params)
-    scale = min(1.0, max_side / max(src.width, src.height))
-    w, h = max(1, round(src.width * scale)), max(1, round(src.height * scale))
-    out: dict[str, Any] = {"width": w, "height": h, "tissue_od": tissue.od, "auto": params.tissue_od <= 0, "found": tissue.found,
-                           "area_mm2": float(tissue.mask.sum()) * tissue.um**2 / 1e6 if tissue.um else None, "gaps": "",
-                           "ink_area_mm2": tissue.ink_area_mm2, "ink": ""}
-    mh, mw = tissue.mask.shape
-    grid = np.ix_(((np.arange(h) + 0.5) * mh / h).astype(int), ((np.arange(w) + 0.5) * mw / w).astype(int))
-    if tissue.ink is not None:  # the whole area, not only its outline
-        out["ink"] = _b64(np.diff(np.flatnonzero(tissue.ink[grid]), prepend=0), "<u4")
-    if tissue.found:
-        line = ihc.boundaries(tissue.mask[grid].astype(np.uint8))
-        # A slide is shown much smaller than this grid: three pixels wide, or the line breaks up.
-        line = ndi.binary_dilation(line, structure=np.ones((3, 3), bool))
-        out["gaps"] = _b64(np.diff(np.flatnonzero(line), prepend=0), "<u4")
-    return out
+    nothing = np.zeros((1, 1), bool)
+    x, y, w, h = _default_region(src, region_tissue(rec["id"], file_id, tissue), tissue.um, 500.0)
+    return {
+        "width_um": src.width * src.um_per_px, "height_um": src.height * src.um_per_px,
+        "tissue_od": tissue.od, "auto": params.tissue_od <= 0, "found": tissue.found,
+        "area_mm2": float(tissue.mask.sum()) * tissue.um**2 / 1e6 if tissue.um else None,
+        "tissue": _rings(tissue.mask if tissue.found else nothing, tissue.um),
+        "ink_area_mm2": tissue.ink_area_mm2,
+        "ink": _rings(nothing if tissue.ink is None else tissue.ink, tissue.um),
+        "focus_um": [x, y, w, h],  # a first look at the cells
+    }
 
 
 def _dot_radius(ov_um: float) -> int:
@@ -571,7 +675,7 @@ def _dot_radius(ov_um: float) -> int:
 
 def cells_in_region(rec: dict[str, Any], file_id: str, x: float, y: float, w: float, h: float, limit: int = 50000) -> dict[str, Any]:
     """Cells inside a viewport (µm) for the slide viewer: [[x_um, y_um, class], ...]."""
-    cells = load_cells(rec["id"], file_id)
+    cells = counted_cells(rec["id"], file_id)
     if not cells:
         return {"cells": [], "total": 0, "truncated": False}
     params = analyses.file_params(rec, file_id)
@@ -598,6 +702,9 @@ limited to 0.02 - 0.15. The value used is in summary_images.csv (TissueOD).
 Black marker pen (exclude_ink): areas >= 0.02 mm2 whose neutral OD, 2 x min - max of the R, G and B
 OD, exceeds ink_od, with their blurred edge and a 40 um margin. They are neither tissue nor are
 cells in them counted (area: PenExcluded_mm2). Coloured pens are not recognised.
+On slides only cells whose centre lies in the detected tissue are counted (tissue_only); in single
+fields (up to 3 mm) every cell is. Regions drawn by hand (parameters.json, regions_um) limit all
+scores to, or exclude, the cells whose centre they contain (cells/*.csv, Counted).
 Cell detection (as in QuPath positive cell detection; Bankhead P et al. Sci Rep 2017;7:16878):
 nuclei on the haematoxylin OD (or OD sum for nuclear markers), background subtraction by
 morphological opening, Gaussian smoothing, threshold, distance-transform watershed; nucleus
@@ -664,7 +771,7 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
         zf.writestr("summary_groups.csv", _csv(grows))
         zf.writestr("summary_groups_pooled.csv", _csv(prow))
         for i, fid in enumerate(rec["file_ids"]):
-            res = analyses.read_result(rec["id"], fid)
+            res = read_scored(rec["id"], fid)
             if not res or res.get("error"):
                 continue
             params = analyses.file_params(rec, fid)
@@ -674,16 +781,18 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
             cells = load_cells(rec["id"], fid)
             if cells is not None:
                 cls = ihc.classify(cells[params.compartment], params.thresholds)
+                regions = read_regions(rec["id"], fid)
+                counted = ihc_regions.inside(regions, cells["x_um"], cells["y_um"]) if regions else np.ones(len(cls), bool)
                 keys = list(ihc.CELL_KEYS)
                 with zf.open(f"cells/{base}.csv", "w") as raw:
                     txt = io.TextIOWrapper(raw, encoding="utf-8", newline="")
                     txt.write("\ufeff")
                     w = csv.writer(txt)
-                    w.writerow(["Group", "FileName", "Cell", *[k if k in ("x_um", "y_um") or k.endswith("um2") else f"{k}_mean_OD" for k in keys], "Class"])
+                    w.writerow(["Group", "FileName", "Cell", *[k if k in ("x_um", "y_um") or k.endswith("um2") else f"{k}_mean_OD" for k in keys], "Class", "Counted"])
                     grp, name = groups_of.get(fid, "/"), res.get("name")
                     cols = [cells[k] for k in keys]
                     for j in range(len(cls)):
-                        w.writerow([grp, name, j + 1, *(_r(c[j], 4) for c in cols), CLASS_NAMES[cls[j]]])
+                        w.writerow([grp, name, j + 1, *(_r(c[j], 4) for c in cols), CLASS_NAMES[cls[j]], int(counted[j])])
                     txt.flush()
                     txt.detach()
             try:
@@ -696,6 +805,7 @@ def export_archive(rec: dict[str, Any], owner_id: str, dest: Path, progress=None
             if progress:
                 progress((i + 1) / total)
         zf.writestr("histograms.csv", _csv(hist_rows))
-        zf.writestr("parameters.json", json.dumps({"params": rec.get("params"), "overrides": rec.get("overrides"), "groups": groups_of},
+        zf.writestr("parameters.json", json.dumps({"params": rec.get("params"), "overrides": rec.get("overrides"), "groups": groups_of,
+                                                   "regions_um": {fid: r for fid in rec["file_ids"] if (r := read_regions(rec["id"], fid))}},
                                                   ensure_ascii=False, indent=2))
         zf.writestr("METHODS.txt", METHODS)

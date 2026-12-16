@@ -3,7 +3,7 @@ import pytest
 from scipy import ndimage as ndi
 from skimage import morphology
 
-from nd2utils import ihc
+from nd2utils import ihc, ihc_regions
 
 H = np.array([0.650, 0.704, 0.286])
 D = np.array([0.268, 0.570, 0.776])
@@ -171,6 +171,79 @@ def test_cells_under_pen_are_not_counted():
 def test_saved_analyses_keep_counting_everything():
     new = ihc.IhcParams().to_dict()
     assert new["exclude_ink"] and ihc.IhcParams.from_dict({}).exclude_ink and ihc.IhcParams.from_dict({"tissue_od": 0.1}).exclude_ink
-    old = {k: v for k, v in new.items() if k not in ("exclude_ink", "ink_od")}
-    assert not ihc.IhcParams.from_dict(old).exclude_ink
-    assert ihc.IhcParams.from_dict({**old, "exclude_ink": True}).exclude_ink
+    old = {k: v for k, v in new.items() if k not in ("exclude_ink", "ink_od", "tissue_only")}
+    assert not ihc.IhcParams.from_dict(old).exclude_ink and not ihc.IhcParams.from_dict(old).tissue_only
+    newer = ihc.IhcParams.from_dict({**old, "exclude_ink": True, "ink_od": 0.4})
+    assert newer.exclude_ink and newer.ink_od == 0.4 and not newer.tissue_only
+    assert new["tissue_only"] and ihc.IhcParams.from_dict(new).tissue_only
+
+
+def _nuclei(size, um, tissue, debris, seed=0):
+    """Slide with nuclei in a tissue rectangle and single dark specks on the glass."""
+    od = np.zeros((size, size, 3), np.float32)
+    yy, xx = np.mgrid[-5:6, -5:6]
+    disk = yy**2 + xx**2 < 25
+    rows, cols = tissue
+    od[rows, cols] = 0.08 * H
+    rng = np.random.default_rng(seed)
+    for y in range(rows.start + 15, rows.stop - 15, 24):
+        for x in range(cols.start + 15, cols.stop - 15, 24):
+            od[y - 5 : y + 6, x - 5 : x + 6][disk] = 0.4 * H + rng.choice([0, 0.4, 0.8]) * D
+    for y, x in debris:
+        od[y - 5 : y + 6, x - 5 : x + 6][disk] = 0.5 * H + 0.5 * D
+    rgb = (245 * 10**-od + rng.normal(0, 1.5, od.shape)).clip(1, 255).astype(np.uint8)
+    return ihc.array_source(list(np.moveaxis(rgb, -1, 0)), um)
+
+
+def test_only_cells_inside_the_outline_count():
+    debris = [(y, x) for y in range(1300, 1700, 60) for x in range(200, 1700, 60)]
+    src = _nuclei(3200, 1.0, np.s_[300:1200, 300:1500], debris)
+    p = ihc.IhcParams(analysis_um_per_px=1.0)
+    res, everything = ihc.analyze(src, p), ihc.analyze(src, ihc.IhcParams(analysis_um_per_px=1.0, tissue_only=False))
+    assert len(res["cells"]["x_um"]) > 1500 and res["cells"]["y_um"].max() < 1215
+    assert len(everything["cells"]["x_um"]) - len(res["cells"]["x_um"]) == pytest.approx(len(debris), abs=5)
+    # A single field has no such rule: loose cells are what it shows.
+    field = _nuclei(1800, 1.0, np.s_[300:1200, 300:1500], debris)
+    assert ihc.analyze(field, p)["cells"]["y_um"].max() > 1600
+
+
+def test_region_view_equals_the_analysis():
+    """What is checked by eye is what was counted: same cells, same values, up to the edge."""
+    src = _nuclei(3200, 1.0, np.s_[300:1200, 300:1500], [(1250, 700)])
+    p = ihc.IhcParams(analysis_um_per_px=1.0, tile_px=700)
+    res = ihc.analyze(src, p)["cells"]
+    x, y, w, h = 640.0, 590.0, 333.0, 250.0  # across tile borders
+    view = ihc.preview_region(src, p, x, y, w, h)
+    sel = (res["x_um"] >= x) & (res["x_um"] < x + w) & (res["y_um"] >= y) & (res["y_um"] < y + h)
+    a = np.column_stack([res[k][sel] for k in ihc.CELL_KEYS])
+    b = np.column_stack([view["cells"][k] for k in ihc.CELL_KEYS])
+    assert view["labels"].shape == (250, 333) and view["region_um"] == [x, y, w, h]
+    assert abs(len(a) - len(b)) <= 2  # centres right on the border
+    for row in b[(b[:, 0] > x + 2) & (b[:, 0] < x + w - 2) & (b[:, 1] > y + 2) & (b[:, 1] < y + h - 2)]:
+        assert np.allclose(a[np.abs(a[:, :2] - row[:2]).sum(1).argmin()], row, atol=1e-3, equal_nan=True)
+
+
+def test_pixels_do_not_depend_on_the_tile():
+    """Resampled as one image: a cell at the threshold is the same in every tile and view."""
+    rgb = np.random.default_rng(1).integers(0, 255, (900, 1100, 3), np.uint8)
+    src = ihc.array_source(list(np.moveaxis(rgb, -1, 0)), 0.2738)
+    scale = 0.2738 / 0.5
+    whole = src.grid(0, 0, 500, 400, scale).astype(int)
+    for x, y, w, h in ((37, 51, 120, 90), (301, 222, 64, 133)):
+        assert np.abs(src.grid(x, y, w, h, scale) - whole[y : y + h, x : x + w]).max() <= 1
+    assert not src.grid(-40, -40, 30, 30, scale).any()  # outside the image
+
+
+def test_regions_select_cells_and_pixels():
+    square = lambda kind, x, y, s: {"kind": kind, "points": [[x, y], [x + s, y], [x + s, y + s], [x, y + s]]}
+    regions = ihc_regions.parse([square("include", 100, 100, 100), square("exclude", 150, 150, 100)])
+    x, y = np.array([50, 120, 180, 220]), np.array([50, 120, 180, 220])
+    assert ihc_regions.inside(regions, x, y).tolist() == [False, True, False, False]
+    assert ihc_regions.inside(regions[1:], x, y).tolist() == [True, True, False, False]
+    mask = ihc_regions.raster(regions, (300, 300), 1.0)
+    assert mask.sum() == pytest.approx(100**2 - 50**2, rel=0.03) and mask[120, 120] and not mask[180, 180]
+    assert ihc_regions.raster([], (300, 300), 1.0) is None and ihc_regions.key([]) == ""
+    for bad in (None, [{"kind": "x", "points": [[0, 0]] * 3}], [square("include", 0, 0, 1) | {"points": [[0, 0], [1, 1]]}],
+                [{"kind": "include", "points": [[0, 0], [1, float("nan")], [2, 2]]}]):
+        with pytest.raises(ValueError):
+            ihc_regions.parse(bad)

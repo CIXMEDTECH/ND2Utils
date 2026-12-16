@@ -712,6 +712,8 @@ export interface IhcParams {
   /** Leave out black marker pen; `ink_od` = neutral OD above which a spot is pen. */
   exclude_ink: boolean;
   ink_od: number;
+  /** Slides: count only cells inside the tissue outline. */
+  tissue_only: boolean;
   detect_channel: IhcDetectChannel;
   detect_threshold: number;
   background_radius_um: number;
@@ -739,6 +741,7 @@ export const IHC_DEFAULTS: IhcParams = {
   tissue_min_area_um2: 10000,
   exclude_ink: true,
   ink_od: 0.3,
+  tissue_only: true,
   detect_channel: "auto",
   detect_threshold: 0.1,
   background_radius_um: 8,
@@ -756,9 +759,9 @@ export const IHC_DEFAULTS: IhcParams = {
   um_per_px_override: null,
 };
 
-/** Parameters of a saved analysis. Those from before pen could be left out count everything. */
+/** Parameters of a saved analysis; settings it does not know yet are off. */
 export function savedIhcParams(params: unknown): IhcParams {
-  return { ...IHC_DEFAULTS, exclude_ink: false, ...(params as Partial<IhcParams>) };
+  return { ...IHC_DEFAULTS, exclude_ink: false, tissue_only: false, ...(params as Partial<IhcParams>) };
 }
 
 /** Only re-score stored cells (no new detection): saved right away. */
@@ -813,6 +816,8 @@ export interface IhcResultView {
   params?: IhcParams;
 }
 
+export type IhcCellKey = "x_um" | "y_um" | "nucleus_area_um2" | "cell_area_um2" | "hematoxylin" | IhcCompartment;
+
 export interface IhcPreview {
   region_um: [number, number, number, number];
   image_size_um: [number, number];
@@ -827,6 +832,8 @@ export interface IhcPreview {
   outlines: IhcOutline;
   /** Histogram bin of every cell per compartment (base64 uint16). */
   bins: Record<IhcCompartment, string>;
+  /** Measurements of every cell (base64 float32). */
+  cells: Record<IhcCellKey, string>;
   hists: Record<IhcCompartment, number[]>;
   pixel_hist: number[];
   tissue_area_mm2: number;
@@ -839,30 +846,44 @@ export interface IhcOutline {
   cells: string;
 }
 
-/** Cells on the overview image: pixel index (base64 uint32) and histogram bin (base64 uint16),
- * strongest staining last. */
+/** Every counted cell: x, y in units of `step_um` and histogram bin (base64 uint16 each). */
 export interface IhcCellMap {
-  width: number;
-  height: number;
-  radius: number;
-  at: string;
+  n: number;
+  step_um: number;
+  x: string;
+  y: string;
   bins: string;
 }
 
-/** Tissue found on the overview image; `gaps` = its outline as in IhcOutline. */
+/** Closed polygons: points of each, and x, y of all points in units of `step_um` (base64 uint16). */
+export interface IhcRings {
+  sizes: number[];
+  points: string;
+  step_um: number;
+}
+
+/** Tissue and marker pen found on the overview. */
 export interface IhcTissue {
-  width: number;
-  height: number;
+  width_um: number;
+  height_um: number;
   /** Threshold used, and whether it was set automatically. */
   tissue_od: number;
   auto: boolean;
   /** False: nothing above the threshold, so the whole image is analysed. */
   found: boolean;
   area_mm2: number | null;
-  gaps: string;
-  /** Marker pen that was left out: its area and all of its pixels. */
+  tissue: IhcRings;
   ink_area_mm2: number;
-  ink: string;
+  ink: IhcRings;
+  /** x, y, w, h around the middle of the tissue: a first look at the cells. */
+  focus_um: [number, number, number, number];
+}
+
+/** Drawn by hand, in µm: analyse only here, or leave this out. */
+export interface IhcRegion {
+  id: string;
+  kind: "include" | "exclude";
+  points: [number, number][];
 }
 
 export const IHC_TISSUE_KEYS = ["tissue_od", "tissue_min_area_um2", "exclude_ink", "ink_od"] as const;
@@ -1248,6 +1269,8 @@ export interface AnalysisFile {
   width: number | null;
   height: number | null;
   channels: ChannelBrief[];
+  /** Has a tile pyramid: shown in the slide viewer. */
+  is_slide?: boolean;
   override: Record<string, unknown> | null;
   analyzed?: boolean;
   error?: string | null;
@@ -1478,6 +1501,8 @@ export async function patchAnalysisResult(
     deleted?: number[];
     params?: Record<string, unknown>;
     reset_params?: boolean;
+    /** False: store the parameters without analysing the image again. */
+    run?: boolean;
     marks?: Record<string, "positive" | "negative" | "excluded">;
     edu_deleted?: number[];
     lines?: ColocLine[];
@@ -1653,6 +1678,14 @@ export async function ihcCellMap(id: string, fileId: string, compartment: IhcCom
 export async function ihcTissue(id: string, fileId: string, p: IhcTissueParams, signal?: AbortSignal): Promise<IhcTissue> {
   const query = new URLSearchParams(IHC_TISSUE_KEYS.map((k) => [k, String(p[k])]));
   return json(await fetch(`/api/analyses/${id}/ihc/tissue/${fileId}?${query}`, { signal }));
+}
+
+export async function ihcRegions(id: string, fileId: string): Promise<IhcRegion[]> {
+  return (await json<{ regions: IhcRegion[] }>(await fetch(`/api/analyses/${id}/ihc/regions/${fileId}`))).regions;
+}
+
+export async function setIhcRegions(id: string, fileId: string, regions: IhcRegion[]): Promise<IhcRegion[]> {
+  return (await json<{ regions: IhcRegion[] }>(await send(`/api/analyses/${id}/ihc/regions/${fileId}`, "PUT", { regions }))).regions;
 }
 
 export async function ihcSummary(id: string): Promise<IhcSummary> {

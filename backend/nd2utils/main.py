@@ -2465,6 +2465,7 @@ class ResultPatch(BaseModel):
     # Per-image parameters (re-analyses that image); null removes the override.
     params: dict[str, Any] | None = None
     reset_params: bool = False
+    run: bool = True  # False: only store them
 
 
 class ColocFigureBody(BaseModel):
@@ -2563,6 +2564,7 @@ def _analysis_view(rec: dict[str, Any], owner_id: str, full: bool) -> dict[str, 
             "width": f.get("width"),
             "height": f.get("height"),
             "channels": f.get("channels") or [],
+            "is_slide": prepare.is_slide(f),
             "override": (rec.get("overrides") or {}).get(fid),
         }
         if is_edu:
@@ -2737,7 +2739,7 @@ def api_patch_result(analysis_id: str, file_id: str, body: ResultPatch, owner_id
             raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
     if body.params is not None or body.reset_params:
         analyses.set_override(analysis_id, owner_id, file_id, None if body.reset_params else body.params)
-        out["queued"] = analyses.run(analysis_id, owner_id, [file_id])
+        out["queued"] = analyses.run(analysis_id, owner_id, [file_id]) if body.run else 0
     return out
 
 
@@ -2946,7 +2948,7 @@ def api_ihc_cells(
 
 @app.get("/api/analyses/{analysis_id}/ihc/cell-map/{file_id}")
 def api_ihc_cell_map(analysis_id: str, file_id: str, owner_id: Owner, request: Request, compartment: str | None = None) -> Response:
-    """Cells on the overview image with their staining, coloured by class in the browser."""
+    """Position and staining of every counted cell, coloured by class in the browser."""
     rec = _need_ihc(analysis_id, owner_id)
     if file_id not in rec["file_ids"]:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
@@ -2966,7 +2968,7 @@ def api_ihc_tissue(
     tissue_od: float | None = None, tissue_min_area_um2: float | None = None,
     exclude_ink: bool | None = None, ink_od: float | None = None,
 ) -> Response:
-    """Detected tissue and marker pen on the overview image, also for settings not saved yet."""
+    """Outlines of the detected tissue and marker pen, also for settings not saved yet."""
     rec = _need_ihc(analysis_id, owner_id)
     if file_id not in rec["file_ids"]:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
@@ -2980,6 +2982,35 @@ def api_ihc_tissue(
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"code": "unreadable", "message": str(exc)}) from exc
+
+
+class IhcRegionsBody(BaseModel):
+    regions: list[dict[str, Any]]
+
+
+@app.get("/api/analyses/{analysis_id}/ihc/regions/{file_id}")
+def api_ihc_regions(analysis_id: str, file_id: str, owner_id: Owner) -> dict[str, Any]:
+    """Regions drawn by hand: polygons in um to analyse ("include") or leave out ("exclude")."""
+    from nd2utils import ihc_results
+
+    _need_ihc(analysis_id, owner_id)
+    _need_analysis_file(analysis_id, file_id, owner_id)
+    return {"regions": ihc_results.read_regions(analysis_id, file_id)}
+
+
+@app.put("/api/analyses/{analysis_id}/ihc/regions/{file_id}")
+def api_set_ihc_regions(analysis_id: str, file_id: str, body: IhcRegionsBody, owner_id: Owner) -> dict[str, Any]:
+    """Replace the regions of an image; stored cells are re-scored at once."""
+    from nd2utils import ihc_results
+
+    rec = _need_ihc(analysis_id, owner_id)
+    _need_analysis_file(analysis_id, file_id, owner_id)
+    try:
+        return {"regions": ihc_results.set_regions(rec, owner_id, file_id, body.regions)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
 
 
 class IhcTilesPlanBody(BaseModel):
@@ -3016,12 +3047,13 @@ def _tile_colors(raw: dict[str, Any] | None, file_id: str) -> dict[str, Any] | N
         raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": f"Invalid colour adjustment: {exc}"}) from exc
 
 
-def _ihc_tile_plan(file_id: str, file_rec: dict[str, Any], params: Any, tiles: Any) -> dict[str, Any]:
+def _ihc_tile_plan(file_id: str, file_rec: dict[str, Any], params: Any, tiles: Any, analysis_id: str | None = None) -> dict[str, Any]:
     from nd2utils import ihc_results, ihc_tiles
 
     try:
         src = ihc_results.open_source(file_id, file_rec, params, cache=True)
-        return ihc_tiles.plan_view(src, tiles, ihc_results._tissue(file_id, src, params).mask)
+        tissue = ihc_results._tissue(file_id, src, params)
+        return ihc_tiles.plan_view(src, tiles, ihc_results.region_tissue(analysis_id, file_id, tissue))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
     except ValueError as exc:
@@ -3058,7 +3090,7 @@ def api_ihc_tiles_plan(analysis_id: str, body: IhcTilesPlanBody, owner_id: Owner
     file_id = body.file_id or (rec["file_ids"][0] if rec["file_ids"] else "")
     if file_id not in rec["file_ids"]:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not in this analysis."})
-    return _ihc_tile_plan(file_id, _need(file_id, owner_id), analyses.file_params(rec, file_id), _tile_params(body.tiles))
+    return _ihc_tile_plan(file_id, _need(file_id, owner_id), analyses.file_params(rec, file_id), _tile_params(body.tiles), analysis_id)
 
 
 @app.post("/api/analyses/{analysis_id}/ihc/tiles/export")

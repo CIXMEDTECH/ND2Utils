@@ -460,6 +460,8 @@ export class SlideViewer {
   private resizeObserver: ResizeObserver;
   scaleBar = true;
   selection: Rect | null = null;
+  /** Draws over the slide with every frame, in CSS pixels of the stage. */
+  paint: ((ctx: CanvasRenderingContext2D, view: ViewState) => void) | null = null;
   onError: ((err: unknown) => void) | null = null;
   readonly mode: RenderMode;
   /** Server-rendered tiles by `${tile}|${display}`; `latest` remembers each tile's newest one,
@@ -1207,6 +1209,11 @@ export class SlideViewer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.overlay.width, this.overlay.height);
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (this.paint) {
+      ctx.save();
+      this.paint(ctx, this.state());
+      ctx.restore();
+    }
     if (this.selection) {
       const a = this.imageToScreen(this.selection.x, this.selection.y);
       const b = this.imageToScreen(this.selection.x + this.selection.w, this.selection.y + this.selection.h);

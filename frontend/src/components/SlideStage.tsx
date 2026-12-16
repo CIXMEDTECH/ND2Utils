@@ -9,7 +9,7 @@ import { readPref } from "../lib/storage";
 import type { SlideInfo } from "../lib/types";
 import { useApp } from "../store";
 
-export type SlideTool = "pan" | "select";
+export type SlideTool = "pan" | "select" | "lasso";
 
 export interface SlideCursor {
   x: number;
@@ -104,6 +104,8 @@ export function SlideStage({
   tool = "pan",
   selection = null,
   onSelection,
+  onLasso,
+  onTap,
   onViewer,
   onView,
   onCursor,
@@ -119,6 +121,10 @@ export function SlideStage({
   selection?: Rect | null;
   /** `done` is true when the drag ends. */
   onSelection?: (rect: Rect | null, done: boolean) => void;
+  /** Freehand outline in image pixels while tool is "lasso"; `done` when the drag ends. */
+  onLasso?: (points: [number, number][], done: boolean) => void;
+  /** A press without movement, in image pixels. */
+  onTap?: (x: number, y: number) => void;
   onViewer?: (viewer: SlideViewer | null) => void;
   onView?: (state: ViewState) => void;
   onCursor?: (cursor: SlideCursor | null) => void;
@@ -134,8 +140,9 @@ export function SlideStage({
   const [viewer, setViewer] = useState<SlideViewer | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
-  const callbacks = useRef({ onSelection, onViewer, onView, onCursor });
-  callbacks.current = { onSelection, onViewer, onView, onCursor };
+  const callbacks = useRef({ onSelection, onLasso, onTap, onViewer, onView, onCursor });
+  callbacks.current = { onSelection, onLasso, onTap, onViewer, onView, onCursor };
+  const pressed = useRef<{ x: number; y: number } | null>(null);
 
   useLayoutEffect(() => {
     const host = hostRef.current;
@@ -181,6 +188,7 @@ export function SlideStage({
   const gesture = useRef<
     | { kind: "pan"; x: number; y: number }
     | { kind: "select"; x0: number; y0: number; rect: Rect | null }
+    | { kind: "lasso"; x: number; y: number; points: [number, number][] }
     | { kind: "pinch"; dist: number; mx: number; my: number }
     | null
   >(null);
@@ -227,12 +235,16 @@ export function SlideStage({
     event.currentTarget.focus({ preventScroll: true });
     const p = local(event);
     pointers.current.set(event.pointerId, p);
+    pressed.current = pointers.current.size === 1 ? p : null;
     if (pointers.current.size === 2) {
       const [a, b] = [...pointers.current.values()];
       gesture.current = { kind: "pinch", dist: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
       return;
     }
-    if ((tool === "select" || event.shiftKey) && callbacks.current.onSelection) {
+    if (tool === "lasso" && callbacks.current.onLasso) {
+      const img = viewer.screenToImage(p.x, p.y);
+      gesture.current = { kind: "lasso", x: p.x, y: p.y, points: [[img.x, img.y]] };
+    } else if ((tool === "select" || event.shiftKey) && callbacks.current.onSelection) {
       const img = viewer.screenToImage(p.x, p.y);
       gesture.current = { kind: "select", x0: img.x, y0: img.y, rect: null };
       callbacks.current.onSelection(null, false);
@@ -262,6 +274,13 @@ export function SlideStage({
     } else if (g.kind === "pan") {
       viewer.panBy(p.x - g.x, p.y - g.y);
       gesture.current = { kind: "pan", x: p.x, y: p.y };
+    } else if (g.kind === "lasso") {
+      if (Math.hypot(p.x - g.x, p.y - g.y) < 3) return;
+      const img = viewer.screenToImage(p.x, p.y);
+      g.x = p.x;
+      g.y = p.y;
+      g.points.push([Math.min(info.width, Math.max(0, img.x)), Math.min(info.height, Math.max(0, img.y))]);
+      callbacks.current.onLasso?.(g.points, false);
     } else if (g.kind === "select") {
       const img = viewer.screenToImage(p.x, p.y);
       const x = Math.max(0, Math.min(g.x0, img.x));
@@ -276,6 +295,14 @@ export function SlideStage({
   function onPointerUp(event: React.PointerEvent<HTMLDivElement>) {
     pointers.current.delete(event.pointerId);
     const g = gesture.current;
+    const from = pressed.current;
+    pressed.current = null;
+    const at = local(event);
+    if (g?.kind === "lasso") callbacks.current.onLasso?.(g.points, true);
+    else if (g?.kind === "pan" && viewer && from && event.type === "pointerup" && Math.hypot(at.x - from.x, at.y - from.y) < 4) {
+      const img = viewer.screenToImage(at.x, at.y);
+      callbacks.current.onTap?.(img.x, img.y);
+    }
     if (g?.kind === "select" && viewer) {
       // A click (or a tiny drag) clears the region instead of leaving a speck.
       const scale = viewer.state().scale;
@@ -320,7 +347,7 @@ export function SlideStage({
       role="application"
       aria-label={t(lang, "slideShortcuts")}
       className={`relative min-h-0 flex-1 touch-none select-none overflow-hidden bg-[#050607] outline-none ${
-        tool === "select" ? "cursor-crosshair" : panning ? "cursor-grabbing" : "cursor-grab"
+        tool !== "pan" ? "cursor-crosshair" : panning ? "cursor-grabbing" : "cursor-grab"
       }`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

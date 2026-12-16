@@ -412,7 +412,7 @@ def export(items: list[Item], p: TileParams, dest: Path, progress: Callable[[flo
         try:
             src = ihc_results.open_source(it.file_id, it.file_rec, it.params)
             tissue = ihc_results._tissue(it.file_id, src, it.params)
-            planned.append((it, src, tissue.background, plan(src, p, tissue.mask)))
+            planned.append((it, src, tissue.background, plan(src, p, ihc_results.region_tissue(it.analysis_id, it.file_id, tissue))))
         except JobCancelled:
             raise
         except Exception as exc:
@@ -435,7 +435,7 @@ def export(items: list[Item], p: TileParams, dest: Path, progress: Callable[[flo
             folder = f"{i + 1:03d}_{ihc_results._safe(it.name)}"
             cells = cls = None
             if it.analysis_id and src.um_per_px > 0:
-                cells = ihc_results.load_cells(it.analysis_id, it.file_id)
+                cells = ihc_results.counted_cells(it.analysis_id, it.file_id)
                 if cells is not None and len(cells["x_um"]):
                     cls = ihc.classify(cells[it.params.compartment], it.params.thresholds)
                 else:

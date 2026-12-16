@@ -28,6 +28,8 @@ import numpy as np
 from scipy import ndimage as ndi
 from skimage import filters, morphology, segmentation
 
+from nd2utils import ihc_regions
+
 BIN = 0.005
 N_BINS = 600  # 0 … 3 OD
 COMPARTMENTS = ("nucleus", "cytoplasm", "membrane", "cell")
@@ -48,6 +50,7 @@ class IhcParams:
     tissue_min_area_um2: float = 10000.0
     exclude_ink: bool = True  # leave out black marker pen (tissue, area and cells)
     ink_od: float = 0.3  # neutral OD above which a spot is pen, see `find_ink`
+    tissue_only: bool = True  # slides: count only cells inside the tissue outline (single fields: all)
     # "auto" = OD sum when scoring nuclei (brown nuclei of Ki-67/ER/PR carry little
     # haematoxylin), haematoxylin otherwise; or "hematoxylin" / "optical_density_sum".
     detect_channel: str = "auto"
@@ -70,9 +73,11 @@ class IhcParams:
     def from_dict(cls, d: dict[str, Any] | None) -> "IhcParams":
         names = {f.name for f in fields(cls)}
         p = cls(**{k: v for k, v in (d or {}).items() if k in names})
-        # A complete record from before pen could be left out keeps its results.
-        if d and "exclude_ink" not in d and names - set(d) <= {"exclude_ink", "ink_od"}:
-            p.exclude_ink = False
+        # A complete record from before these settings existed keeps its results.
+        missing = names - set(d or {})
+        if missing <= {"exclude_ink", "ink_od", "tissue_only"}:
+            p.exclude_ink = p.exclude_ink and "exclude_ink" not in missing
+            p.tissue_only = p.tissue_only and "tissue_only" not in missing
         if p.compartment not in COMPARTMENTS:
             p.compartment = "nucleus"
         t = sorted(float(x) for x in (p.thresholds or [0.2, 0.4, 0.6])[:3])
@@ -133,6 +138,27 @@ class Source:
     height: int
     um_per_px: float  # level 0
     read: Callable[[int, int, int, int, float], np.ndarray]  # x0, y0, w0, h0, scale -> RGB
+    # x, y, w, h in output px, scale -> RGB. The image resampled to `scale` as a whole, and w x h px
+    # of that: a pixel has the same value whichever rectangle it is read with.
+    grid: Callable[[int, int, int, int, float], np.ndarray]
+
+
+def _grid_reader(raw: Callable[[int, int, int, int, int], np.ndarray], downs: list[float]) -> Callable[..., np.ndarray]:
+    """`Source.grid` from `raw` (level, x, y, w, h -> RGB, black outside the image)."""
+    from PIL import Image
+
+    def grid(x: int, y: int, w: int, h: int, scale: float) -> np.ndarray:
+        li = max((i for i, d in enumerate(downs) if d <= 1.01 / scale), default=0)
+        f = 1.0 / (scale * downs[li])  # level px per output px
+        if abs(f - 1.0) < 1e-9:
+            return raw(li, x, y, w, h)
+        margin = int(np.ceil(f)) + 1  # reach of the filter
+        lx, ly = int(np.floor(x * f)) - margin, int(np.floor(y * f)) - margin
+        rgb = raw(li, lx, ly, int(np.ceil((x + w) * f)) + margin - lx, int(np.ceil((y + h) * f)) + margin - ly)
+        box = (x * f - lx, y * f - ly, (x + w) * f - lx, (y + h) * f - ly)
+        return np.asarray(Image.fromarray(rgb).resize((w, h), Image.BILINEAR, box=box))
+
+    return grid
 
 
 def _as_rgb(planes: list[np.ndarray]) -> np.ndarray:
@@ -154,15 +180,18 @@ def array_source(planes: list[np.ndarray], um_per_px: float) -> Source:
     rgb = _as_rgb(planes)
     h, w = rgb.shape[:2]
 
-    def read(x0, y0, w0, h0, scale):
+    def raw(_level, x0, y0, w0, h0):
         out = np.zeros((h0, w0, 3), np.uint8)
         xs, ys = max(x0, 0), max(y0, 0)
         xe, ye = min(x0 + w0, w), min(y0 + h0, h)
         if xe > xs and ye > ys:
             out[ys - y0 : ye - y0, xs - x0 : xe - x0] = rgb[ys:ye, xs:xe]
-        return _resize(out, scale)
+        return out
 
-    return Source(w, h, um_per_px, read)
+    def read(x0, y0, w0, h0, scale):
+        return _resize(raw(0, x0, y0, w0, h0), scale)
+
+    return Source(w, h, um_per_px, read, _grid_reader(raw, [1.0]))
 
 
 def slide_source(slide, um_per_px: float) -> Source:
@@ -171,22 +200,23 @@ def slide_source(slide, um_per_px: float) -> Source:
     lv0 = slide.levels[0]
     downs = [lv0.width / lv.width for lv in slide.levels]
 
+    def raw(li, x, y, w, h):
+        lw, lh = slide.levels[li].width, slide.levels[li].height
+        out = np.zeros((h, w, 3), np.uint8)
+        xs, ys = max(x, 0), max(y, 0)
+        xe, ye = min(x + w, lw), min(y + h, lh)
+        if xe > xs and ye > ys:
+            out[ys - y : ye - y, xs - x : xe - x] = _to_uint8(ometiff.read_rgb(slide, li, xs, ys, xe - xs, ye - ys))
+        return out
+
     def read(x0, y0, w0, h0, scale):
         want = 1.0 / scale  # level-0 px per output px
         li = max((i for i, d in enumerate(downs) if d <= want * 1.01), default=0)
         d = downs[li]
-        lw, lh = slide.levels[li].width, slide.levels[li].height
-        lx, ly = int(np.floor(x0 / d)), int(np.floor(y0 / d))
-        lw_req, lh_req = max(1, int(np.ceil(w0 / d))), max(1, int(np.ceil(h0 / d)))
-        out = np.zeros((lh_req, lw_req, 3), np.uint8)
-        xs, ys = max(lx, 0), max(ly, 0)
-        xe, ye = min(lx + lw_req, lw), min(ly + lh_req, lh)
-        if xe > xs and ye > ys:
-            out[ys - ly : ye - ly, xs - lx : xe - lx] = _to_uint8(ometiff.read_rgb(slide, li, xs, ys, xe - xs, ye - ys))
-        tw, th = max(1, round(w0 * scale)), max(1, round(h0 * scale))
-        return _resize_to(out, tw, th)
+        out = raw(li, int(np.floor(x0 / d)), int(np.floor(y0 / d)), max(1, int(np.ceil(w0 / d))), max(1, int(np.ceil(h0 / d))))
+        return _resize_to(out, max(1, round(w0 * scale)), max(1, round(h0 * scale)))
 
-    return Source(lv0.width, lv0.height, um_per_px, read)
+    return Source(lv0.width, lv0.height, um_per_px, read, _grid_reader(raw, downs))
 
 
 def _resize(rgb: np.ndarray, scale: float) -> np.ndarray:
@@ -463,10 +493,11 @@ def _hist(v: np.ndarray) -> np.ndarray:
 
 
 def analyze_tile(rgb: np.ndarray, bg: list[float], inv: np.ndarray, um: float, p: IhcParams,
-                 keep: np.ndarray | None = None, tissue: np.ndarray | None = None,
+                 keep: np.ndarray | None = None, tissue: np.ndarray | None = None, region: np.ndarray | None = None,
                  offset: tuple[float, float] = (0.0, 0.0), with_labels: bool = False) -> dict[str, Any]:
     """Analyse one RGB tile at `um` µm/px. `keep` = pixels whose cells are counted (core of a
-    padded tile ∩ ROI); `tissue` = tissue pixels for area metrics. `offset` = tile origin in µm."""
+    padded tile ∩ ROI); `tissue` = tissue pixels for area metrics; `region` = pixels inside regions
+    drawn by hand, measured separately. `offset` = tile origin in µm."""
     rgb = _no_data(rgb, bg)
     od = to_od(rgb, bg)
     h, dab = deconvolve(od, inv)
@@ -515,6 +546,9 @@ def analyze_tile(rgb: np.ndarray, bg: list[float], inv: np.ndarray, um: float, p
         "tissue_px": int(tk.sum()),
         "um_per_px": um,
     }
+    if region is not None:
+        tk = tk & region
+        out["region"] = {"pixel_hist": _hist(dab[tk]), "tissue_px": int(tk.sum())}
     if with_labels:
         label_of = np.zeros(n + 1, np.int32)
         label_of[1:][sel] = np.arange(1, int(sel.sum()) + 1)
@@ -538,6 +572,7 @@ class Tile:
     rows: np.ndarray  # row / column of `tissue` for every analysis px of the padded tile
     cols: np.ndarray
     ink: np.ndarray | None = None  # marker pen, like `tissue`
+    region: np.ndarray | None = None  # inside regions drawn by hand, like `tissue`
 
 
 @dataclass
@@ -548,6 +583,7 @@ class Plan:
     background: list[float]
     tissue_od: float  # threshold used
     ink_area_mm2: float
+    tissue_only: bool  # count only cells inside `Tile.tissue`
     tiles: list[Tile]
 
 
@@ -556,56 +592,76 @@ def _overview_index(start: int, n: int, ratio: float, size: int) -> np.ndarray:
     return np.clip(((np.arange(n) + start) * ratio).astype(int), 0, size - 1)
 
 
+# Up to this size an image is a single field: its tissue mask is for the area only and every cell
+# counts, because loose cells (cytology) are no "tissue".
+FIELD_MAX_UM = 3000.0
+
+
+def _plan(src: Source, p: IhcParams, tissue: Tissue) -> Plan:
+    """Scales and settings shared by all tiles, without tiles."""
+    if src.um_per_px <= 0:
+        raise ValueError("IHC analysis needs a calibrated image (µm per pixel).")
+    um = max(p.analysis_um_per_px, src.um_per_px)
+    pad = int(np.ceil((np.sqrt(p.max_nucleus_um2 / np.pi) + p.cell_expansion_um + p.background_radius_um) / um)) + 4
+    inside = p.tissue_only and tissue.found and max(src.width, src.height) * src.um_per_px > FIELD_MAX_UM
+    return Plan(um, src.um_per_px / um, pad, list(tissue.background), tissue.od, tissue.ink_area_mm2, inside, [])
+
+
+def _tile(plan: Plan, tissue: Tissue, region: np.ndarray | None, x: int, y: int, w: int, h: int) -> Tile:
+    ratio = plan.um / tissue.um if tissue.um else 1.0
+    rows = _overview_index(y - plan.pad, h + 2 * plan.pad, ratio, tissue.mask.shape[0])
+    cols = _overview_index(x - plan.pad, w + 2 * plan.pad, ratio, tissue.mask.shape[1])
+    at = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))  # small: cheap to send to a worker
+    pen = tissue.ink[at].copy() if tissue.ink is not None and tissue.ink[at].any() else None
+    return Tile(x, y, w, h, tissue.mask[at].copy(), rows - rows[0], cols - cols[0], pen, None if region is None else region[at].copy())
+
+
 def plan_tiles(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float] | None = None,
-               tissue: Tissue | None = None) -> Plan:
+               tissue: Tissue | None = None, regions: list[ihc_regions.Region] | None = None) -> Plan:
     """Tiles that touch tissue (or `roi_um` = x, y, w, h in µm). Each is independent of the others,
     so they can be analysed in any order and in several processes."""
     if src.um_per_px <= 0:
         raise ValueError("IHC analysis needs a calibrated image (µm per pixel).")
-    um = max(p.analysis_um_per_px, src.um_per_px)
-    scale = src.um_per_px / um
     tissue = tissue or tissue_overview(src, p)
-    mask, ov_um = tissue.mask, tissue.um
+    plan = _plan(src, p, tissue)
+    um, mask = plan.um, tissue.mask
+    region = ihc_regions.raster(regions or [], mask.shape, tissue.um)
 
-    aw, ah = int(src.width * scale), int(src.height * scale)
+    aw, ah = int(src.width * plan.scale), int(src.height * plan.scale)
     x0a, y0a, x1a, y1a = 0, 0, aw, ah
     if roi_um:
         rx, ry, rw, rh = roi_um
         x0a, y0a = max(0, int(rx / um)), max(0, int(ry / um))
         x1a, y1a = min(aw, int((rx + rw) / um)), min(ah, int((ry + rh) / um))
-    pad = int(np.ceil((np.sqrt(p.max_nucleus_um2 / np.pi) + p.cell_expansion_um + p.background_radius_um) / um)) + 4
     T = p.tile_px
-    ratio = um / ov_um if ov_um else 1.0
-    tiles = []
+    ratio = um / tissue.um if tissue.um else 1.0
     for ty in range(y0a, y1a, T):
         for tx in range(x0a, x1a, T):
             cw, ch = min(T, x1a - tx), min(T, y1a - ty)
             oy0, ox0 = int(ty * ratio), int(tx * ratio)
             oy1, ox1 = int(np.ceil((ty + ch) * ratio)) + 1, int(np.ceil((tx + cw) * ratio)) + 1
-            if not mask[oy0:oy1, ox0:ox1].any():
-                continue
-            yy = _overview_index(ty - pad, ch + 2 * pad, ratio, mask.shape[0])
-            xx = _overview_index(tx - pad, cw + 2 * pad, ratio, mask.shape[1])
-            at = (slice(yy[0], yy[-1] + 1), slice(xx[0], xx[-1] + 1))  # small: cheap to send to a worker
-            pen = tissue.ink[at].copy() if tissue.ink is not None and tissue.ink[at].any() else None
-            tiles.append(Tile(tx, ty, cw, ch, mask[at].copy(), yy - yy[0], xx - xx[0], pen))
-    return Plan(um, scale, pad, list(tissue.background), tissue.od, tissue.ink_area_mm2, tiles)
+            if mask[oy0:oy1, ox0:ox1].any():
+                plan.tiles.append(_tile(plan, tissue, region, tx, ty, cw, ch))
+    return plan
 
 
-def run_tile(src: Source, p: IhcParams, plan: Plan, tile: Tile) -> dict[str, Any]:
+def run_tile(src: Source, p: IhcParams, plan: Plan, tile: Tile, with_labels: bool = False) -> dict[str, Any]:
     """Cells and histograms of one tile. Reads a padded tile so nuclei on the seam are whole, and
     counts only cells whose centre is in the core."""
     pad, scale, um = plan.pad, plan.scale, plan.um
     bx, by = tile.x - pad, tile.y - pad
     bw, bh = tile.w + 2 * pad, tile.h + 2 * pad
-    rgb = src.read(int(bx / scale), int(by / scale), int(np.ceil(bw / scale)), int(np.ceil(bh / scale)), scale)
-    rgb = _resize_to(rgb, bw, bh)
+    rgb = src.grid(bx, by, bw, bh, scale)
+    at = np.ix_(tile.rows, tile.cols)
+    tissue = tile.tissue[at]
     keep = np.zeros((bh, bw), bool)
     keep[pad : pad + tile.h, pad : pad + tile.w] = True
-    tissue = tile.tissue[np.ix_(tile.rows, tile.cols)]
     if tile.ink is not None:
-        keep &= ~tile.ink[np.ix_(tile.rows, tile.cols)]
-    return analyze_tile(rgb, plan.background, stain_matrix(p), um, p, keep=keep, tissue=tissue, offset=(bx * um, by * um))
+        keep &= ~tile.ink[at]
+    if plan.tissue_only:
+        keep &= tissue
+    return analyze_tile(rgb, plan.background, stain_matrix(p), um, p, keep=keep, tissue=tissue,
+                        region=None if tile.region is None else tile.region[at], offset=(bx * um, by * um), with_labels=with_labels)
 
 
 def merge_tiles(parts: list[dict[str, Any]], plan: Plan, p: IhcParams) -> dict[str, Any]:
@@ -616,11 +672,14 @@ def merge_tiles(parts: list[dict[str, Any]], plan: Plan, p: IhcParams) -> dict[s
         for c in COMPARTMENTS:
             hist[c] += r["hist"][c]
         phist += r["pixel_hist"]
+    region = [r["region"] for r in parts if "region" in r]
     return {
         "cells": {k: np.concatenate([r["cells"][k] for r in parts]) if parts else np.zeros(0, np.float32) for k in CELL_KEYS},
         "hist": {c: hist[c].tolist() for c in COMPARTMENTS},
         "pixel_hist": phist.tolist(),
         "tissue_area_mm2": sum(r["tissue_px"] for r in parts) * plan.um * plan.um / 1e6,
+        "region": {"pixel_hist": sum(r["pixel_hist"] for r in region).tolist(),
+                   "tissue_area_mm2": sum(r["tissue_px"] for r in region) * plan.um * plan.um / 1e6} if region else None,
         "um_per_px": plan.um,
         "background": plan.background,
         "tissue_od": plan.tissue_od,
@@ -630,9 +689,9 @@ def merge_tiles(parts: list[dict[str, Any]], plan: Plan, p: IhcParams) -> dict[s
 
 
 def analyze(src: Source, p: IhcParams, roi_um: tuple[float, float, float, float] | None = None,
-            progress: Callable[[float], None] | None = None) -> dict[str, Any]:
+            progress: Callable[[float], None] | None = None, regions: list[ihc_regions.Region] | None = None) -> dict[str, Any]:
     """Tile over the tissue (or `roi_um` = x, y, w, h in µm) and merge, in this process."""
-    plan = plan_tiles(src, p, roi_um)
+    plan = plan_tiles(src, p, roi_um, regions=regions)
     parts = []
     for i, tile in enumerate(plan.tiles):
         parts.append(run_tile(src, p, plan, tile))
@@ -738,21 +797,24 @@ CLASS_RGB = np.array([[60, 110, 230], [250, 220, 40], [250, 140, 20], [220, 30, 
 
 
 def preview_region(src: Source, p: IhcParams, x_um: float, y_um: float, w_um: float, h_um: float,
-                   tissue: Tissue | None = None) -> dict[str, Any]:
-    """Detect cells in a small region: `analyze_tile` with the label images."""
-    if src.um_per_px <= 0:
-        raise ValueError("IHC analysis needs a calibrated image (µm per pixel).")
-    um = max(p.analysis_um_per_px, src.um_per_px)
-    scale = src.um_per_px / um
+                   tissue: Tissue | None = None, regions: list[ihc_regions.Region] | None = None) -> dict[str, Any]:
+    """Cells of one small region with the label images, found the way the analysis finds them: as a
+    tile on the same pixel grid, with the same margin and the same rules for what counts."""
     tissue = tissue or tissue_overview(src, p)
-    w, h = max(1, int(w_um / um)), max(1, int(h_um / um))
-    rgb = _resize_to(src.read(int(x_um / src.um_per_px), int(y_um / src.um_per_px), int(np.ceil(w / scale)), int(np.ceil(h / scale)), scale), w, h)
-    ratio = um / tissue.um if tissue.um else 1.0
-    rows = _overview_index(int(y_um / um), h, ratio, tissue.mask.shape[0])
-    cols = _overview_index(int(x_um / um), w, ratio, tissue.mask.shape[1])
-    at = np.ix_(rows, cols)
-    return analyze_tile(rgb, tissue.background, stain_matrix(p), um, p, tissue=tissue.mask[at],
-                        keep=None if tissue.ink is None else ~tissue.ink[at], offset=(x_um, y_um), with_labels=True)
+    plan = _plan(src, p, tissue)
+    um, pad = plan.um, plan.pad
+    w, h = max(1, round(w_um / um)), max(1, round(h_um / um))
+    tile = _tile(plan, tissue, ihc_regions.raster(regions or [], tissue.mask.shape, tissue.um), round(x_um / um), round(y_um / um), w, h)
+    if tile.region is not None:  # shown and counted: only what is inside
+        outside = ~tile.region
+        tile.ink = outside if tile.ink is None else tile.ink | outside
+        tile.region = None
+    out = run_tile(src, p, plan, tile, with_labels=True)
+    core = np.s_[pad : pad + h, pad : pad + w]
+    for k in ("nuclei", "labels", "rgb", "dab"):
+        out[k] = out[k][core]
+    out["region_um"] = [tile.x * um, tile.y * um, w * um, h * um]
+    return out
 
 
 def boundaries(labels: np.ndarray) -> np.ndarray:

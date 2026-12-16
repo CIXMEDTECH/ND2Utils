@@ -76,12 +76,12 @@ def test_tiled_run_equals_single_process(client, slide):
     for key in ihc.CELL_KEYS:
         assert np.array_equal(stored[key], expected["cells"][key], equal_nan=True), key
 
-    # The overview map holds every occupied pixel with its strongest cell, strongest last.
+    # The map for the viewer: every cell where it is, with its staining.
     cm = client.get(f"/api/analyses/{aid}/ihc/cell-map/{slide['id']}?compartment=cytoplasm").json()
-    at, bins = _array(cm["at"], "<u4"), _array(cm["bins"], "<u2")
-    assert (cm["width"], cm["height"]) == (1800, 1400) and len(at) == len(bins) == len(np.unique(at))
-    assert (np.diff(bins.astype(int)) >= 0).all()
-    assert bins.max() == ihc.bins(stored["cytoplasm"]).max()
+    assert cm["n"] == len(stored["x_um"])
+    for k in ("x", "y"):
+        assert np.abs(_array(cm[k], "<u2") * cm["step_um"] - stored[f"{k}_um"]).max() <= cm["step_um"]
+    assert np.array_equal(_array(cm["bins"], "<u2"), ihc.bins(stored["cytoplasm"]))
 
 
 def test_preview_carries_everything_needed_to_score(client, slide):
@@ -91,6 +91,10 @@ def test_preview_carries_everything_needed_to_score(client, slide):
     assert pv["error"] is None and pv["image"].startswith("data:image/jpeg;base64,")
     bins = _array(pv["bins"]["nucleus"], "<u2")
     assert np.bincount(bins, minlength=ihc.N_BINS).tolist() == pv["hists"]["nucleus"]
+    cells = {k: _array(v, "<f4") for k, v in pv["cells"].items()}
+    assert set(cells) == set(ihc.CELL_KEYS) and np.array_equal(ihc.bins(cells["nucleus"]), bins)
+    body["params"]["image"] = False  # the slide viewer shows the pixels itself
+    assert client.post(f"/api/analyses/{aid}/preview", json=body).json()["image"] == ""
     for part in ("nuclei", "outlines"):
         at, cells = np.cumsum(_array(pv[part]["gaps"], "<u4")), _array(pv[part]["cells"], "<u4")
         assert len(at) == len(cells) > 0 and at.max() < pv["width"] * pv["height"] and (np.diff(at) > 0).all()
@@ -101,14 +105,16 @@ def test_tissue_outline_and_automatic_threshold(client, slide):
     aid = _create(client, slide, tissue_od=0)
     url = f"/api/analyses/{aid}/ihc/tissue/{slide['id']}"
     auto = client.get(url).json()
-    assert auto["auto"] and auto["found"] and (auto["width"], auto["height"]) == (1800, 1400)
+    assert auto["auto"] and auto["found"] and (auto["width_um"], auto["height_um"]) == (900, 700)
     assert auto["area_mm2"] == pytest.approx(0.35, rel=0.06)  # 1400 x 1000 px of 0.5 um
-    at = np.cumsum(_array(auto["gaps"], "<u4")).astype(int)
-    rows, cols = at // 1800, at % 1800
-    assert abs(rows.min() - 200) < 12 and abs(rows.max() - 1200) < 12 and abs(cols.min() - 200) < 12 and abs(cols.max() - 1600) < 12
+    rings = _array(auto["tissue"]["points"], "<u2").reshape(-1, 2) * auto["tissue"]["step_um"]
+    assert sum(auto["tissue"]["sizes"]) == len(rings) and auto["ink"]["sizes"] == []
+    assert np.abs(rings.min(0) - (100, 100)).max() < 6 and np.abs(rings.max(0) - (800, 600)).max() < 6
+    fx, fy, fw, fh = auto["focus_um"]
+    assert 100 < fx + fw / 2 < 800 and 100 < fy + fh / 2 < 600
     # Settings not saved yet
     fixed = client.get(url, params={"tissue_od": 2.5}).json()
-    assert not fixed["auto"] and not fixed["found"] and fixed["gaps"] == ""
+    assert not fixed["auto"] and not fixed["found"] and fixed["tissue"]["sizes"] == []
     # The run uses and stores the same threshold; the preview reports it as well.
     client.post(f"/api/analyses/{aid}/run", json={})
     _wait(client, aid)
@@ -118,6 +124,50 @@ def test_tissue_outline_and_automatic_threshold(client, slide):
     pv = client.post(f"/api/analyses/{aid}/preview", json={"file_id": slide["id"], "params": {"region": [0, 0, 200, 200]}}).json()
     assert pv["tissue_od"] == auto["tissue_od"]
     assert pv["tissue_area_mm2"] == pytest.approx(0.01, rel=0.1)  # the tissue corner only
+
+
+def test_regions_rescore_without_a_run(client, slide):
+    aid = _create(client, slide, tissue_od=0)
+    url, results = f"/api/analyses/{aid}/ihc/regions/{slide['id']}", f"/api/analyses/{aid}/results/{slide['id']}"
+    _run = lambda: (client.post(f"/api/analyses/{aid}/run", json={}), _wait(client, aid))
+    _run()
+    full = client.get(results).json()
+    cells = ihc_results.load_cells(aid, slide["id"])
+    left = {"id": "a", "kind": "include", "points": [[0, 0], [450, 0], [450, 700], [0, 700]]}
+    hole = {"id": "b", "kind": "exclude", "points": [[200, 200], [300, 200], [300, 300], [200, 300]]}
+    assert client.put(url, json={"regions": [left, hole]}).json()["regions"][1]["id"] == "b"
+    x, y = cells["x_um"], cells["y_um"]
+    expected = int(((x < 450) & ~((x > 200) & (x < 300) & (y > 200) & (y < 300))).sum())
+    res = client.get(results).json()
+    assert res["summary"]["n_cells"] == expected < full["summary"]["n_cells"] and not res["needs_rerun"]
+    assert res["summary"]["tissue_area_mm2"] == pytest.approx(0.175 - 0.01, rel=0.03)
+    assert "pixel_h_score" not in res["summary"]  # pixels were not measured for these regions
+    assert client.get(f"/api/analyses/{aid}/summary").json()["images"][0]["n_cells"] == expected
+    assert client.get(f"/api/analyses/{aid}/ihc/cell-map/{slide['id']}").json()["n"] == expected
+    pv = client.post(f"/api/analyses/{aid}/preview", json={"file_id": slide["id"], "params": {"region": [150, 150, 200, 200]}}).json()
+    px, py = (_array(pv["cells"][k], "<f4") for k in ("x_um", "y_um"))
+    assert len(px) and not ((px > 205) & (px < 295) & (py > 205) & (py < 295)).any()
+
+    # A run measures the pixels, too, and keeps every cell for later changes of the regions.
+    _run()
+    again = client.get(results).json()
+    assert again["summary"]["n_cells"] == expected and again["summary"]["pixel_h_score"] > 0
+    assert again["summary"]["tissue_area_mm2"] == pytest.approx(0.165, rel=0.03)
+    assert client.put(url, json={"regions": []}).json() == {"regions": []}
+    assert client.get(results).json()["summary"] == full["summary"]
+    assert client.put(url, json={"regions": [{"kind": "include", "points": [[0, 0]]}]}).status_code == 400
+
+
+def test_grading_of_one_image_needs_no_run(client, slide):
+    aid = _create(client, slide)
+    client.post(f"/api/analyses/{aid}/run", json={})
+    _wait(client, aid)
+    url = f"/api/analyses/{aid}/results/{slide['id']}"
+    before = client.get(url).json()
+    body = {"params": {"thresholds": [0.4, 0.6, 0.9]}, "run": False}
+    assert client.patch(url, json=body).json()["queued"] == 0
+    after = client.get(url).json()
+    assert after["analyzed_at"] == before["analyzed_at"] and after["summary"]["positive_pct"] < before["summary"]["positive_pct"]
 
 
 def test_stop_keeps_no_partial_result(client, slide, monkeypatch):

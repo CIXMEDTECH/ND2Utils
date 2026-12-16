@@ -1,4 +1,4 @@
-import { IHC_BIN, IHC_SCORING_KEYS, type IhcCellMap, type IhcCompartment, type IhcOutline, type IhcParams, type IhcPreview, type IhcScore, type IhcTissue } from "./api";
+import { IHC_BIN, IHC_SCORING_KEYS, type IhcCellKey, type IhcCellMap, type IhcCompartment, type IhcOutline, type IhcParams, type IhcPreview, type IhcRegion, type IhcRings, type IhcScore, type IhcTissue } from "./api";
 
 /** IHC scoring and cell colouring in the browser. Thresholds only re-grade cells that were already
  * detected, so dragging them needs no request. The rules match backend/nd2utils/ihc.py. */
@@ -99,83 +99,161 @@ function classOfBin(thresholds: number[]): Uint8Array {
   return Uint8Array.from({ length: 600 }, (_, b) => cuts.filter((c) => b >= c).length);
 }
 
-function paint(canvas: HTMLCanvasElement, draw: (px: Uint8ClampedArray) => void): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const image = ctx.createImageData(canvas.width, canvas.height);
-  draw(image.data);
-  ctx.putImageData(image, 0, 0);
-}
-
-function dot(px: Uint8ClampedArray, at: number, cls: number, alpha: number): void {
-  const rgb = CLASS_RGB[cls];
-  px[at * 4] = rgb[0];
-  px[at * 4 + 1] = rgb[1];
-  px[at * 4 + 2] = rgb[2];
-  px[at * 4 + 3] = alpha;
-}
-
-export interface CellLayer {
-  width: number;
-  height: number;
-  draw: (canvas: HTMLCanvasElement, p: Pick<IhcParams, "compartment" | "thresholds">) => void;
-}
-
-/** Overview: every cell a dot, stronger classes on top. */
-export function mapLayer(map: IhcCellMap): CellLayer {
-  const at = new Uint32Array(bytes(map.at));
-  const bins = new Uint16Array(bytes(map.bins));
-  const { width: w, height: h, radius: r } = map;
-  const disk: [number, number][] = [];
-  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r) disk.push([dx, dy]);
-  return {
-    width: w,
-    height: h,
-    draw: (canvas, p) => {
-      const cls = classOfBin(p.thresholds);
-      paint(canvas, (px) => {
-        for (let i = 0; i < at.length; i++) {
-          const x = at[i] % w;
-          const y = (at[i] - x) / w;
-          for (const [dx, dy] of disk) {
-            if (x + dx >= 0 && x + dx < w && y + dy >= 0 && y + dy < h) dot(px, (y + dy) * w + x + dx, cls[bins[i]], 255);
-          }
-        }
-      });
-    },
-  };
-}
-
-/** Not one of the class colours. */
+/** Not among the class colours. */
 export const TISSUE_COLOR = "#16a34a";
-export const INK_COLOR = "#e879f9";
+export const INK_COLOR = "#d946ef";
+export const REGION_COLORS = { include: "#0284c7", exclude: "#334155" };
 
-/** Outline of the tissue on the overview, and stripes over the pen that is left out. */
-export function tissueLayer(tissue: IhcTissue): CellLayer {
-  const decode = (gaps: string) => {
-    const at = new Uint32Array(bytes(gaps));
-    for (let i = 1; i < at.length; i++) at[i] += at[i - 1];
-    return at;
+type Grading = Pick<IhcParams, "compartment" | "thresholds">;
+
+/** Where the image lies on a canvas: canvas px = (µm - x) * k, for a canvas of w x h px. */
+export interface UmView {
+  k: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Draws one layer in µm, so it stays sharp at every zoom level. */
+export type Layer = (ctx: CanvasRenderingContext2D, view: UmView, grading: Grading) => void;
+
+/** Everything drawn by `draw` is in µm; lines of `px(n)` µm are n pixels wide. */
+function inUm(ctx: CanvasRenderingContext2D, view: UmView, draw: (px: (n: number) => number) => void): void {
+  ctx.save();
+  ctx.scale(view.k, view.k);
+  ctx.translate(-view.x, -view.y);
+  ctx.lineJoin = "round";
+  draw((n) => n / view.k);
+  ctx.restore();
+}
+
+/** Distance (µm) of the points kept for the outlines of a whole slide, where it is below a pixel. */
+const COARSE_UM = 30;
+
+/** Path of the rings; points closer than `apart` µm to the last one are left out. */
+function ringPath(rings: IhcRings, apart = 0): Path2D | null {
+  if (!rings.sizes.length) return null;
+  const p = new Uint16Array(bytes(rings.points));
+  const s = rings.step_um;
+  const path = new Path2D();
+  let i = 0;
+  for (const n of rings.sizes) {
+    let x = 0;
+    let y = 0;
+    for (let k = 0; k < n; k++, i += 2) {
+      const nx = p[i] * s;
+      const ny = p[i + 1] * s;
+      if (k && Math.abs(nx - x) + Math.abs(ny - y) < apart) continue;
+      if (k) path.lineTo(nx, ny);
+      else path.moveTo(nx, ny);
+      x = nx;
+      y = ny;
+    }
+    path.closePath();
+  }
+  return path;
+}
+
+/** Outline of the tissue, and the pen that is left out. */
+export function tissueLayer(info: IhcTissue): Layer {
+  const full = [ringPath(info.tissue), ringPath(info.ink)];
+  const coarse = [ringPath(info.tissue, COARSE_UM), ringPath(info.ink, COARSE_UM)];
+  return (ctx, view) =>
+    inUm(ctx, view, (px) => {
+      const [tissue, ink] = px(1) > COARSE_UM ? coarse : full;
+      if (ink) {
+        ctx.fillStyle = `${INK_COLOR}59`;
+        ctx.fill(ink, "evenodd");
+        ctx.strokeStyle = INK_COLOR;
+        ctx.lineWidth = px(1);
+        ctx.stroke(ink);
+      }
+      if (tissue) {
+        ctx.strokeStyle = TISSUE_COLOR;
+        ctx.lineWidth = px(1.5);
+        ctx.stroke(tissue);
+      }
+    });
+}
+
+export function regionLayer(regions: IhcRegion[]): Layer {
+  const shapes = regions.map((r) => {
+    const path = new Path2D();
+    r.points.forEach(([x, y], i) => (i ? path.lineTo(x, y) : path.moveTo(x, y)));
+    path.closePath();
+    return { kind: r.kind, path };
+  });
+  return (ctx, view) =>
+    inUm(ctx, view, (px) => {
+      for (const { kind, path } of shapes) {
+        ctx.strokeStyle = REGION_COLORS[kind];
+        ctx.lineWidth = px(2);
+        ctx.setLineDash(kind === "exclude" ? [px(6), px(4)] : []);
+        if (kind === "exclude") {
+          ctx.fillStyle = `${REGION_COLORS.exclude}40`;
+          ctx.fill(path);
+        }
+        ctx.stroke(path);
+      }
+    });
+}
+
+const RIM = [40, 16, 0, 200];
+/** More cells than this are drawn from a picture of `CLOUD` px while zoomed out. */
+const CLOUD_CELLS = 20_000;
+const CLOUD = 2048;
+
+/** Every cell as a dot, stronger classes on top. `except` = µm rectangle drawn in detail instead. */
+export function cellLayer(map: IhcCellMap, except: readonly number[] | null = null): Layer {
+  const at = [map.x, map.y].map((s) => Float32Array.from(new Uint16Array(bytes(s)), (v) => v * map.step_um));
+  const bins = new Uint16Array(bytes(map.bins));
+  const cloudK = CLOUD / (map.step_um * 65535 || 1);
+  let cloud: { key: string; canvas: HTMLCanvasElement } | null = null;
+
+  const dots = (ctx: CanvasRenderingContext2D, view: UmView, thresholds: number[], r: number) => {
+    const cls = classOfBin(thresholds);
+    for (let c = 0; c < 4; c++) {
+      ctx.fillStyle = CLASS_COLORS[c];
+      for (let i = 0; i < bins.length; i++) {
+        if (cls[bins[i]] !== c) continue;
+        const ux = at[0][i];
+        const uy = at[1][i];
+        const x = (ux - view.x) * view.k;
+        const y = (uy - view.y) * view.k;
+        if (x < -r || y < -r || x > view.w + r || y > view.h + r) continue;
+        if (except && ux >= except[0] && ux < except[0] + except[2] && uy >= except[1] && uy < except[1] + except[3]) continue;
+        if (r < 2.5) ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
+        else {
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+      }
+    }
   };
-  const rgba = (color: string) => [...[1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)), 255];
-  const w = tissue.width;
-  const outline = decode(tissue.gaps);
-  const stripes = decode(tissue.ink).filter((i) => ((i % w) + Math.floor(i / w)) % 12 < 6);
-  return {
-    width: tissue.width,
-    height: tissue.height,
-    draw: (canvas) =>
-      paint(canvas, (px) => {
-        const ink = rgba(INK_COLOR);
-        const line = rgba(TISSUE_COLOR);
-        stripes.forEach((i) => px.set(ink, i * 4));
-        outline.forEach((i) => px.set(line, i * 4));
-      }),
+  return (ctx, view, { thresholds }) => {
+    if (!map.n) return;
+    if (map.n < CLOUD_CELLS || view.k > cloudK * 1.5) {
+      dots(ctx, view, thresholds, Math.min(6, Math.max(1.25, 3 * view.k)));
+      return;
+    }
+    // Zoomed out on a whole slide: one picture of all cells, redrawn only when a threshold moves.
+    const key = thresholds.join();
+    if (cloud?.key !== key) {
+      const canvas = cloud?.canvas ?? document.createElement("canvas");
+      canvas.width = canvas.height = CLOUD; // also clears it
+      const c = canvas.getContext("2d");
+      if (c) dots(c, { k: cloudK, x: 0, y: 0, w: CLOUD, h: CLOUD }, thresholds, 0.75);
+      cloud = { key, canvas };
+    }
+    const size = (CLOUD / cloudK) * view.k;
+    ctx.drawImage(cloud.canvas, -view.x * view.k, -view.y * view.k, size, size);
   };
 }
 
-/** Region preview: nucleus outlines, and cell outlines at half strength. */
-export function outlineLayer(pv: IhcPreview): CellLayer {
+/** Cells found in a region: nucleus outlines, and cell outlines at half strength. */
+export function outlineLayer(pv: IhcPreview): Layer {
   const decode = (o: IhcOutline) => {
     const at = new Uint32Array(bytes(o.gaps));
     for (let i = 1; i < at.length; i++) at[i] += at[i - 1];
@@ -184,16 +262,79 @@ export function outlineLayer(pv: IhcPreview): CellLayer {
   const nuclei = decode(pv.nuclei);
   const outlines = decode(pv.outlines);
   const bins = Object.fromEntries(Object.entries(pv.bins).map(([k, v]) => [k, new Uint16Array(bytes(v))])) as Record<IhcCompartment, Uint16Array>;
-  return {
-    width: pv.width,
-    height: pv.height,
-    draw: (canvas, p) => {
+  // Nucleus centres in px of the outline image.
+  const [cx, cy] = (["x_um", "y_um"] as const).map((k, i) => new Float32Array(bytes(pv.cells[k])).map((v) => ((v - pv.region_um[i]) * pv.width) / pv.region_um[2]));
+  let drawn: { key: string; canvas: HTMLCanvasElement } | null = null;
+  return (ctx, view, p) => {
+    const key = `${p.compartment}:${p.thresholds.join()}`;
+    if (drawn?.key !== key) {
+      const canvas = drawn?.canvas ?? document.createElement("canvas");
+      canvas.width = pv.width;
+      canvas.height = pv.height;
+      const c = canvas.getContext("2d");
+      if (!c) return;
+      const image = c.createImageData(pv.width, pv.height);
       const cls = classOfBin(p.thresholds);
       const b = bins[p.compartment];
-      paint(canvas, (px) => {
-        for (let i = 0; i < outlines.at.length; i++) dot(px, outlines.at[i], cls[b[outlines.cells[i]]], 128);
-        for (let i = 0; i < nuclei.at.length; i++) dot(px, nuclei.at[i], cls[b[nuclei.cells[i]]], 255);
+      const dot = (at: number, cell: number, alpha: number) => image.data.set([...CLASS_RGB[cls[b[cell]]], alpha], at * 4);
+      // Yellow and orange vanish on brown: positive nuclei get a dark rim, on the outside only
+      // (away from the centre), so that the staining stays visible.
+      nuclei.at.forEach((at, i) => {
+        const cell = nuclei.cells[i];
+        if (!cls[b[cell]]) return;
+        const x = at % pv.width;
+        const y = (at - x) / pv.width;
+        const dx = x + 0.5 - cx[cell];
+        const dy = y + 0.5 - cy[cell];
+        if (dx < 0 && x > 0) image.data.set(RIM, (at - 1) * 4);
+        if (dx > 0 && x < pv.width - 1) image.data.set(RIM, (at + 1) * 4);
+        if (dy < 0 && y > 0) image.data.set(RIM, (at - pv.width) * 4);
+        if (dy > 0 && y < pv.height - 1) image.data.set(RIM, (at + pv.width) * 4);
       });
-    },
+      outlines.at.forEach((at, i) => dot(at, outlines.cells[i], 128));
+      nuclei.at.forEach((at, i) => dot(at, nuclei.cells[i], 255));
+      c.putImageData(image, 0, 0);
+      drawn = { key, canvas };
+    }
+    const [x, y, w, h] = pv.region_um;
+    ctx.drawImage(drawn.canvas, (x - view.x) * view.k, (y - view.y) * view.k, w * view.k, h * view.k);
   };
+}
+
+// --- single cells ----------------------------------------------------------------------------------
+
+export type IhcCell = Record<IhcCellKey, number>;
+
+/** The cell at a point (µm) of a region, if there is one. */
+export function cellAt(pv: IhcPreview, x: number, y: number): IhcCell | null {
+  const cells = Object.fromEntries(Object.entries(pv.cells).map(([k, v]) => [k, new Float32Array(bytes(v))])) as Record<IhcCellKey, Float32Array>;
+  let best = -1;
+  let nearest = Infinity;
+  for (let i = 0; i < cells.x_um.length; i++) {
+    const d = Math.hypot(cells.x_um[i] - x, cells.y_um[i] - y);
+    if (d < nearest) [best, nearest] = [i, d];
+  }
+  if (best < 0 || nearest > Math.sqrt(cells.cell_area_um2[best] / Math.PI) + 3) return null;
+  return Object.fromEntries(Object.entries(cells).map(([k, v]) => [k, v[best]])) as IhcCell;
+}
+
+export const classOf = (od: number, thresholds: number[]) => classOfBin(thresholds)[Math.min(599, Math.max(0, Math.floor((od || 0) / IHC_BIN)))];
+
+/** Thresholds with the i-th set to `od`; the others give way where they must. */
+export function moveThreshold(thresholds: number[], i: number, od: number): number[] {
+  const next = [...thresholds];
+  next[i] = Math.min(3 - 0.01 * (next.length - 1 - i), Math.max(0.01 * (i + 1), od));
+  for (let j = i + 1; j < next.length; j++) next[j] = Math.max(next[j], next[j - 1] + 0.01);
+  for (let j = i - 1; j >= 0; j--) next[j] = Math.min(next[j], next[j + 1] - 0.01);
+  return next.map((v) => Number(v.toFixed(3)));
+}
+
+/** Area of a polygon in mm². */
+export function areaMm2(points: [number, number][]): number {
+  let a = 0;
+  points.forEach(([x, y], i) => {
+    const [nx, ny] = points[(i + 1) % points.length];
+    a += x * ny - nx * y;
+  });
+  return Math.abs(a) / 2e6;
 }

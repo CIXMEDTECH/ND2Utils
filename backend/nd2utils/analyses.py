@@ -216,7 +216,7 @@ def stats_path(analysis_id: str, file_id: str) -> Path:
 
 
 def _drop_results(analysis_id: str, file_id: str) -> None:
-    for suffix in (".json", ".stats.json", ".png", ".nucleus.png", ".edu.png", ".cells.npz"):
+    for suffix in (".json", ".stats.json", ".png", ".nucleus.png", ".edu.png", ".cells.npz", ".regions.json"):
         path = _dir(analysis_id) / f"{file_id}{suffix}"
         path.unlink(missing_ok=True)
         jsoncache.forget(path)
@@ -700,6 +700,7 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
     kind = rec_type(rec)
     params = dict(params or {})
     region = params.pop("region", None)  # IHC: preview window in µm (x, y, w, h)
+    image = params.pop("image", True)  # IHC: False when a slide viewer shows the pixels already
     parsed = params_class(kind).from_dict({**file_params(rec, file_id).to_dict(), **params})
     with _PREVIEW:
         try:
@@ -714,7 +715,7 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
             elif kind == "ihc":
                 from nd2utils import ihc_results
 
-                res = ihc_results.compute_preview(rec, file_id, file_rec, parsed, region=region, cache=True)
+                res = ihc_results.compute_preview(rec, file_id, file_rec, parsed, region=region, cache=True, image=bool(image))
             else:
                 res = comet.analyze(load_planes(file_id, file_rec, cache=True), parsed, um_per_px(file_rec) or None)
             res["error"] = None
