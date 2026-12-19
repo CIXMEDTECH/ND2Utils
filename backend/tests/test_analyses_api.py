@@ -69,6 +69,48 @@ def test_comet_analysis_end_to_end(client, tmp_path):
     assert client.get(f"/api/analyses/{aid}").status_code == 404
 
 
+def test_comets_added_by_hand(client, tmp_path):
+    from test_comet import _with_trouble
+
+    path = tmp_path / "trouble.tif"
+    tifffile.imwrite(path, _with_trouble())
+    with path.open("rb") as fh:
+        f = client.post("/api/files", params={"folder": "assay/ctrl"}, files={"file": ("trouble.tif", fh)}).json()
+    aid = client.post("/api/analyses", json={"file_ids": [f["id"]]}).json()["id"]
+    _wait(client, aid)
+    url = f"/api/analyses/{aid}/results/{f['id']}"
+    total = lambda: client.get(f"/api/analyses/{aid}/summary", params={"include_outliers": True}).json()["total"]
+    before = total()
+
+    assert client.patch(url, json={"add_comet": {"point": [30, 700]}}).status_code == 422  # glass
+    faint = client.patch(url, json={"add_comet": {"point": [640, 400]}}).json()
+    assert faint["added"] >= 1_000_000 and faint["replaced"] == [] and total() == before + 1
+    split = [client.patch(url, json={"add_comet": {"polygon": poly}}).json() for poly in (
+        [[268, 300], [430, 300], [430, 352], [268, 352]], [[286, 352], [450, 352], [450, 410], [286, 410]])]
+    blob = split[0]["replaced"]
+    assert len(blob) == 1 and split[1]["added"] == split[0]["added"] + 1
+    res = client.get(url).json()
+    assert blob[0] in res["deleted"] and total() == before + 3
+    added = [c for c in res["comets"] if c.get("manual")]
+    assert [c["num"] for c in added] == sorted(c["num"] for c in added) and all(c["metrics"] for c in added)
+
+    # Deleting one by hand works as for the others; a re-run finds them again under the same keys.
+    client.patch(url, json={"deleted": [*res["deleted"], faint["added"]]})
+    client.patch(f"/api/analyses/{aid}", json={"params": {"threshold_offset": 1}})
+    client.post(f"/api/analyses/{aid}/run", json={})
+    time.sleep(0.2)
+    _wait(client, aid)
+    again = client.get(url).json()
+    assert sorted(c["key"] for c in again["comets"] if c.get("manual")) == sorted(c["key"] for c in added)
+    assert faint["added"] in again["deleted"] and total() == before + 2
+    assert any(c["status"] == "invalid" and c["key"] in again["deleted"] for c in again["comets"])  # the blob
+
+    job = wait_job(client, client.post(f"/api/analyses/{aid}/export").json()["id"])
+    assert job["status"] == "done", job
+    rows = ZipFile(BytesIO(client.get(f"/api/jobs/{job['id']}/download").content)).read("comets.csv").decode("utf-8-sig").splitlines()
+    assert rows[0].endswith(",Source") and sum(row.endswith(",manual") for row in rows[1:]) == 3
+
+
 def test_per_image_direction_override(client, tmp_path):
     f = _upload_tiff(client, tmp_path, "up.tif", tail="up")
     aid = client.post("/api/analyses", json={"file_ids": [f["id"]], "params": {"tail": "right"}}).json()["id"]

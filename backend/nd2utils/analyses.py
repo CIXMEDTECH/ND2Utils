@@ -56,6 +56,7 @@ _GUARD = Lock()
 _RUNNING: dict[str, set[str]] = {}  # analysis id -> files queued or running
 _STOPPED: set[str] = set()  # running analyses the user (or a shutdown) asked to stop
 # Previews run on request threads; scaled to avoid queuing on multi-user servers.
+_LATEST_PREVIEW: dict[tuple[str, str], int] = {}
 _PREVIEW = BoundedSemaphore(max(4, min(8, (os.cpu_count() or 4) // 2)))
 
 
@@ -402,13 +403,75 @@ def _write_result(analysis_id: str, file_id: str, payload: dict[str, Any]) -> No
 
 
 def set_deleted(analysis_id: str, file_id: str, keys: list[int]) -> dict[str, Any] | None:
-    res = read_result(analysis_id, file_id)
-    if res is None:
-        return None
-    known = {c["key"] for c in res.get("comets", [])}
-    res["deleted"] = sorted({int(k) for k in keys if int(k) in known})
-    _write_result(analysis_id, file_id, res)
-    return res
+    with _RESULT_LOCK:
+        res = read_result(analysis_id, file_id)
+        if res is None:
+            return None
+        known = {c["key"] for c in res.get("comets", [])}
+        res["deleted"] = sorted({int(k) for k in keys if int(k) in known})
+        _write_result(analysis_id, file_id, res)
+        return res
+
+
+# Comets added by hand: keys far above the ones the analysis numbers from 1.
+MANUAL_KEY = 1_000_000
+_RESULT_LOCK = RLock()
+
+
+def _centre(points: list[list[float]]) -> tuple[float, float]:
+    a = np.asarray(points, np.float64)
+    return float(a[:, 0].mean()), float(a[:, 1].mean())
+
+
+def _covered(new: dict[str, Any], old: dict[str, Any]) -> bool:
+    """Whether a comet added by hand stands for `old`: most of it lies inside, or it lies on its
+    centre. Then `old` (a merged blob, a duplicate) is left out."""
+    from skimage.measure import points_in_poly
+
+    mine, theirs = np.asarray(new.get("hull") or new["outline"]), np.asarray(old.get("hull") or old["outline"])
+    if len(mine) < 3 or len(theirs) < 3:
+        return False
+    return bool(points_in_poly(theirs, mine).mean() >= 0.5 or points_in_poly([_centre(new["outline"])], theirs)[0])
+
+
+def _place_manual(res: dict[str, Any], entry: dict[str, Any], key: int) -> list[int]:
+    """Number a comet added by hand after the others and add it; returns the keys it replaces."""
+    entry["key"] = key
+    entry["num"] = max((c.get("num") or 0 for c in res["comets"]), default=0) + 1
+    replaced = [c["key"] for c in res["comets"] if _covered(entry, c)]
+    res["comets"].append(entry)
+    return replaced
+
+
+def add_comet(rec: dict[str, Any], owner_id: str, file_id: str, seed: dict[str, Any]) -> dict[str, Any]:
+    """Find and measure the comet at a click (`{"point": [x, y]}`) or inside an outline
+    (`{"polygon": [[x, y], ...]}`) and add it to the result, counted like the others. Comets it
+    stands for are marked deleted. Raises LookupError when there is no comet there."""
+    file_rec = store.get_owned_file(file_id, owner_id)
+    if file_rec is None:
+        raise FileNotFoundError(file_id)
+    point, polygon = seed.get("point"), seed.get("polygon")
+    if polygon is not None:
+        if not isinstance(polygon, list) or not 3 <= len(polygon) <= 2000:
+            raise ValueError("An outline needs 3 to 2000 points.")
+        seed = {"polygon": [[round(float(x), 1), round(float(y), 1)] for x, y in polygon]}
+    elif isinstance(point, list) and len(point) == 2:
+        seed = {"point": [round(float(point[0]), 1), round(float(point[1]), 1)]}
+    else:
+        raise ValueError("Give a point or an outline.")
+    with _RESULT_LOCK:
+        res = read_result(rec["id"], file_id)
+        if not res or res.get("error"):
+            raise ValueError("Analyse the image first.")
+        params = comet.CometParams.from_dict(res.get("params"))
+        entry = comet.manual_comet(load_planes(file_id, file_rec, cache=True), params, seed, res.get("um_per_px"))
+        if entry is None:
+            raise LookupError("No comet found there.")
+        key = max([MANUAL_KEY, *(c["key"] + 1 for c in res["comets"] if c.get("manual"))])
+        replaced = _place_manual(res, entry, key)
+        res["deleted"] = sorted(set(res.get("deleted") or []) | set(replaced))
+        _write_result(rec["id"], file_id, res)
+    return {"result": res, "added": key, "replaced": replaced}
 
 
 def file_params(rec: dict[str, Any], file_id: str) -> Any:
@@ -521,6 +584,11 @@ def _compute_comet_worker(
 
 
 def _finish_comet(analysis_id: str, file_id: str, file_rec: dict[str, Any], params: comet.CometParams, um: float, res: dict[str, Any]) -> None:
+    with _RESULT_LOCK:
+        _finish_comet_locked(analysis_id, file_id, file_rec, params, um, res)
+
+
+def _finish_comet_locked(analysis_id: str, file_id: str, file_rec: dict[str, Any], params: comet.CometParams, um: float, res: dict[str, Any]) -> None:
     previous = read_result(analysis_id, file_id)
     res.update(
         {
@@ -536,6 +604,19 @@ def _finish_comet(analysis_id: str, file_id: str, file_rec: dict[str, Any], para
             else [],
         }
     )
+    # Comets added by hand are found again with the new parameters, under the same keys.
+    manual = [c for c in (previous or {}).get("comets", []) if c.get("manual") and c.get("seed")]
+    if manual and not res.get("error"):
+        planes = load_planes(file_id, file_rec)
+        gone = set((previous or {}).get("deleted") or [])
+        deleted = set(res["deleted"])
+        for old in manual:
+            entry = comet.manual_comet(planes, params, old["seed"], um or None)
+            if entry is None:
+                continue
+            replaced = _place_manual(res, entry, old["key"])
+            deleted |= set(replaced) | ({old["key"]} & gone)
+        res["deleted"] = sorted(deleted)
     _write_result(analysis_id, file_id, res)
     image_cache(analysis_id, file_id).unlink(missing_ok=True)
 
@@ -702,7 +783,14 @@ def preview(rec: dict[str, Any], owner_id: str, file_id: str, params: dict[str, 
     region = params.pop("region", None)  # IHC: preview window in µm (x, y, w, h)
     image = params.pop("image", True)  # IHC: False when a slide viewer shows the pixels already
     parsed = params_class(kind).from_dict({**file_params(rec, file_id).to_dict(), **params})
+    # Panning a slide asks for one view after the other. A request still waiting when a newer one
+    # for the same image arrives is not worth computing: the browser has dropped it.
+    slot = (rec["id"], file_id)
+    with _GUARD:
+        ticket = _LATEST_PREVIEW[slot] = _LATEST_PREVIEW.get(slot, 0) + 1
     with _PREVIEW:
+        if _LATEST_PREVIEW.get(slot) != ticket:
+            return {"file_id": file_id, "error": "superseded", "superseded": True, "preview": True}
         try:
             if kind == "edu":
                 from nd2utils import edu_results
@@ -911,15 +999,16 @@ def export_archive(analysis_id: str, owner_id: str, dest: Path, progress=None) -
             results.append((fid, res))
             calibrated = calibrated or bool(res.get("um_per_px"))
     extra = ["CometLength_um", "HeadLength_um", "TailLength_um", "CometArea_um2", "TailMoment_um", "OliveMoment_um"] if calibrated else []
-    rows.append(["Group", "FileName", "Num", "Flag", *comet.METRICS, *extra])
+    rows.append(["Group", "FileName", "Num", "Flag", *comet.METRICS, *extra, "Source"])
     for fid, res in results:
         deleted = set(res.get("deleted") or [])
         for c in res.get("comets", []):
             status = flag(c, deleted)
-            if status == "invalid":
+            if c["status"] == "invalid":  # not measured, also when deleted (replaced by a hand-drawn one)
                 continue
             m = c["metrics"]
-            rows.append([groups.get(fid, "/"), res.get("name"), c.get("num"), {"valid": "normal"}.get(status, status), *(m.get(k) for k in comet.METRICS), *(m.get(k, "") for k in extra)])
+            rows.append([groups.get(fid, "/"), res.get("name"), c.get("num"), {"valid": "normal"}.get(status, status), *(m.get(k) for k in comet.METRICS), *(m.get(k, "") for k in extra),
+                         "manual" if c.get("manual") else "auto"])
     summary_rows: list[list[Any]] = [["Group", "Comets", "Metric", "n", "Mean", "SD", "SEM", "Median", "Min", "Max"]]
     for include in (False, True):
         for g in comet_summary(rec, include)["groups"]:

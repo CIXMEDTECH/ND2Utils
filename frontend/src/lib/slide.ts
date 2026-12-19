@@ -454,6 +454,8 @@ export class SlideViewer {
   private frame = 0;
   private destroyed = false;
   private animation: { from: [number, number, number]; to: [number, number, number]; start: number } | null = null;
+  /** Glide after a flick: CSS px per ms, slowing down. */
+  private glide: { vx: number; vy: number; last: number } | null = null;
   private listeners = new Set<(state: ViewState) => void>();
   private notifyTimer = 0;
   private lastNotify = 0;
@@ -645,6 +647,7 @@ export class SlideViewer {
 
   private setView(cx: number, cy: number, scale: number, animate: boolean): void {
     this.userMoved = true;
+    this.glide = null;
     scale = this.clampScale(scale);
     if (animate && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
       this.animation = { from: [this.cx, this.cy, this.scale], to: [cx, cy, scale], start: performance.now() };
@@ -686,10 +689,28 @@ export class SlideViewer {
   panBy(dx: number, dy: number): void {
     this.userMoved = true;
     this.animation = null;
+    this.glide = null;
     this.cx -= dx / this.scale;
     this.cy -= dy / this.scale;
     this.clampCenter();
     this.render();
+  }
+
+  /** Keep moving after a flick (CSS px per ms), slowing down like a thrown sheet. */
+  glideBy(vx: number, vy: number): void {
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || Math.hypot(vx, vy) < 0.05) return;
+    this.animation = null;
+    this.glide = { vx, vy, last: performance.now() };
+    this.render();
+  }
+
+  /** Stop any animation or glide where it is. */
+  halt(): void {
+    this.glide = null;
+    if (this.animation) {
+      this.stepAnimation(performance.now());
+      this.animation = null;
+    }
   }
 
   centerOn(x: number, y: number, animate = true): void {
@@ -1023,6 +1044,19 @@ export class SlideViewer {
   }
 
   private stepAnimation(now: number): boolean {
+    const glide = this.glide;
+    if (glide) {
+      const dt = Math.min(48, now - glide.last);
+      glide.last = now;
+      this.cx -= (glide.vx * dt) / this.scale;
+      this.cy -= (glide.vy * dt) / this.scale;
+      const decay = Math.exp(-dt / 325);
+      glide.vx *= decay;
+      glide.vy *= decay;
+      this.clampCenter();
+      if (Math.hypot(glide.vx, glide.vy) < 0.02) this.glide = null;
+      return this.glide !== null;
+    }
     const anim = this.animation;
     if (!anim) return false;
     const p = Math.min(1, (now - anim.start) / 220);

@@ -2466,6 +2466,8 @@ class ResultPatch(BaseModel):
     params: dict[str, Any] | None = None
     reset_params: bool = False
     run: bool = True  # False: only store them
+    # Comet: add the comet at {"point": [x, y]} or inside {"polygon": [[x, y], ...]} (image px).
+    add_comet: dict[str, Any] | None = None
 
 
 class ColocFigureBody(BaseModel):
@@ -2730,6 +2732,15 @@ def api_patch_result(analysis_id: str, file_id: str, body: ResultPatch, owner_id
         from nd2utils import edu_results
 
         out["edits"] = edu_results.set_edits(analysis_id, file_id, body.marks, body.edu_deleted)
+    if body.add_comet is not None and analyses.rec_type(rec) == "comet":
+        try:
+            out.update(analyses.add_comet(rec, owner_id, file_id, body.add_comet))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Image not found."}) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=422, detail={"code": "no_comet", "message": str(exc)}) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail={"code": "invalid_request", "message": str(exc)}) from exc
     if (body.lines is not None or body.rois is not None or body.plot_style is not None) and analyses.rec_type(rec) == "coloc":
         from nd2utils import coloc_results
 

@@ -1316,6 +1316,9 @@ export interface Comet {
   head?: { cx: number; cy: number; r: number } | null;
   metrics?: Record<string, number>;
   profiles?: { comet: number[]; head: number[]; tail: number[] };
+  /** Added by hand: where (a click or an outline), found again at every run. */
+  manual?: boolean;
+  seed?: { point?: number[]; polygon?: number[][] };
 }
 
 export interface CometResult {
@@ -1494,7 +1497,7 @@ export async function previewAnalysis<T = CometResult>(id: string, fileId: strin
   );
 }
 
-export async function patchAnalysisResult(
+export async function patchAnalysisResult<R = ColocResult>(
   id: string,
   fileId: string,
   body: {
@@ -1508,8 +1511,10 @@ export async function patchAnalysisResult(
     lines?: ColocLine[];
     rois?: ColocRoi[];
     plot_style?: Partial<ColocPlotStyle>;
+    /** Comet: find and add the comet at a point or inside an outline (image px). */
+    add_comet?: { point: [number, number] } | { polygon: [number, number][] };
   },
-): Promise<{ result?: ColocResult; queued?: number }> {
+): Promise<{ result?: R; queued?: number; added?: number; replaced?: number[] }> {
   return json(await send(`/api/analyses/${id}/results/${fileId}`, "PATCH", body));
 }
 

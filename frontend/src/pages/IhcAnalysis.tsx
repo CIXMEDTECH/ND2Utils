@@ -164,6 +164,7 @@ function useIhcPreview({
   force,
   enabled,
   image,
+  viewDelay = 250,
 }: {
   analysisId: string;
   fileId: string | null;
@@ -177,6 +178,8 @@ function useIhcPreview({
   enabled: boolean;
   /** Send the pixels, too (not needed on top of a slide). */
   image: boolean;
+  /** ms to wait before asking when only the region moved; edited parameters wait 250 ms for more typing. */
+  viewDelay?: number;
 }) {
   const lang = useApp((s) => s.lang);
   const [preview, setPreview] = useState<{ key: string; result: IhcPreview } | null>(null);
@@ -185,7 +188,9 @@ function useIhcPreview({
   const dirty = Boolean(draft) && !sameParams(draft, saved, IHC_SCORING_KEYS);
   const wanted = enabled && Boolean(fileId) && Boolean(draft) && (dirty || !hasResult || force);
   // Grading thresholds are applied in the browser: only detection parameters need a new preview.
-  const key = `${fileId}:${draft ? detectionKey(draft) : ""}:${JSON.stringify(region)}:${version}:${image}`;
+  const detection = `${fileId}:${draft ? detectionKey(draft) : ""}:${version}:${image}`;
+  const key = `${detection}:${JSON.stringify(region)}`;
+  const asked = useRef("");
 
   useEffect(() => {
     setError(null);
@@ -195,18 +200,20 @@ function useIhcPreview({
     }
     const ctrl = new AbortController();
     setBusy(true);
+    const delay = asked.current === detection ? viewDelay : 250;
+    asked.current = detection;
     const handle = window.setTimeout(() => {
       const body: Record<string, unknown> = { ...draft, image };
       if (region) body.region = region;
       void previewAnalysis<IhcPreview>(analysisId, fileId, body, ctrl.signal)
         .then((result) => {
-          if (ctrl.signal.aborted) return;
+          if (ctrl.signal.aborted || (result as { superseded?: boolean }).superseded) return;
           if (result.error) setError(result.error);
           else setPreview({ key, result });
         })
         .catch((err) => !ctrl.signal.aborted && setError(detailMessage(err, lang)))
         .finally(() => !ctrl.signal.aborted && setBusy(false));
-    }, 250);
+    }, delay);
     return () => {
       window.clearTimeout(handle);
       ctrl.abort();
@@ -425,6 +432,8 @@ export function IhcDetail() {
     // Also while the analysis runs, so the next parameters can be tuned meanwhile.
     enabled: !onSlide || Boolean(region),
     image: !onSlide,
+    // The slide viewer has already waited for the view to come to rest.
+    viewDelay: onSlide ? 30 : 250,
   });
   // No result yet: start with the preview.
   useEffect(() => {
@@ -499,18 +508,25 @@ export function IhcDetail() {
       .catch((err) => setError(detailMessage(err, lang)));
   }
 
+  // Each layer is built once from its own data (decoding ~100 000 cells takes a while), so a new
+  // live view only swaps the outline layer.
+  const detail = showOverlay ? (onSlide ? live : tab === "preview" ? pv.preview : null) : null;
+  const detailRect = useRef<readonly number[] | null>(null);
+  detailRect.current = detail?.region_um ?? null;
+  const tissueOverlay = useMemo(() => (tissueInfo ? tissueLayer(tissueInfo) : null), [tissueInfo]);
+  const regionOverlay = useMemo(() => (regions.length ? regionLayer(regions) : null), [regions]);
+  const map = cellMap?.fileId === selectedId ? cellMap.map : null;
+  const cellOverlay = useMemo(() => (map ? cellLayer(map, detailRect) : null), [map]);
+  const outlineOverlay = useMemo(() => (detail ? outlineLayer(detail) : null), [detail]);
   const layers = useMemo(() => {
-    const out: Layer[] = [];
     const whole = onSlide || tab === "overview";
-    if (whole && showTissue && tissueInfo) out.push(tissueLayer(tissueInfo));
-    if (whole && regions.length) out.push(regionLayer(regions));
-    if (showOverlay) {
-      const detail = onSlide ? live : tab === "preview" ? pv.preview : null;
-      if (whole && analyzedAt !== null && cellMap?.fileId === selectedId) out.push(cellLayer(cellMap.map, detail?.region_um));
-      if (detail) out.push(outlineLayer(detail));
-    }
-    return out;
-  }, [analyzedAt, cellMap, live, onSlide, pv.preview, regions, selectedId, showOverlay, showTissue, tab, tissueInfo]);
+    return [
+      whole && showTissue && tissueOverlay,
+      whole && regionOverlay,
+      whole && showOverlay && analyzedAt !== null && cellOverlay,
+      outlineOverlay,
+    ].filter((l): l is Layer => Boolean(l));
+  }, [analyzedAt, cellOverlay, onSlide, outlineOverlay, regionOverlay, showOverlay, showTissue, tab, tissueOverlay]);
   const autoTissueOd = tissueInfo?.auto ? tissueInfo.tissue_od : draft?.tissue_od === 0 ? pv.preview?.tissue_od : undefined;
 
   // Colour adjustment: the one of the slide viewer, remembered per image. Display only.

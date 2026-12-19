@@ -48,7 +48,8 @@ function liveRegion(view: ViewState, info: SlideInfo, um: number, current: numbe
     const [cx, cy, cw, ch] = current;
     if (x0 >= cx - 1 && y0 >= cy - 1 && x1 <= cx + cw + 1 && y1 <= cy + ch + 1 && cw * ch < 6 * w * h) return current;
   }
-  const margin = Math.min(0.15, Math.max(0, (Math.sqrt(LIVE_UM2 / (w * h)) - 1) / 2), Math.max(0, (LIVE_UM / Math.max(w, h) - 1) / 2));
+  // The margin stays a little inside the server's limit, which rounding could otherwise cross.
+  const margin = Math.min(0.15, Math.max(0, (Math.sqrt((0.97 * LIVE_UM2) / (w * h)) - 1) / 2), Math.max(0, ((0.97 * LIVE_UM) / Math.max(w, h) - 1) / 2));
   const x = Math.max(0, x0 - margin * w);
   const y = Math.max(0, y0 - margin * h);
   return [x, y, Math.min(info.width * um, x1 + margin * w) - x, Math.min(info.height * um, y1 + margin * h) - y].map((v) => Math.round(v * 10) / 10);

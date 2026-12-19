@@ -186,7 +186,7 @@ export function SlideStage({
 
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<
-    | { kind: "pan"; x: number; y: number }
+    | { kind: "pan"; x: number; y: number; trail: { x: number; y: number; t: number }[] }
     | { kind: "select"; x0: number; y0: number; rect: Rect | null }
     | { kind: "lasso"; x: number; y: number; points: [number, number][] }
     | { kind: "pinch"; dist: number; mx: number; my: number }
@@ -208,10 +208,17 @@ export function SlideStage({
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 120 : 1;
       const rawDelta = Math.max(-72, Math.min(72, event.deltaY * unit));
       // Trackpad pinch arrives as ctrl+wheel with small deltas; keep wheel zoom smooth and gentle.
-      const speed = event.ctrlKey ? 0.006 : 0.0012;
       const box = stage.getBoundingClientRect();
-      viewer.zoomBy(Math.exp(-rawDelta * speed), { x: event.clientX - box.left, y: event.clientY - box.top }, false);
+      const at = { x: event.clientX - box.left, y: event.clientY - box.top };
+      // A mouse wheel moves in notches: each one zooms a good step, eased. A trackpad sends a
+      // stream of small deltas that follow the fingers directly. Decided per gesture.
+      const now = performance.now();
+      if (now - wheel.last > 120) wheel.notched = !event.ctrlKey && (event.deltaMode !== 0 || Math.abs(event.deltaY) >= 50 || event.deltaY % 4.000244140625 === 0);
+      wheel.last = now;
+      if (wheel.notched) viewer.zoomBy(Math.exp(-Math.sign(rawDelta) * Math.min(1, Math.max(0.5, Math.abs(rawDelta) / 60)) * 0.35), at, true);
+      else viewer.zoomBy(Math.exp(-rawDelta * (event.ctrlKey ? 0.006 : 0.0025)), at, false);
     };
+    const wheel = { last: 0, notched: false };
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
   }, [viewer]);
@@ -231,6 +238,7 @@ export function SlideStage({
 
   function onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
     if (!viewer || event.button > 0 || isControl(event.target)) return;
+    viewer.halt();
     event.currentTarget.setPointerCapture(event.pointerId);
     event.currentTarget.focus({ preventScroll: true });
     const p = local(event);
@@ -249,7 +257,7 @@ export function SlideStage({
       gesture.current = { kind: "select", x0: img.x, y0: img.y, rect: null };
       callbacks.current.onSelection(null, false);
     } else {
-      gesture.current = { kind: "pan", x: p.x, y: p.y };
+      gesture.current = { kind: "pan", x: p.x, y: p.y, trail: [{ ...p, t: event.timeStamp }] };
       setPanning(true);
     }
   }
@@ -273,7 +281,10 @@ export function SlideStage({
       gesture.current = { kind: "pinch", dist, mx, my };
     } else if (g.kind === "pan") {
       viewer.panBy(p.x - g.x, p.y - g.y);
-      gesture.current = { kind: "pan", x: p.x, y: p.y };
+      g.x = p.x;
+      g.y = p.y;
+      g.trail.push({ ...p, t: event.timeStamp });
+      while (g.trail.length > 2 && event.timeStamp - g.trail[0].t > 100) g.trail.shift();
     } else if (g.kind === "lasso") {
       if (Math.hypot(p.x - g.x, p.y - g.y) < 3) return;
       const img = viewer.screenToImage(p.x, p.y);
@@ -310,11 +321,18 @@ export function SlideStage({
       callbacks.current.onSelection?.(rect, true);
     }
     if (pointers.current.size === 0) {
+      // Let go while moving: the slide glides on, as it does on a phone.
+      if (g?.kind === "pan" && viewer && event.type === "pointerup") {
+        const first = g.trail[0];
+        const last = g.trail[g.trail.length - 1];
+        const dt = last.t - first.t;
+        if (dt > 0 && event.timeStamp - last.t < 60) viewer.glideBy((last.x - first.x) / dt, (last.y - first.y) / dt);
+      }
       gesture.current = null;
       setPanning(false);
     } else if (pointers.current.size === 1) {
       const [only] = [...pointers.current.values()];
-      gesture.current = { kind: "pan", x: only.x, y: only.y };
+      gesture.current = { kind: "pan", x: only.x, y: only.y, trail: [{ ...only, t: event.timeStamp }] };
     }
   }
 

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Export as ExportIcon, SpinnerGap, SunDim, WarningCircle } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CaretLeft, CaretRight, Cursor, Eraser, Export as ExportIcon, PlusCircle, SpinnerGap, SunDim, WarningCircle } from "@phosphor-icons/react";
 import { Glass } from "../components/Glass";
 import { Shell } from "../components/Shell";
 import { ZoomStage } from "../components/ZoomStage";
+import { CometOverlay, type CometSeed, type CometTool } from "../components/analysis/CometOverlay";
 import {
   Advanced,
   AnalysisCards,
@@ -28,6 +29,7 @@ import {
   exportAnalysis,
   getAnalysis,
   getCometResult,
+  patchAnalysisResult,
   patchCometResult,
   runAnalysis,
   updateAnalysis,
@@ -234,7 +236,16 @@ export function AnalysisDetail() {
   const [draft, setDraft] = useState<CometParams | null>(null);
   const [exporting, setExporting] = useState(false);
   const [display, setDisplay] = useState<DisplaySettings>(DEFAULT_DISPLAY);
+  const [showDisplay, setShowDisplay] = useState(false);
+  const [tool, setTool] = useState<CometTool>("select");
+  const [hoverKey, setHoverKey] = useState<number | null>(null);
+  const [working, setWorking] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null);
+  // Earlier sets of deleted comets of the shown image, for undo.
+  const undo = useRef<{ fileId: string; deleted: number[] }[]>([]);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const zh = String(lang).startsWith("zh");
+  const L = (a: string, b: string) => (zh ? a : b);
 
   const busy = info?.status === "running" || info?.status === "queued";
   const files = useMemo(() => info?.files ?? [], [info]);
@@ -319,16 +330,118 @@ export function AnalysisDetail() {
   const deleted = useMemo(() => new Set(isPreview ? [] : (result?.deleted ?? [])), [result, isPreview]);
   const counts = cometCounts(shown, deleted);
   const activeComet = shown?.comets.find((c) => c.key === activeKey) ?? null;
+  const looked = activeComet ?? shown?.comets.find((c) => c.key === hoverKey) ?? null;
 
-  async function toggleComet(c: Comet) {
+  useEffect(() => {
+    if (!notice) return;
+    const handle = window.setTimeout(() => setNotice(null), notice.bad ? 4000 : 2500);
+    return () => window.clearTimeout(handle);
+  }, [notice]);
+
+  async function saveDeleted(next: Set<number>) {
     if (!result || !selectedId || isPreview) return;
-    const next = new Set(deleted);
-    if (next.has(c.key)) next.delete(c.key);
-    else next.add(c.key);
+    undo.current.push({ fileId: selectedId, deleted: result.deleted ?? [] });
     setResult({ ...result, deleted: [...next] });
-    await patchCometResult(analysisId, selectedId, { deleted: [...next] });
+    try {
+      await patchCometResult(analysisId, selectedId, { deleted: [...next] });
+    } catch (err) {
+      setError(detailMessage(err, lang));
+    }
     void load();
   }
+
+  /** Toggle comets (a click), or delete them all (drawn around). Unmeasured ones cannot count. */
+  function deleteComets(keys: number[], toggle: boolean) {
+    const next = new Set(deleted);
+    const measured = keys.filter((k) => shown?.comets.find((c) => c.key === k)?.status !== "invalid");
+    if (!measured.length) {
+      setNotice({ text: L("灰色的无效对象不计入统计；漏算的彗星请用“添加”圈出来", "Grey objects are not counted; outline a missed comet with Add"), bad: true });
+      return;
+    }
+    for (const k of measured) {
+      if (toggle && next.has(k)) next.delete(k);
+      else next.add(k);
+    }
+    if (!toggle) setNotice({ text: L(`已删除 ${measured.length} 个彗星`, `${measured.length} comets deleted`) });
+    void saveDeleted(next);
+  }
+
+  async function addComet(seed: CometSeed) {
+    if (!result || !selectedId || isPreview || working) return;
+    setWorking(true);
+    const before = result.deleted ?? [];
+    try {
+      const out = await patchAnalysisResult<CometResult>(analysisId, selectedId, { add_comet: seed });
+      if (out.result) setResult(out.result);
+      if (out.added != null) {
+        undo.current.push({ fileId: selectedId, deleted: [...before, out.added] });
+        setActiveKey(out.added);
+      }
+      setNotice({
+        text: out.replaced?.length
+          ? L(`已添加，并替换了原来的 ${out.replaced.length} 个对象`, `Added; it replaces ${out.replaced.length} object(s)`)
+          : L("已添加彗星", "Comet added"),
+      });
+      void load();
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      setNotice({
+        text:
+          code === "no_comet"
+            ? "point" in seed
+              ? L("这里没有找到彗星。可以按住鼠标把它圈起来", "No comet here. Hold the button and draw around it")
+              : L("圈内没有找到彗星", "No comet inside the outline")
+            : detailMessage(err, lang),
+        bad: true,
+      });
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function undoLast() {
+    const last = undo.current.pop();
+    if (!last || !result || last.fileId !== selectedId) return;
+    setResult({ ...result, deleted: last.deleted });
+    await patchCometResult(analysisId, last.fileId, { deleted: last.deleted });
+    setNotice({ text: L("已撤销", "Undone") });
+    void load();
+  }
+
+  // Comets in reading order, for stepping through them.
+  const ordered = useMemo(() => (shown?.comets ?? []).filter((c) => c.num != null).sort((a, b) => (a.num ?? 0) - (b.num ?? 0)), [shown]);
+  const step = (by: number) => {
+    if (!ordered.length) return;
+    const at = ordered.findIndex((c) => c.key === activeKey);
+    setActiveKey(ordered[(at < 0 ? (by > 0 ? -1 : 0) : at) + by < 0 ? ordered.length - 1 : ((at < 0 ? (by > 0 ? -1 : 0) : at) + by) % ordered.length].key);
+  };
+
+  // Keys: V / A / D pick the tool, ← → step through the comets, Delete deletes or restores, ⌘Z undoes.
+  const keys = useRef<(e: KeyboardEvent) => void>(() => undefined);
+  keys.current = (e: KeyboardEvent) => {
+    const el = e.target as HTMLElement | null;
+    if (el?.closest("input, textarea, select, [contenteditable]")) return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      void undoLast();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === "v" || k === "escape") setTool("select");
+    else if (k === "a" && !isPreview) setTool("add");
+    else if (k === "d" && !isPreview) setTool("delete");
+    else if (e.key === "ArrowRight" || e.key === "ArrowDown") step(1);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") step(-1);
+    else if ((e.key === "Delete" || e.key === "Backspace") && activeComet && !isPreview) deleteComets([activeComet.key], true);
+    else return;
+    e.preventDefault();
+  };
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => keys.current(e);
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, []);
 
   async function applyAll() {
     if (!draft) return;
@@ -431,6 +544,7 @@ export function AnalysisDetail() {
                         onClick={() => {
                           setSelectedId(f.file_id);
                           setActiveKey(null);
+                          undo.current = [];
                         }}
                         className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm ${f.file_id === selectedId ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "hover:bg-[var(--bg)]"}`}
                       >
@@ -473,52 +587,53 @@ export function AnalysisDetail() {
               media={<canvas ref={canvasRef} role="img" aria-label={selected?.name ?? ""} className="block max-h-none max-w-none" />}
               mediaOverlay={
                 shown && !shown.error ? (
-                  <svg viewBox={`0 0 ${shown.width} ${shown.height}`} className="absolute inset-0 h-full w-full" preserveAspectRatio="none">
-                    {shown.comets.map((c) => {
-                      const status = deleted.has(c.key) ? "deleted" : c.status;
-                      const color = statusColor(status);
-                      const pts = (c.hull ?? c.outline).map((p) => p.join(",")).join(" ");
-                      const active = c.key === activeKey;
-                      return (
-                        <g
-                          key={c.key}
-                          data-no-pan
-                          style={{ pointerEvents: "auto", cursor: isPreview ? "default" : "pointer" }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveKey(c.key);
-                            if (e.altKey || e.detail === 2) return;
-                            if (c.status !== "invalid") void toggleComet(c);
-                          }}
-                          onMouseEnter={() => setActiveKey(c.key)}
-                        >
-                          <polygon
-                            points={pts}
-                            fill={active ? `${color}22` : "transparent"}
-                            stroke={color}
-                            strokeWidth={active ? 2.5 : 1.5}
-                            strokeDasharray={status === "deleted" ? "6 4" : isPreview ? "2 2" : undefined}
-                            vectorEffect="non-scaling-stroke"
-                          />
-                          {c.head && status !== "invalid" && (
-                            <circle cx={c.head.cx} cy={c.head.cy} r={c.head.r} fill="none" stroke={status === "deleted" ? color : "#22c55e"} strokeWidth={1.3} vectorEffect="non-scaling-stroke" />
-                          )}
-                          {c.num && (
-                            <text
-                              x={Math.max(...(c.hull ?? c.outline).map((p) => p[0])) + 4}
-                              y={Math.min(...(c.hull ?? c.outline).map((p) => p[1])) + 14}
-                              fill={color}
-                              fontSize={Math.max(12, shown.width / 70)}
-                              fontWeight={600}
-                            >
-                              {c.num}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    })}
-                  </svg>
+                  <CometOverlay
+                    shown={shown}
+                    deleted={deleted}
+                    tool={isPreview ? "select" : tool}
+                    editable={!isPreview && Boolean(result)}
+                    selectedKey={activeKey}
+                    hoverKey={hoverKey}
+                    color={statusColor}
+                    onSelect={setActiveKey}
+                    onHover={setHoverKey}
+                    onAdd={(seed) => void addComet(seed)}
+                    onDelete={deleteComets}
+                  />
                 ) : null
+              }
+              onTap={(target) => !target.closest("g") && tool === "select" && setActiveKey(null)}
+              toolbarExtra={
+                <>
+                  {(
+                    [
+                      ["select", Cursor, L("选择", "Select"), "V", L("点击彗星查看数据；拖动平移", "Click a comet to see it; drag to pan")],
+                      ["add", PlusCircle, L("添加", "Add"), "A", L("点击漏检的彗星自动识别；按住拖动圈出它（可拆开粘连的彗星）", "Click a missed comet to find it; drag around it (splits touching comets)")],
+                      ["delete", Eraser, L("删除", "Delete"), "D", L("点击删除或恢复一个；按住拖动圈住多个一起删除", "Click to delete or restore one; drag around several to delete them")],
+                    ] as const
+                  ).map(([id, Icon, label, key, hint]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={id !== "select" && (isPreview || !result)}
+                      onClick={() => setTool(id)}
+                      aria-pressed={tool === id}
+                      title={`${hint}（${key}）`}
+                      className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 disabled:opacity-40 ${tool === id ? (id === "delete" ? "bg-red-400 text-slate-950" : id === "add" ? "bg-emerald-400 text-slate-950" : "bg-sky-400 text-slate-950") : "hover:bg-white/10"}`}
+                    >
+                      <Icon size={14} weight={tool === id ? "fill" : "regular"} />
+                      {label}
+                    </button>
+                  ))}
+                  <button type="button" onClick={() => void undoLast()} title={L("撤销（⌘Z）", "Undo (⌘Z)")} aria-label={L("撤销", "Undo")} className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-white/10">
+                    <ArrowCounterClockwise size={14} />
+                  </button>
+                  <span className="mx-1 h-4 w-px bg-white/10" aria-hidden />
+                  <button type="button" onClick={() => setShowDisplay((v) => !v)} aria-pressed={showDisplay} className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 ${showDisplay ? "bg-white/15 text-white" : "hover:bg-white/10"}`}>
+                    <SunDim size={14} />
+                    {t(lang, "displayAdjust")}
+                  </button>
+                </>
               }
             >
               <div className="absolute left-3 top-3 z-20 flex flex-wrap items-center gap-1.5 rounded-xl bg-black/60 px-2.5 py-1.5 text-xs text-white/80 backdrop-blur">
@@ -531,7 +646,21 @@ export function AnalysisDetail() {
                   </span>
                 ))}
               </div>
-              <div
+              {(working || notice || (tool !== "select" && !isPreview)) && (
+                <p
+                  className={`absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs shadow-lg backdrop-blur ${notice?.bad ? "bg-red-950/85 text-red-100" : "bg-black/75 text-white/90"}`}
+                >
+                  {working && <SpinnerGap size={13} className="animate-spin" />}
+                  {working
+                    ? L("正在识别…", "Finding the comet…")
+                    : notice
+                      ? notice.text
+                      : tool === "add"
+                        ? L("点击漏检的彗星，或按住拖动把它圈起来 · Esc 退出", "Click a missed comet, or drag around it · Esc to stop")
+                        : L("点击删除/恢复一个，或按住拖动圈住多个 · Esc 退出", "Click to delete/restore one, or drag around several · Esc to stop")}
+                </p>
+              )}
+              {showDisplay && <div
                 className="absolute right-3 top-3 z-20 grid w-56 gap-1.5 rounded-xl bg-black/70 px-3 py-2.5 text-xs text-white/85 backdrop-blur"
                 title={t(lang, "displayHint")}
               >
@@ -574,7 +703,7 @@ export function AnalysisDetail() {
                     <span className="text-right font-mono tabular-nums">{label === "gammaLabel" ? value.toFixed(2) : value}</span>
                   </label>
                 ))}
-              </div>
+              </div>}
             </ZoomStage>
           )}
         </main>
@@ -704,32 +833,56 @@ export function AnalysisDetail() {
                   ))}
                 </datalist>
               </label>
-              {activeComet?.metrics ? (
+              {looked ? (
                 <div className="mt-4">
-                  <h3 className="flex items-center justify-between text-sm font-semibold">
+                  <h3 className="flex items-center gap-1.5 text-sm font-semibold">
                     <span>
-                      {t(lang, "cometNo")} {activeComet.num}
+                      {looked.num ? `${t(lang, "cometNo")} ${looked.num}` : L("未计入的对象", "Object not counted")}
                     </span>
-                    <span className="text-xs font-normal" style={{ color: STATUS_COLOR[deleted.has(activeComet.key) ? "deleted" : activeComet.status] }}>
-                      {t(lang, `status_${deleted.has(activeComet.key) ? "deleted" : activeComet.status}` as MsgKey)}
+                    {looked.manual && <span className="rounded bg-emerald-500/15 px-1 text-2xs font-medium text-emerald-500">{L("手动添加", "added by hand")}</span>}
+                    <span className="text-xs font-normal" style={{ color: STATUS_COLOR[deleted.has(looked.key) ? "deleted" : looked.status] }}>
+                      {t(lang, `status_${deleted.has(looked.key) ? "deleted" : looked.status}` as MsgKey)}
+                    </span>
+                    <span className="ml-auto flex items-center gap-0.5">
+                      <button type="button" onClick={() => step(-1)} aria-label={L("上一个", "Previous")} title={L("上一个（←）", "Previous (←)")} className="rounded-md p-1 text-[var(--text-dim)] hover:bg-[var(--bg)] hover:text-[var(--text)]">
+                        <CaretLeft size={14} />
+                      </button>
+                      <button type="button" onClick={() => step(1)} aria-label={L("下一个", "Next")} title={L("下一个（→）", "Next (→)")} className="rounded-md p-1 text-[var(--text-dim)] hover:bg-[var(--bg)] hover:text-[var(--text)]">
+                        <CaretRight size={14} />
+                      </button>
                     </span>
                   </h3>
-                  <ProfileChart comet={activeComet} lang={lang} />
-                  <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-xs">
-                    {DETAIL_METRICS.map((k) => (
-                      <div key={k} className="flex justify-between gap-2">
-                        <dt className="truncate text-[var(--text-dim)]">{k}</dt>
-                        <dd className="tabular-nums">{fmt(activeComet.metrics?.[k])}</dd>
-                      </div>
-                    ))}
-                  </dl>
+                  {looked.metrics ? (
+                    <>
+                      <ProfileChart comet={looked} lang={lang} />
+                      <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-xs">
+                        {DETAIL_METRICS.map((k) => (
+                          <div key={k} className="flex justify-between gap-2">
+                            <dt className="truncate text-[var(--text-dim)]">{k}</dt>
+                            <dd className="tabular-nums">{fmt(looked.metrics?.[k])}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </>
+                  ) : (
+                    <p className="mt-1 text-xs leading-5 text-[var(--text-dim)]">
+                      {t(lang, "status_invalid")}: {looked.reasons.join(", ")}
+                      <br />
+                      {L("如果它其实是彗星（或几个粘在一起），用“添加”点击或圈出来。", "If it is a comet (or several touching), click or outline it with Add.")}
+                    </p>
+                  )}
+                  {looked.metrics && !isPreview && result && (
+                    <button
+                      type="button"
+                      onClick={() => deleteComets([looked.key], true)}
+                      className={`mt-3 inline-flex min-h-8 w-full items-center justify-center gap-1.5 rounded-xl border px-2 text-sm ${deleted.has(looked.key) ? "border-[var(--line-strong)] hover:border-[var(--accent)] hover:text-[var(--accent)]" : "border-red-400/40 text-red-500 hover:bg-red-500/10"}`}
+                    >
+                      {deleted.has(looked.key) ? L("恢复这个彗星", "Restore this comet") : L("删除这个彗星（Delete）", "Delete this comet (Delete)")}
+                    </button>
+                  )}
                 </div>
-              ) : activeComet ? (
-                <p className="mt-3 text-xs text-[var(--text-dim)]">
-                  {t(lang, "status_invalid")}: {activeComet.reasons.join(", ")}
-                </p>
               ) : (
-                <p className="mt-3 text-xs text-[var(--text-dim)]">{t(lang, "cometHoverHint")}</p>
+                <p className="mt-3 text-xs leading-5 text-[var(--text-dim)]">{L("点击图上的彗星查看曲线和数值；← → 逐个查看。", "Click a comet to see its profile and values; ← → step through them.")}</p>
               )}
             </section>
           )}

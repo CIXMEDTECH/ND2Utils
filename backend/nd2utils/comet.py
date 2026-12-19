@@ -243,10 +243,18 @@ def auto_level(seg: np.ndarray, method: str) -> int:
     return int(fn(seg))
 
 
-def segment_level(gray: np.ndarray, params: "CometParams | bool | None" = None) -> tuple[np.ndarray, int]:
-    """Foreground mask and the threshold level that produced it."""
-    if not isinstance(params, CometParams):
-        params = CometParams(background_correction=True if params is None else bool(params))
+def _opening(mask: np.ndarray, n: int) -> np.ndarray:
+    """ImageJ binary dilate() ×n then erode() ×n with a normal LUT = opening of the foreground
+    (three 3×3 passes = one 7×7 pass)."""
+    if n <= 0:
+        return mask
+    size = 2 * n + 1
+    opened = ndimage.minimum_filter(mask.astype(np.uint8), size=size, mode="nearest")
+    return ndimage.maximum_filter(opened, size=size, mode="nearest").astype(bool)
+
+
+def _segment(gray: np.ndarray, params: "CometParams") -> tuple[np.ndarray, np.ndarray, int]:
+    """Image the threshold applies to, the foreground mask and the level."""
     seg = gray
     if params.background_correction:
         if params.median_radius > 0:
@@ -258,15 +266,15 @@ def segment_level(gray: np.ndarray, params: "CometParams | bool | None" = None) 
         level = auto_level(seg, params.threshold_method) + int(params.threshold_offset)
     level = min(254, max(0, level))
     mask = seg > level  # dark background: foreground = pixels above the level
-    # ImageJ binary dilate() ×3 then erode() ×3 with a normal LUT = opening of the foreground
-    # (three 3×3 passes = one 7×7 pass).
-    n = int(params.opening_iterations)
-    if n <= 0:
-        return mask, level
-    size = 2 * n + 1
-    opened = ndimage.minimum_filter(mask.astype(np.uint8), size=size, mode="nearest")
-    opened = ndimage.maximum_filter(opened, size=size, mode="nearest")
-    return opened.astype(bool), level
+    return seg, _opening(mask, int(params.opening_iterations)), level
+
+
+def segment_level(gray: np.ndarray, params: "CometParams | bool | None" = None) -> tuple[np.ndarray, int]:
+    """Foreground mask and the threshold level that produced it."""
+    if not isinstance(params, CometParams):
+        params = CometParams(background_correction=True if params is None else bool(params))
+    _, mask, level = _segment(gray, params)
+    return mask, level
 
 
 def segment(gray: np.ndarray, params: "CometParams | bool | None" = True) -> np.ndarray:
@@ -545,90 +553,203 @@ def analyze(planes: list[np.ndarray], params: CometParams | None = None, um_per_
             continue
         num += 1
         entry["num"] = num
-        hull, poly, perimeter = convex_hull(part.shape)
-        hist = np.bincount(hull.values(meas), minlength=256)
-        circ = 4.0 * math.pi * hull.area / (perimeter * perimeter) if perimeter > 0 else 0.0
-        head: Shape | None = None
-        r = 0
-        ok = False
-        if params.head_mode in ("auto", "brightest"):
-            head, r, ok = brightest_head(hull, meas, hist, circ)
-        if (params.head_mode == "auto" and not ok) or params.head_mode == "profile":
-            r = head_edge(hull, meas, circ) // 2
-            head = _disc_head(hull, r)
-        fc = front_centroid(hull)
-        _correct_background(meas, hull)
-
-        comet_vals = hull.values(meas).astype(np.float64)
-        comet_area = float(hull.area)
-        comet_int = float(comet_vals.mean()) if comet_vals.size else 0.0
-        comet_dna = comet_area * comet_int
-        head_area = float(head.area) if head else 0.0
-        head_vals = head.values(meas).astype(np.float64) if head else np.zeros(0)
-        head_int = float(head_vals.mean()) if head_vals.size else 0.0
-        head_dna = head_area * head_int
-        head_len = float(head.w) if head else 0.0
-        tail_area = comet_area - head_area
-        tail_dna = comet_dna - head_dna
-        frac = tail_dna / comet_dna if comet_dna > 0 else 0.0
-        tail_len = max(float(hull.w) - head_len, 0.0)
-        head_cx = x_intensity_centroid(head, meas) if head else hull.x
-        tail_mask = hull.mask.copy()
-        if head:
-            tail_mask[head.y - hull.y : head.y - hull.y + head.h, head.x - hull.x : head.x - hull.x + head.w] &= ~head.mask
-        tail = _tight(hull.x, hull.y, tail_mask)
-        tail_cx = x_intensity_centroid(tail, meas) if tail else head_cx
-        metrics = {
-            "CometArea": comet_area,
-            "CometIntensity": comet_int,
-            "CometLength": float(hull.w),
-            "CometDNA": comet_dna,
-            "HeadArea": head_area,
-            "HeadIntensity": head_int,
-            "HeadLength": head_len,
-            "HeadDNA": head_dna,
-            "HeadDNAPercent": 100.0 * head_dna / comet_dna if comet_dna > 0 else 0.0,
-            "TailArea": tail_area,
-            "TailIntensity": tail_dna / tail_area if tail_area > 0 else 0.0,
-            "TailLength": tail_len,
-            "TailDNA": tail_dna,
-            "TailDNAPercent": 100.0 * frac,
-            "TailMoment": tail_len * frac,
-            "OliveMoment": frac * abs(tail_cx - head_cx),
-        }
-        if um_per_px and um_per_px > 0:
-            metrics.update(
-                {
-                    "CometLength_um": metrics["CometLength"] * um_per_px,
-                    "HeadLength_um": head_len * um_per_px,
-                    "TailLength_um": tail_len * um_per_px,
-                    "CometArea_um2": comet_area * um_per_px * um_per_px,
-                    "TailMoment_um": metrics["TailMoment"] * um_per_px,
-                    "OliveMoment_um": metrics["OliveMoment"] * um_per_px,
-                }
-            )
-        # Column profiles (per bounding-box column, divided by the hull height as OpenComet).
-        region = meas[hull.y : hull.y + hull.h, hull.x : hull.x + hull.w].astype(np.float64)
-        comet_prof = (region * hull.mask).sum(axis=0) / hull.h
-        head_prof = np.zeros(hull.w)
-        if head:
-            hm = np.zeros(hull.mask.shape, bool)
-            hm[head.y - hull.y : head.y - hull.y + head.h, head.x - hull.x : head.x - hull.x + head.w] = head.mask
-            head_prof = (region * hm).sum(axis=0) / hull.h
-        entry.update(
-            {
-                "hull": _map_points(poly, params.tail, ow, oh),
-                "head": {**_map_circle(hull.x + r, fc, params.tail, ow, oh), "r": r} if r > 0 else None,
-                "metrics": {k: round(v, 4) for k, v in metrics.items()},
-                "profiles": {
-                    "comet": [round(float(v), 2) for v in comet_prof],
-                    "head": [round(float(v), 2) for v in head_prof],
-                    "tail": [round(float(v), 2) for v in comet_prof - head_prof],
-                },
-            }
-        )
+        entry.update(_measure(part.shape, meas, params, ow, oh, um_per_px))
         comets.append(entry)
     return {"channel": channel, "width": ow, "height": oh, "threshold": level, "comets": comets}
+
+
+def _measure(shape: Shape, meas: np.ndarray, params: CometParams, ow: int, oh: int, um_per_px: float | None) -> dict[str, Any]:
+    """Head, metrics and profiles of one comet (`meas` is background-corrected under it)."""
+    hull, poly, perimeter = convex_hull(shape)
+    hist = np.bincount(hull.values(meas), minlength=256)
+    circ = 4.0 * math.pi * hull.area / (perimeter * perimeter) if perimeter > 0 else 0.0
+    head: Shape | None = None
+    r = 0
+    ok = False
+    if params.head_mode in ("auto", "brightest"):
+        head, r, ok = brightest_head(hull, meas, hist, circ)
+    if (params.head_mode == "auto" and not ok) or params.head_mode == "profile":
+        r = head_edge(hull, meas, circ) // 2
+        head = _disc_head(hull, r)
+    fc = front_centroid(hull)
+    _correct_background(meas, hull)
+
+    comet_vals = hull.values(meas).astype(np.float64)
+    comet_area = float(hull.area)
+    comet_int = float(comet_vals.mean()) if comet_vals.size else 0.0
+    comet_dna = comet_area * comet_int
+    head_area = float(head.area) if head else 0.0
+    head_vals = head.values(meas).astype(np.float64) if head else np.zeros(0)
+    head_int = float(head_vals.mean()) if head_vals.size else 0.0
+    head_dna = head_area * head_int
+    head_len = float(head.w) if head else 0.0
+    tail_area = comet_area - head_area
+    tail_dna = comet_dna - head_dna
+    frac = tail_dna / comet_dna if comet_dna > 0 else 0.0
+    tail_len = max(float(hull.w) - head_len, 0.0)
+    head_cx = x_intensity_centroid(head, meas) if head else hull.x
+    tail_mask = hull.mask.copy()
+    if head:
+        tail_mask[head.y - hull.y : head.y - hull.y + head.h, head.x - hull.x : head.x - hull.x + head.w] &= ~head.mask
+    tail = _tight(hull.x, hull.y, tail_mask)
+    tail_cx = x_intensity_centroid(tail, meas) if tail else head_cx
+    metrics = {
+        "CometArea": comet_area,
+        "CometIntensity": comet_int,
+        "CometLength": float(hull.w),
+        "CometDNA": comet_dna,
+        "HeadArea": head_area,
+        "HeadIntensity": head_int,
+        "HeadLength": head_len,
+        "HeadDNA": head_dna,
+        "HeadDNAPercent": 100.0 * head_dna / comet_dna if comet_dna > 0 else 0.0,
+        "TailArea": tail_area,
+        "TailIntensity": tail_dna / tail_area if tail_area > 0 else 0.0,
+        "TailLength": tail_len,
+        "TailDNA": tail_dna,
+        "TailDNAPercent": 100.0 * frac,
+        "TailMoment": tail_len * frac,
+        "OliveMoment": frac * abs(tail_cx - head_cx),
+    }
+    if um_per_px and um_per_px > 0:
+        metrics.update(
+            {
+                "CometLength_um": metrics["CometLength"] * um_per_px,
+                "HeadLength_um": head_len * um_per_px,
+                "TailLength_um": tail_len * um_per_px,
+                "CometArea_um2": comet_area * um_per_px * um_per_px,
+                "TailMoment_um": metrics["TailMoment"] * um_per_px,
+                "OliveMoment_um": metrics["OliveMoment"] * um_per_px,
+            }
+        )
+    # Column profiles (per bounding-box column, divided by the hull height as OpenComet).
+    region = meas[hull.y : hull.y + hull.h, hull.x : hull.x + hull.w].astype(np.float64)
+    comet_prof = (region * hull.mask).sum(axis=0) / hull.h
+    head_prof = np.zeros(hull.w)
+    if head:
+        hm = np.zeros(hull.mask.shape, bool)
+        hm[head.y - hull.y : head.y - hull.y + head.h, head.x - hull.x : head.x - hull.x + head.w] = head.mask
+        head_prof = (region * hm).sum(axis=0) / hull.h
+    return {
+        "hull": _map_points(poly, params.tail, ow, oh),
+        "head": {**_map_circle(hull.x + r, fc, params.tail, ow, oh), "r": r} if r > 0 else None,
+        "metrics": {k: round(v, 4) for k, v in metrics.items()},
+        "profiles": {
+            "comet": [round(float(v), 2) for v in comet_prof],
+            "head": [round(float(v), 2) for v in head_prof],
+            "tail": [round(float(v), 2) for v in comet_prof - head_prof],
+        },
+    }
+
+
+# --- comets marked by hand -----------------------------------------------------------------
+
+# How far (px) from a click the nearest foreground may be, and the half-size of the window that is
+# thresholded on its own when the click hit nothing (a comet too faint for the image's level).
+CLICK_REACH = 12
+LOCAL_WINDOW = 150
+
+
+def _component_at(mask: np.ndarray, x: int, y: int, reach: int) -> np.ndarray | None:
+    """The connected region at (x, y), or the nearest one within `reach` px."""
+    y0, x0 = max(0, y - reach), max(0, x - reach)
+    near = mask[y0 : y + reach + 1, x0 : x + reach + 1]
+    if not near.any():
+        return None
+    ys, xs = np.nonzero(near)
+    i = int(np.argmin((ys + y0 - y) ** 2 + (xs + x0 - x) ** 2))
+    if (ys[i] + y0 - y) ** 2 + (xs[i] + x0 - x) ** 2 > reach * reach:
+        return None
+    labels, _ = ndimage.label(mask, structure=np.ones((3, 3), bool))
+    return labels == labels[ys[i] + y0, xs[i] + x0]
+
+
+def _largest(mask: np.ndarray) -> np.ndarray | None:
+    labels, n = ndimage.label(mask, structure=np.ones((3, 3), bool))
+    if not n:
+        return None
+    return labels == int(np.argmax(np.bincount(labels.ravel())[1:])) + 1
+
+
+def _local_level(values: np.ndarray) -> float | None:
+    if values.size < 16 or int(values.min()) == int(values.max()):
+        return None
+    from skimage import filters
+
+    return float(filters.threshold_otsu(values))
+
+
+def _grow(seg: np.ndarray, x: int, y: int, opening: int) -> np.ndarray | None:
+    """A comet too faint for the image's threshold, grown from a click like a magic wand: from the
+    brightest spot near the click down to a third of the way to the local background."""
+    h, w = seg.shape
+    x0, y0 = max(0, x - LOCAL_WINDOW), max(0, y - LOCAL_WINDOW)
+    win = seg[y0 : y + LOCAL_WINDOW + 1, x0 : x + LOCAL_WINDOW + 1].astype(np.float64)
+    near = win[max(0, y - y0 - CLICK_REACH) : y - y0 + CLICK_REACH + 1, max(0, x - x0 - CLICK_REACH) : x - x0 + CLICK_REACH + 1]
+    background = float(np.median(win))
+    noise = 1.4826 * float(np.median(np.abs(win - background))) + 1.0
+    peak = float(np.percentile(near, 95))
+    if peak - background < 4 * noise:
+        return None  # glass
+    local = _component_at(_opening(win > background + (peak - background) / 3, opening), x - x0, y - y0, CLICK_REACH)
+    if local is None:
+        return None
+    comp = np.zeros((h, w), bool)
+    comp[y0 : y0 + win.shape[0], x0 : x0 + win.shape[1]] = local
+    return comp
+
+
+def _to_oriented(x: float, y: float, tail: str, ow: int, oh: int) -> tuple[float, float]:
+    """Inverse of `_map_xy`."""
+    if tail == "left":
+        return ow - x, y
+    if tail == "up":
+        return oh - y, x
+    if tail == "down":
+        return y, ow - x
+    return x, y
+
+
+def manual_comet(planes: list[np.ndarray], params: CometParams, seed: dict[str, Any], um_per_px: float | None = None) -> dict[str, Any] | None:
+    """A comet the user pointed at (`{"point": [x, y]}`) or drew around (`{"polygon": [[x, y], ...]}`),
+    in image px, found and measured like the others. None when there is nothing there.
+
+    A click takes the region the analysis found there; where it found none, a window around the
+    click is thresholded on its own. An outline takes the found foreground inside it (which splits
+    touching comets) or, when there is hardly any, thresholds the outlined pixels on their own."""
+    gray0, _ = to_gray8(planes, params.channel)
+    oh, ow = gray0.shape
+    gray = _orient(gray0, params.tail)
+    h, w = gray.shape
+    seg, mask, _ = _segment(gray, params)
+    smallest = max(16, params.min_area // 2)
+    comp: np.ndarray | None = None
+    if seed.get("polygon"):
+        from skimage.draw import polygon as fill
+
+        pts = np.array([_to_oriented(float(x), float(y), params.tail, ow, oh) for x, y in seed["polygon"]])
+        rr, cc = fill(pts[:, 1] - 0.5, pts[:, 0] - 0.5, shape=(h, w))
+        inside = np.zeros((h, w), bool)
+        inside[rr, cc] = True
+        comp = _largest(mask & inside)
+        if comp is None or comp.sum() < smallest:
+            level = _local_level(seg[inside])
+            comp = None if level is None else _largest(_opening(seg > level, int(params.opening_iterations)) & inside)
+    elif seed.get("point"):
+        fx, fy = _to_oriented(float(seed["point"][0]), float(seed["point"][1]), params.tail, ow, oh)
+        x, y = int(np.clip(math.floor(fx), 0, w - 1)), int(np.clip(math.floor(fy), 0, h - 1))
+        comp = _component_at(mask, x, y, CLICK_REACH)
+        if comp is None:
+            comp = _grow(seg, x, y, int(params.opening_iterations))
+    if comp is None or comp.sum() < smallest:
+        return None
+    shape = _tight(0, 0, ndimage.binary_fill_holes(comp))
+    if shape is None:
+        return None
+    entry: dict[str, Any] = {"status": "valid", "reasons": [], "manual": True, "seed": seed,
+                             "outline": _map_points(_outline(shape), params.tail, ow, oh)}
+    entry.update(_measure(shape, gray.copy(), params, ow, oh, um_per_px))
+    return entry
 
 
 # --- orientation ---------------------------------------------------------------------------

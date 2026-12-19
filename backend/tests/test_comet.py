@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from comet_synth import SPECS, comet_image
 
-from nd2utils.comet import CometParams, analyze, describe, huang_threshold
+from nd2utils.comet import CometParams, analyze, describe, huang_threshold, manual_comet
 
 
 def _java_huang(data: list[int]) -> int:
@@ -115,3 +115,46 @@ def test_calibrated_columns_and_statistics():
     assert m["TailLength_um"] == pytest.approx(m["TailLength"] * 0.5)
     stats = describe([1, 2, 3, 4])
     assert stats["median"] == 2.5 and stats["n"] == 4 and stats["sd"] == pytest.approx(1.2909944)
+
+
+def _with_trouble():
+    """SPECS plus a comet too faint for the image's threshold and two comets that touch."""
+    img, _ = comet_image(SPECS)
+    faint = comet_image([(640, 400, 24, 90, 140)], background=0, noise=0)[0] * 0.12
+    pair = comet_image([(300, 330, 26, 110, 150), (318, 372, 26, 110, 150)], background=0, noise=0)[0]
+    return (img + faint + pair).astype(np.uint16)
+
+
+def _centre(c):
+    return np.asarray(c["outline"]).mean(0)
+
+
+def test_comets_marked_by_hand():
+    img, p = _with_trouble(), CometParams()
+    auto = analyze([img], p)["comets"]
+    assert not any(np.abs(_centre(c) - (650, 400)).max() < 30 for c in auto)  # too faint
+    blob = [c for c in auto if np.abs(_centre(c) - (345, 352)).max() < 25]
+    assert len(blob) == 1 and blob[0]["status"] == "invalid"  # the touching pair
+
+    # A click on a found comet measures it exactly as the analysis did.
+    first = min((c for c in auto if c["status"] != "invalid"), key=lambda c: np.hypot(*(_centre(c) - (150, 150))))
+    again = manual_comet([img], p, {"point": [152, 150]})
+    assert again["manual"] and again["status"] == "valid" and again["metrics"] == first["metrics"]
+    # A faint one is grown from the click; glass gives nothing.
+    faint = manual_comet([img], p, {"point": [640, 400]})
+    assert faint and np.abs(_centre(faint) - (645, 400)).max() < 15
+    assert manual_comet([img], p, {"point": [30, 700]}) is None
+    # An outline around one of two touching comets splits it off.
+    upper = manual_comet([img], p, {"polygon": [[268, 300], [430, 300], [430, 352], [268, 352]]})
+    assert abs(upper["head"]["cx"] - 300) <= 3 and abs(upper["head"]["cy"] - 330) <= 3
+    assert upper["metrics"]["CometArea"] < 0.7 * np.ptp(np.asarray(blob[0]["outline"])[:, 0]) * np.ptp(np.asarray(blob[0]["outline"])[:, 1])
+
+
+def test_comet_marked_by_hand_in_a_turned_image():
+    img, _ = comet_image(SPECS, tail="up")
+    p = CometParams(tail="up")
+    auto = [c for c in analyze([img], p)["comets"] if c["status"] != "invalid"]
+    c = auto[0]
+    found = manual_comet([img], p, {"point": [c["head"]["cx"], c["head"]["cy"]]})
+    assert found["metrics"] == c["metrics"] and found["head"] == c["head"]
+

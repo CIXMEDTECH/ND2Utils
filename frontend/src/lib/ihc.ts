@@ -204,14 +204,15 @@ const RIM = [40, 16, 0, 200];
 const CLOUD_CELLS = 20_000;
 const CLOUD = 2048;
 
-/** Every cell as a dot, stronger classes on top. `except` = µm rectangle drawn in detail instead. */
-export function cellLayer(map: IhcCellMap, except: readonly number[] | null = null): Layer {
+/** Every cell as a dot, stronger classes on top. `except` = µm rectangle drawn in detail instead,
+ * read at every frame. */
+export function cellLayer(map: IhcCellMap, except: { readonly current: readonly number[] | null } = { current: null }): Layer {
   const at = [map.x, map.y].map((s) => Float32Array.from(new Uint16Array(bytes(s)), (v) => v * map.step_um));
   const bins = new Uint16Array(bytes(map.bins));
   const cloudK = CLOUD / (map.step_um * 65535 || 1);
   let cloud: { key: string; canvas: HTMLCanvasElement } | null = null;
 
-  const dots = (ctx: CanvasRenderingContext2D, view: UmView, thresholds: number[], r: number) => {
+  const dots = (ctx: CanvasRenderingContext2D, view: UmView, thresholds: number[], r: number, skip: readonly number[] | null) => {
     const cls = classOfBin(thresholds);
     for (let c = 0; c < 4; c++) {
       ctx.fillStyle = CLASS_COLORS[c];
@@ -222,7 +223,7 @@ export function cellLayer(map: IhcCellMap, except: readonly number[] | null = nu
         const x = (ux - view.x) * view.k;
         const y = (uy - view.y) * view.k;
         if (x < -r || y < -r || x > view.w + r || y > view.h + r) continue;
-        if (except && ux >= except[0] && ux < except[0] + except[2] && uy >= except[1] && uy < except[1] + except[3]) continue;
+        if (skip && ux >= skip[0] && ux < skip[0] + skip[2] && uy >= skip[1] && uy < skip[1] + skip[3]) continue;
         if (r < 2.5) ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
         else {
           ctx.beginPath();
@@ -235,7 +236,7 @@ export function cellLayer(map: IhcCellMap, except: readonly number[] | null = nu
   return (ctx, view, { thresholds }) => {
     if (!map.n) return;
     if (map.n < CLOUD_CELLS || view.k > cloudK * 1.5) {
-      dots(ctx, view, thresholds, Math.min(6, Math.max(1.25, 3 * view.k)));
+      dots(ctx, view, thresholds, Math.min(6, Math.max(1.25, 3 * view.k)), except.current);
       return;
     }
     // Zoomed out on a whole slide: one picture of all cells, redrawn only when a threshold moves.
@@ -244,7 +245,7 @@ export function cellLayer(map: IhcCellMap, except: readonly number[] | null = nu
       const canvas = cloud?.canvas ?? document.createElement("canvas");
       canvas.width = canvas.height = CLOUD; // also clears it
       const c = canvas.getContext("2d");
-      if (c) dots(c, { k: cloudK, x: 0, y: 0, w: CLOUD, h: CLOUD }, thresholds, 0.75);
+      if (c) dots(c, { k: cloudK, x: 0, y: 0, w: CLOUD, h: CLOUD }, thresholds, 0.75, null);
       cloud = { key, canvas };
     }
     const size = (CLOUD / cloudK) * view.k;
